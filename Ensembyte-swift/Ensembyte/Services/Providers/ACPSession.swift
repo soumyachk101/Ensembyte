@@ -40,7 +40,8 @@ final class ACPSession: ProviderSession {
     private var thoughtID: String?
     private var counter = 0
     private var pendingPermissions: [String: RPCID] = [:]
-    private var promptActive = false
+    private var promptID: UUID?
+    private var promptActive: Bool { promptID != nil }
     private var cancelRequested = false
     /// Tool calls already routed to the checklist (opencode `todowrite` arrives as a
     /// generic tool_call, not a plan update). Their later updates keep feeding the
@@ -165,7 +166,7 @@ final class ACPSession: ProviderSession {
     }
 
     func send(_ input: TurnInput) async throws {
-        guard let connection, !connection.isClosed, let sessionID else { throw ProviderError.notRunning }
+        guard promptID == nil, let connection, !connection.isClosed, let sessionID else { throw ProviderError.notRunning }
         runtimeMode = input.runtimeMode
         await applySelection(
             model: input.model,
@@ -177,9 +178,11 @@ final class ACPSession: ProviderSession {
         for (image, base64) in await Attachment.base64Images(input.images) {
             prompt.append(["type": "image", "mimeType": .string(image.mimeType), "data": .string(base64)])
         }
+        guard promptID == nil, !connection.isClosed, self.connection === connection else { throw ProviderError.notRunning }
         messageID = nil
         thoughtID = nil
-        promptActive = true
+        let turnID = input.clientTurnID ?? UUID()
+        promptID = turnID
         cancelRequested = false
         onEvent?(.turnStarted(providerTurnID: nil))
         Task { [weak self] in
@@ -188,9 +191,9 @@ final class ACPSession: ProviderSession {
                     "sessionId": .string(sessionID),
                     "prompt": .array(prompt),
                 ])
-                self?.finishPrompt(result["stopReason"]?.string, error: nil)
+                self?.finishPrompt(turnID, stopReason: result["stopReason"]?.string, error: nil)
             } catch {
-                self?.finishPrompt(nil, error: error)
+                self?.finishPrompt(turnID, stopReason: nil, error: error)
             }
         }
     }
@@ -607,9 +610,9 @@ final class ACPSession: ProviderSession {
         return (allowOnce ?? allowAlways)?["optionId"]?.string
     }
 
-    private func finishPrompt(_ stopReason: String?, error: Error?) {
-        guard promptActive else { return }
-        promptActive = false
+    private func finishPrompt(_ turnID: UUID, stopReason: String?, error: Error?) {
+        guard promptID == turnID else { return }
+        promptID = nil
         todoToolCallIDs.removeAll()
         for (key, id) in pendingPermissions {
             connection?.respond(to: id, result: ["outcome": ["outcome": "cancelled"]])
@@ -617,22 +620,22 @@ final class ACPSession: ProviderSession {
         }
         pendingPermissions.removeAll()
         if cancelRequested || stopReason == "cancelled" {
-            onEvent?(.turnCompleted(status: .interrupted, error: nil))
+            onEvent?(.turnCompleted(status: .interrupted, error: nil, identity: .client(turnID)))
         } else if let error {
-            onEvent?(.turnCompleted(status: .failed, error: error.localizedDescription))
+            onEvent?(.turnCompleted(status: .failed, error: error.localizedDescription, identity: .client(turnID)))
         } else if stopReason == "refusal" {
-            onEvent?(.turnCompleted(status: .failed, error: "The agent declined this request."))
+            onEvent?(.turnCompleted(status: .failed, error: "The agent declined this request.", identity: .client(turnID)))
         } else {
-            onEvent?(.turnCompleted(status: .completed, error: nil))
+            onEvent?(.turnCompleted(status: .completed, error: nil, identity: .client(turnID)))
         }
         cancelRequested = false
     }
 
     private func handleClose(_ tail: String) {
-        if promptActive {
+        if let promptID {
             // finishPrompt releases every pending approval and ends the turn the same
             // way a clean stop would, so a dead connection strands no approval or turn.
-            finishPrompt(nil, error: ProviderError.failed(TextCleanup.lastLines(tail) ?? "The agent exited."))
+            finishPrompt(promptID, stopReason: nil, error: ProviderError.failed(TextCleanup.lastLines(tail) ?? "The agent exited."))
         } else if !pendingPermissions.isEmpty {
             // A permission card that outlived its prompt (its turn already ended) still
             // holds the runtime's approvals open; release it on a dead connection.

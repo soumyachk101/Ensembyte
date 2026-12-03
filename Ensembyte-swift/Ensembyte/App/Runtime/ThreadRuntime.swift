@@ -1548,7 +1548,8 @@ final class ThreadRuntime {
                 runtimeMode: thread.runtimeMode,
                 interactionMode: thread.interactionMode,
                 isFinalReport: isFinalReport,
-                command: command
+                command: command,
+                clientTurnID: turn.id
             ))
             // Failed sends and replaced sessions must leave delivery pending.
             if injectedAntiSlopPolicy, sessionEpoch == antiSlopEpoch {
@@ -1558,7 +1559,7 @@ final class ThreadRuntime {
                 continuationDelivery.didSend(epoch: continuationEpoch, currentEpoch: sessionEpoch)
             }
             // The session has a conversation the provider can resume from here on.
-            if let unsentSessionID {
+            if sessionEpoch == continuationEpoch, self.session === session, let unsentSessionID {
                 self.unsentSessionID = nil
                 app.updateThread(threadID) { $0.providerSessionID = unsentSessionID }
             }
@@ -2637,7 +2638,7 @@ final class ThreadRuntime {
         case .sessionReady(let sessionID):
             recordSessionID(sessionID)
         case .turnStarted(let providerTurnID):
-            if finishingTurnID != nil, currentTurnID == nil || finishingTurnID == currentTurnID {
+            if terminalGate.isPreparingTerminalWork(for: currentTurnID) {
                 opensTurnAfterFinish = true
                 deferredBackgroundTurnEvents.append(event)
                 return
@@ -2721,9 +2722,12 @@ final class ThreadRuntime {
             app.updateThread(threadID) { $0.title = TextCleanup.withoutEmDashes(title) }
         case .assistantMessageID(let anchor):
             if currentTurnID != nil { currentProviderAnchor = anchor }
-        case .turnCompleted(let status, let error):
+        case .turnCompleted(let status, let error, let identity):
+            guard let turnID = currentTurnID, finishingTurnID == nil,
+                  RuntimeTerminalGate.matchesCompletion(identity, active: turnID,
+                      providerTurnID: turns.first(where: { $0.id == turnID })?.providerTurnID,
+                      isRunning: phase == .running), terminalGate.reserveDelivery(turnID) else { break }
             flushDeltas()
-            let turnID = currentTurnID
             if let error, finishTurnUpdatingCLI(error, status: status, turnID: turnID) { break }
             if let error { appendNotice(.error, error) }
             Task { await finishTurn(status: status, turnID: turnID) }
@@ -2737,9 +2741,8 @@ final class ThreadRuntime {
             // the session it replaces still in place, and failed the turn before it.
             if isStartingSession { break }
             releaseSession(stop: false)
-            if currentTurnID != nil {
+            if let turnID = currentTurnID, terminalGate.reserveDelivery(turnID) {
                 let name = thread?.provider.displayName ?? "The agent"
-                let turnID = currentTurnID
                 if let error, finishTurnUpdatingCLI(error, status: .failed, turnID: turnID) { break }
                 appendNotice(.error, error ?? "\(name) stopped unexpectedly.")
                 Task { await finishTurn(status: .failed, turnID: turnID) }
@@ -2767,6 +2770,7 @@ final class ThreadRuntime {
         Task { [weak self] in
             guard let self else { return }
             await finishTurn(status: status, turnID: turnID)
+            guard phase == .idle, turns.last?.id == turnID, turns.last?.status == status else { return }
             await resendAfterCLIUpdate(turnID, provider: provider, error: error)
         }
         return true
@@ -2792,18 +2796,19 @@ final class ThreadRuntime {
         guard let app else { return }
         let command = "\(provider.executableName) update"
         await app.providers.updateCLIIfDue(provider, force: true)
-        guard let version = await app.providers.installedCLIVersion(provider), cliResendVersions[provider] != version else {
+        let installedVersion = await app.providers.installedCLIVersion(provider)
+        guard phase == .idle, turns.last?.id == turnID, thread?.provider == provider else { return }
+        guard let version = installedVersion, cliResendVersions[provider] != version else {
             appendNotice(.error, "\(error)\n\nEnsembyte could not bring \(provider.displayName) up to date. Run `\(command)` in Terminal, then send the message again.")
             return
         }
         cliResendVersions[provider] = version
-        // The session still runs the binary that refused: the next one starts the new one.
-        releaseSession(stop: true)
-        guard phase == .idle, let turn = turns.first(where: { $0.id == turnID }), let itemID = turn.userItemID,
+        guard let turn = turns.last, turn.id == turnID, let itemID = turn.userItemID,
               let entry = entryIndex[itemID], case .user(let message) = entry.item.content, !message.isFromHydra else {
             appendNotice(.error, "\(error)\n\n\(provider.displayName) is up to date now (\(version)). Send the message again.")
             return
         }
+        releaseSession(stop: true)
         do {
             try await resend(turnID, text: message.text, attachments: message.attachments, restoreFiles: false)
         } catch {

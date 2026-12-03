@@ -66,8 +66,30 @@ final class RuntimeSessionCoordinator {
     }
 }
 
-struct RuntimeTerminalGate {
+nonisolated struct RuntimeTerminalGate {
+    static func matchesCompletion(_ identity: ProviderTurnCompletion?, active: UUID?,
+                                  providerTurnID: String?, isRunning: Bool) -> Bool {
+        guard let active, isRunning else { return false }
+        switch identity {
+        case .client(let turnID): return active == turnID
+        case .provider(let turnID): return providerTurnID == turnID
+        case nil: return true
+        }
+    }
+
     private(set) var turnID: UUID?
+    private var deliveredTurnID: UUID?
+
+    func isPreparingTerminalWork(for current: UUID?) -> Bool {
+        guard let current else { return turnID != nil }
+        return turnID == current || deliveredTurnID == current
+    }
+
+    mutating func reserveDelivery(_ id: UUID) -> Bool {
+        guard turnID == nil, deliveredTurnID != id else { return false }
+        deliveredTurnID = id
+        return true
+    }
 
     mutating func claim(_ id: UUID, active: UUID?, storedStatus: TurnStatus) -> Bool {
         guard turnID == nil, storedStatus == .running, active == nil || active == id else { return false }
@@ -82,5 +104,6 @@ struct RuntimeTerminalGate {
 
     mutating func reset() {
         turnID = nil
+        deliveredTurnID = nil
     }
 }

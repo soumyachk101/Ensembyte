@@ -51,6 +51,7 @@ final class CopilotSession: ProviderSession {
     private var model: String?
     private var effort: String?
     private var pendingRequests: [String: PendingRequest] = [:]
+    private var settledEvents = ProviderEventWindow()
     private var turnActive = false
     private var turnError: String?
     private var interruptRequested = false
@@ -662,6 +663,7 @@ final class CopilotSession: ProviderSession {
                 onEvent?(.notice(Notice(level: .warning, message: error)))
             }
         case "session.idle":
+            if let id = event["id"]?.string, !settledEvents.insert(id) { return }
             finishTurn(aborted: data["aborted"]?.bool == true)
         case "session.shutdown":
             if let reason = data["errorReason"]?.string, data["shutdownType"]?.string == "error" {

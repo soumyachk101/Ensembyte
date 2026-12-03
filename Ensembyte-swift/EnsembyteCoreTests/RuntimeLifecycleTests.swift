@@ -129,6 +129,59 @@ final class RuntimeLifecycleTests: XCTestCase {
         XCTAssertEqual(positions, ["first": 3, "before": 6, "new": 9, "after": 12, "last": 13])
     }
 
+    func testCompletionCannotFinalizeTheNextTurnOrAStartingTurn() {
+        let earlier = UUID()
+        let active = UUID()
+        XCTAssertFalse(RuntimeTerminalGate.matchesCompletion(
+            .client(earlier), active: active, providerTurnID: "provider-current", isRunning: true
+        ))
+        XCTAssertFalse(RuntimeTerminalGate.matchesCompletion(
+            .provider("provider-previous"), active: active, providerTurnID: "provider-current", isRunning: true
+        ))
+        XCTAssertFalse(RuntimeTerminalGate.matchesCompletion(nil, active: active, providerTurnID: nil, isRunning: false))
+        XCTAssertTrue(RuntimeTerminalGate.matchesCompletion(
+            .provider("provider-current"), active: active, providerTurnID: "provider-current", isRunning: true
+        ))
+        XCTAssertTrue(RuntimeTerminalGate.matchesCompletion(.client(active), active: active, providerTurnID: nil, isRunning: true))
+    }
+
+    func testAcceptedTerminalEventRemainsReservedBeforeTheFinalizerRuns() {
+        let turn = UUID()
+        let next = UUID()
+        var gate = RuntimeTerminalGate()
+        XCTAssertTrue(gate.reserveDelivery(turn))
+        XCTAssertTrue(gate.isPreparingTerminalWork(for: turn))
+        XCTAssertFalse(gate.reserveDelivery(turn))
+        XCTAssertTrue(gate.claim(turn, active: turn, storedStatus: .running))
+        XCTAssertTrue(gate.isPreparingTerminalWork(for: nil))
+        gate.release(turn)
+        XCTAssertFalse(gate.isPreparingTerminalWork(for: nil))
+        XCTAssertFalse(gate.isPreparingTerminalWork(for: next))
+        XCTAssertTrue(gate.reserveDelivery(next))
+    }
+
+    func testTwoThousandTurnCompletionsCannotClaimAnotherTurn() async {
+        let mismatches = await withTaskGroup(of: Int.self, returning: Int.self) { group in
+            for _ in 0..<2_000 {
+                group.addTask {
+                    let old = UUID()
+                    let active = UUID()
+                    var gate = RuntimeTerminalGate()
+                    guard !RuntimeTerminalGate.matchesCompletion(.client(old), active: active, providerTurnID: nil, isRunning: true),
+                          RuntimeTerminalGate.matchesCompletion(.client(active), active: active, providerTurnID: nil, isRunning: true),
+                          gate.reserveDelivery(active), !gate.reserveDelivery(active),
+                          gate.claim(active, active: active, storedStatus: .running),
+                          !gate.claim(active, active: active, storedStatus: .running) else { return 1 }
+                    return 0
+                }
+            }
+            var total = 0
+            for await mismatch in group { total += mismatch }
+            return total
+        }
+        XCTAssertEqual(mismatches, 0)
+    }
+
     @MainActor
     private final class PausedProvider: ProviderSession {
         var onEvent: ((ProviderEvent) -> Void)?

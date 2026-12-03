@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses provider configuration, messages, local and upstream turn identities.
+ * [OUTPUT]: Defines the provider session protocol, turn input and emitted events.
+ * [POS]: Connects App runtime state to CLI and native provider adapters.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// What a thread asks a provider to do for one turn.
@@ -16,6 +22,7 @@ struct TurnInput: Sendable {
     /// with no tools, where the session can arrange that.
     var isFinalReport = false
     var command: SlashCommand?
+    var clientTurnID: UUID? = nil
 }
 
 /// Everything a provider session needs to launch.
@@ -91,6 +98,25 @@ struct AgentSpawn: Equatable, Sendable {
 }
 
 /// Normalized events every provider adapter emits into a thread.
+enum ProviderTurnCompletion: Sendable, Equatable {
+    case client(UUID)
+    case provider(String)
+}
+
+struct ProviderEventWindow {
+    private var recent: Set<String> = []
+    private var order: [String] = []
+
+    func contains(_ id: String) -> Bool { recent.contains(id) }
+
+    mutating func insert(_ id: String) -> Bool {
+        guard recent.insert(id).inserted else { return false }
+        order.append(id)
+        if order.count > 256 { recent.remove(order.removeFirst()) }
+        return true
+    }
+}
+
 enum ProviderEvent: Sendable {
     case sessionReady(sessionID: String)
     case turnStarted(providerTurnID: String?)
@@ -127,7 +153,7 @@ enum ProviderEvent: Sendable {
     case commands([SlashCommand])
     case title(String)
     case assistantMessageID(String)
-    case turnCompleted(status: TurnStatus, error: String?)
+    case turnCompleted(status: TurnStatus, error: String?, identity: ProviderTurnCompletion? = nil)
     case exited(error: String?)
     /// A head started inside the session, or an existing one was described further.
     case agentStarted(AgentSpawn)
