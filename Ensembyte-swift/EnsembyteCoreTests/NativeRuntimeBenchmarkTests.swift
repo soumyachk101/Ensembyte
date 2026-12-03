@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses the isolated app host, saved conversations, Markdown views, and fake providers.
+ * [INPUT]: Uses the isolated app host, ThreadTimeline, LibraryStore, and fake providers.
  * [OUTPUT]: Records sample distributions and verifies the observed native operations.
  * [POS]: Measures named runtime boundaries without starting account-backed services.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -110,6 +110,141 @@ final class NativeRuntimeBenchmarkTests: XCTestCase {
             try attach("thread-selection-reload-\(count)", unit: "seconds", samples: reload)
             try attach("thread-selection-resident-\(count)", unit: "seconds", samples: warm)
         }
+    }
+
+    @MainActor
+    func testProductionTranscriptOffscreenRender() async throws {
+        try requireBenchmark()
+        let model = AppModel()
+        let project = UUID()
+        let frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let liveResize = WindowLiveResize(window: window)
+        defer { window.close() }
+
+        let empty = ChatThread(projectID: project, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        model.insertThread(empty)
+        let emptyRuntime = model.runtime(for: empty.id)
+        await emptyRuntime.ensureLoaded()
+        let blank = try XCTUnwrap(drawTranscript(emptyRuntime, model: model, window: window, liveResize: liveResize, frame: frame)
+            .representation(using: .png, properties: [:]))
+
+        for count in [1_000, 10_000] {
+            let thread = ChatThread(projectID: project, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+            let path = Storage.threadURL(thread.id)
+            model.insertThread(thread)
+            var document = ThreadDocument(threadID: thread.id)
+            document.items = (0..<count).map {
+                TimelineItem(id: "render-\($0)", turnID: nil, content: .assistant(AssistantMessage(
+                    text: "### Inventory \($0)\n\nStock and **reorder threshold**."
+                )))
+            }
+            try JSONEncoder.storage.encode(document).write(to: path, options: .withoutOverwriting)
+            let runtime = model.runtime(for: thread.id)
+            defer {
+                model.selectedThreadID = nil
+                runtime.cancelPersistence()
+                try? FileManager.default.removeItem(at: path)
+            }
+            await runtime.ensureLoaded()
+            XCTAssertEqual(runtime.entries.count, count)
+
+            var samples: [Double] = []
+            for _ in 0..<20 {
+                model.selectedThreadID = empty.id
+                let start = ProcessInfo.processInfo.systemUptime
+                model.selectedThreadID = thread.id
+                let image = try drawTranscript(runtime, model: model, window: window, liveResize: liveResize, frame: frame)
+                samples.append(ProcessInfo.processInfo.systemUptime - start)
+
+                let drawn = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+                XCTAssertNotEqual(drawn, blank, "The loaded production timeline must draw transcript content.")
+            }
+            try attach("transcript-offscreen-render-\(count)", unit: "seconds", samples: samples)
+        }
+    }
+
+    func testVersionedLibraryInterruptedWriteAndConfirmedRecovery() throws {
+        try requireBenchmark()
+        var committed = Library()
+        let project = Project(name: "Committed project", path: "/synthetic/inventory")
+        committed.projects = [project]
+        committed.threads = (0..<1_000).map { index in
+            var thread = ChatThread(projectID: project.id, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+            thread.title = "Inventory thread \(index)"
+            return thread
+        }
+        var uncommitted = committed
+        uncommitted.projects[0].name = "Uncommitted project"
+
+        var reopenSamples: [Double] = []
+        var recoverySamples: [Double] = []
+        for _ in 0..<20 {
+            let workspace = try TemporaryTestWorkspace()
+            defer { workspace.cleanUp() }
+            let store = LibraryStore(root: workspace.directory)
+            try store.save(committed)
+            let interrupted = LibraryStore(root: workspace.directory, atomicWrite: { data, destination in
+                if destination.lastPathComponent == "library.json" {
+                    // Model interruption after staging part of the replacement, before rename.
+                    let staging = destination.deletingLastPathComponent().appendingPathComponent(".library-fixture.tmp")
+                    try Data(data.prefix(64)).write(to: staging, options: .withoutOverwriting)
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+                try LibraryStore.writeAtomically(data, to: destination)
+            })
+            XCTAssertThrowsError(try interrupted.save(uncommitted)) {
+                XCTAssertEqual(($0 as? CocoaError)?.code, .fileWriteOutOfSpace)
+            }
+            let reopenStart = ProcessInfo.processInfo.systemUptime
+            guard case .loaded(let reopened) = LibraryStore(root: workspace.directory).load() else {
+                return XCTFail("An interrupted atomic write must retain the committed library.")
+            }
+            reopenSamples.append(ProcessInfo.processInfo.systemUptime - reopenStart)
+            XCTAssertEqual(reopened.projects.first?.name, project.name)
+            XCTAssertEqual(reopened.threads.map(\.id), committed.threads.map(\.id))
+
+            let damaged = Data("truncated library fixture".utf8)
+            try damaged.write(to: store.primaryURL, options: .atomic)
+            let recoveryStart = ProcessInfo.processInfo.systemUptime
+            let recoveryStore = LibraryStore(root: workspace.directory)
+            guard case .recoveryRequired(let recovery) = recoveryStore.load() else {
+                return XCTFail("A damaged primary must require confirmed recovery.")
+            }
+            let quarantined = try recoveryStore.restore(recovery)
+            guard case .loaded(let restored) = LibraryStore(root: workspace.directory).load() else {
+                return XCTFail("A confirmed restore must reopen the committed backup.")
+            }
+            recoverySamples.append(ProcessInfo.processInfo.systemUptime - recoveryStart)
+            XCTAssertEqual(restored.projects.first?.name, project.name)
+            XCTAssertEqual(restored.threads.map(\.id), committed.threads.map(\.id))
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(quarantined)), damaged)
+        }
+        try attach("library-interrupted-write-reopen", unit: "seconds", samples: reopenSamples)
+        try attach("library-confirmed-backup-recovery", unit: "seconds", samples: recoverySamples)
+    }
+
+    @MainActor
+    private func drawTranscript(
+        _ runtime: ThreadRuntime, model: AppModel, window: NSWindow, liveResize: WindowLiveResize, frame: NSRect
+    ) throws -> NSBitmapImageRep {
+        let timeline = ThreadTimeline(
+            runtime: runtime, scrollChrome: ChromeScrollModel(), scrollState: TimelineScrollState(),
+            projectName: nil, workingDirectory: nil, supportsRewind: false, columnHeight: frame.height,
+            showsMinimap: false, showsNewThreadPrompt: false
+        )
+        .environment(model)
+        .environment(liveResize)
+        .frame(width: frame.width, height: frame.height)
+        .background(.white)
+        let host = NSHostingView(rootView: timeline)
+        window.contentView = host
+        host.frame = frame
+        host.layoutSubtreeIfNeeded()
+        let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: image)
+        return image
     }
 
     @MainActor

@@ -37,12 +37,15 @@ class NativeBenchmarkComparisonTests(unittest.TestCase):
         for name in (
             "stream-buffer-drain", "incremental-markdown-parse", "markdown-offscreen-layout",
             "main-queue-delay-during-stream-layout", "synthetic-provider-stop-to-exit",
+            "library-interrupted-write-reopen", "library-confirmed-backup-recovery",
         ):
             self.write_metric(root, name, name, "seconds")
         for messages in (1000, 10000):
             for state in ("reload", "resident"):
                 name = f"thread-selection-{state}-{messages}"
                 self.write_metric(root, name, name, "seconds")
+            self.write_metric(root, f"transcript-offscreen-render-{messages}",
+                              f"transcript-offscreen-render-{messages}", "seconds")
             for measurement in ("transcript read", "transcript salvage"):
                 (attachments / f"{measurement}-{messages}.json").write_text(
                     json.dumps({"schemaVersion": 1, "measurement": measurement, "messages": messages,
@@ -63,7 +66,7 @@ class NativeBenchmarkComparisonTests(unittest.TestCase):
                           [1] * 18 + [1.1, 99])
         report = compare(self.baseline, self.candidate, 10)
         self.assertTrue(report["passed"])
-        self.assertEqual(len(report["metrics"]), 16)
+        self.assertEqual(len(report["metrics"]), 20)
         self.assertEqual(report["metrics"]["isolated-host-startup"]["candidate_p95"], 1.1)
         self.assertEqual(report["baseline_revision"], "a" * 40)
         self.assertEqual(report["candidate_revision"], "b" * 40)
@@ -82,6 +85,15 @@ class NativeBenchmarkComparisonTests(unittest.TestCase):
         self.write_metric(self.candidate, "host-duplicate", "isolated-host-startup", "seconds")
         with self.assertRaisesRegex(ValueError, "duplicate metric"):
             compare(self.baseline, self.candidate, 10)
+
+    def test_requires_transcript_render_and_library_recovery_attachments(self):
+        for name in ("transcript-offscreen-render-10000", "library-confirmed-backup-recovery"):
+            with self.subTest(metric=name):
+                attachment = self.candidate / "Attachments" / f"{name}.json"
+                attachment.unlink()
+                with self.assertRaisesRegex(ValueError, f"missing metrics: {name}"):
+                    compare(self.baseline, self.candidate, 10)
+                self.write_metric(self.candidate, name, name, "seconds")
 
     def test_rejects_a_mismatched_toolchain_unit_or_sample_count(self):
         verification = self.candidate / "Verification.txt"
