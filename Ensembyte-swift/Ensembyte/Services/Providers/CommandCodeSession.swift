@@ -259,6 +259,7 @@ final class CommandCodeSession: ProviderSession {
     func answerQuestion(_ requestID: String, answers: [String: [String]]) {}
 
     func stop() {
+        mcpAccess.close()
         stopped = true
         turnActive = false
         process?.terminate()

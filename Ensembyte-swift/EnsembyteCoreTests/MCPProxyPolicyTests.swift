@@ -107,6 +107,20 @@ final class MCPProxyPolicyTests: XCTestCase {
         XCTAssertEqual(accepted, 1_000)
     }
 
+    func testSessionConfigHasPrivatePermissionsAndClosesWithItsOwner() throws {
+        let access = MCPSessionAccess()
+        defer { access.close() }
+        let file = try access.config(["fixture": "synthetic"], name: "fixture.json")
+        let folder = URL(fileURLWithPath: file).deletingLastPathComponent().path
+        let files = FileManager.default
+        let fileMode = try XCTUnwrap(try files.attributesOfItem(atPath: file)[.posixPermissions] as? NSNumber)
+        let folderMode = try XCTUnwrap(try files.attributesOfItem(atPath: folder)[.posixPermissions] as? NSNumber)
+        XCTAssertEqual(fileMode.intValue, 0o600)
+        XCTAssertEqual(folderMode.intValue, 0o700)
+        access.close()
+        XCTAssertFalse(files.fileExists(atPath: file))
+    }
+
     func testLoopbackOnlyForwardsScopedRequestsAndKeepsCredentialsSeparated() async throws {
         let proxy = MCPProxy(upstreamProtocol: MCPUpstreamFixture.self)
         proxy.register(serverID: "first", upstream: "https://mcp.example.invalid/mcp",
