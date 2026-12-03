@@ -97,6 +97,21 @@ jobs:
           fi
           xcrun metal --version
           /usr/bin/arch -x86_64 /usr/bin/xcrun metal --version
+          compiler="$(xcrun --find metal)"
+          metal_toolchain="${compiler%/usr/bin/metal}"
+          xcode_toolchain="$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain"
+          if [[ "$metal_toolchain" == */Metal.xctoolchain ]]; then
+            # Traced XCBuild invokes the Xcode stub by absolute path.
+            for tool in air-lld metal metallib; do
+              /usr/bin/codesign --verify -R='anchor apple' "$metal_toolchain/usr/bin/$tool"
+            done
+            sudo -n /usr/bin/rsync --archive "$metal_toolchain/usr/metal/" "$xcode_toolchain/usr/metal/"
+            sudo -n /usr/bin/rsync --archive "$metal_toolchain/usr/bin/"{air-lld,metal,metallib} "$xcode_toolchain/usr/bin/"
+          elif [[ "$metal_toolchain" != "$xcode_toolchain" ]]; then
+            echo "::error::Unexpected Metal compiler location: $compiler"
+            exit 1
+          fi
+          /usr/bin/arch -x86_64 "$xcode_toolchain/usr/bin/metal" --version
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
@@ -107,7 +122,7 @@ jobs:
 
       - name: Build Swift project (for CodeQL)
         run: |
-          xcrun metal --version
+          "$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain/usr/bin/metal" --version
           xcodebuild \
             -project Ensembyte.xcodeproj \
             -scheme Ensembyte \
