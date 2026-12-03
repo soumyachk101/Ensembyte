@@ -10,6 +10,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - HydraCookbookTests.swift tests recipe structure, availability, and effort selection.
 - ISO8601Tests.swift tests timestamp parsing, rejection, and round trips.
 - JSONValueTests.swift tests JSON parsing, conversion, and display.
+- MCPProxyPolicyTests.swift checks session-scoped route authorization, revocation, expiry, and credential redirects.
 - MCPOAuthTests.swift tests OAuth token refresh decisions.
 - ReorderLayoutTests.swift tests index changes during reordering.
 - StdioFramerTests.swift tests line and length-prefixed framing, limits, and reset.
