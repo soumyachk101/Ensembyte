@@ -14,7 +14,10 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - MCPOAuthTests.swift tests OAuth token refresh decisions.
 - ReorderLayoutTests.swift tests index changes during reordering.
 - StdioFramerTests.swift tests line and length-prefixed framing, limits, and reset.
+- TestFixtureIntegrationTests.swift exercises the isolated app host, fake CLI framing, and expiry-aware HTTP requests.
+- TestFixtures.swift provides a temporary workspace, synthetic CLI, manual clock, and in-memory HTTP transport.
 - ThreadContinuationTests.swift tests transcript selection, attachment retention, and continuation prompt limits.
+- WorkspaceFileBoundaryTests.swift tests native and IDE workspace access, redacted denials, and bounded file reads and edits.
 - ZaiResetConfirmTests.swift tests usage reset confirmation from allowance windows.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md
