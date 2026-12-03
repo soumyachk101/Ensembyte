@@ -936,7 +936,7 @@ final class CodexSession: ProviderSession {
     private static func deadlineRequest(_ connection: JSONRPCConnection, _ method: String, _ params: JSONValue = .null, seconds: Int = 30, mutating: Bool = false) async throws -> JSONValue {
         do {
             return try await withDeadline(seconds: seconds, provider: "Codex", operation: method) {
-                try await connection.request(method, params)
+                try await connection.request(method, params, timeout: nil)
             }
         } catch let error as SessionDeadlineError {
             if mutating || ["thread/compact/start", "thread/rollback", "thread/archive", "thread/fork", "thread/unarchive", "account/rateLimitResetCredit/consume"].contains(method) {

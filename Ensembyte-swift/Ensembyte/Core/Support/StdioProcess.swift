@@ -33,8 +33,21 @@ final class StdioProcess: @unchecked Sendable {
         }
 
         var bufferedBytes: Int { usage.withLock { $0.bytes } }
+        var bufferedMessages: Int { usage.withLock { $0.messages } }
 
-        fileprivate func acquire(_ bytes: Int) -> Bool {
+        fileprivate func retainFramingBytes(_ bytes: Int) -> Bool {
+            usage.withLock {
+                guard bytes <= maximumBytes - $0.bytes else { return false }
+                $0.bytes += bytes
+                return true
+            }
+        }
+
+        fileprivate func releaseFramingBytes(_ bytes: Int) {
+            usage.withLock { $0.bytes -= bytes }
+        }
+
+        func acquire(_ bytes: Int) -> Bool {
             usage.withLock {
                 guard bytes <= maximumBytes - $0.bytes, $0.messages < maximumMessages else { return false }
                 $0.bytes += bytes
@@ -43,7 +56,7 @@ final class StdioProcess: @unchecked Sendable {
             }
         }
 
-        fileprivate func release(_ bytes: Int) {
+        func release(_ bytes: Int) {
             usage.withLock {
                 $0.bytes -= bytes
                 $0.messages -= 1
@@ -107,7 +120,10 @@ final class StdioProcess: @unchecked Sendable {
         var errorBuffer = Data()
         var failureReason: String?
         var outputFinished = false
+        var framingFinished = false
+        var framingBytes = 0
         var terminating = false
+        var terminationTargets: [ProcessIdentity] = []
         var queuedBytes = 0
         var timedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
         var exitStatus: Int32?
@@ -133,6 +149,15 @@ final class StdioProcess: @unchecked Sendable {
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = stderr
+    }
+
+    deinit {
+        let reserved = state.withLock { state in
+            let bytes = state.framingBytes
+            state.framingBytes = 0
+            return bytes
+        }
+        aggregateOutput.releaseFramingBytes(reserved)
     }
 
     var isRunning: Bool { process.isRunning }
@@ -273,6 +298,7 @@ final class StdioProcess: @unchecked Sendable {
         }
         guard shouldTerminate else { return }
         let tree = process.isRunning ? Self.processTree(process.processIdentifier) : []
+        state.withLock { $0.terminationTargets = tree }
         let handle = stdin.fileHandleForWriting
         writeQueue.async { try? handle.close() }
         Self.signal(tree, SIGTERM)
@@ -283,6 +309,15 @@ final class StdioProcess: @unchecked Sendable {
 
     func terminateAndWait(timeout: TimeInterval) async {
         terminate()
+        let gracefulWait = min(0.25, max(0, timeout) / 2)
+        await waitUntilExit(timeout: gracefulWait)
+        let targets = state.withLock { $0.terminationTargets }
+        Self.signal(targets, SIGKILL)
+        await waitUntilExit(timeout: timeout - gracefulWait)
+    }
+
+    func waitUntilExit(timeout: TimeInterval) async {
+        guard timeout > 0 else { return }
         let id = UUID()
         await withCheckedContinuation { continuation in
             let exited = state.withLock { state in
@@ -321,24 +356,33 @@ final class StdioProcess: @unchecked Sendable {
         }
     }
 
+    private enum IngressError: LocalizedError {
+        case sharedLimit
+
+        var errorDescription: String? { "The agent output backlog exceeded the shared limit." }
+    }
+
     private func consume(_ data: Data) {
         do {
-            let messages = try state.withLock { state in
-                guard !state.outputFinished else { return [Data]() }
+            let messages = try state.withLock { state -> [Data] in
+                guard !state.framingFinished else { return [] }
+                guard aggregateOutput.retainFramingBytes(data.count) else { throw IngressError.sharedLimit }
+                state.framingBytes += data.count
+                defer {
+                    aggregateOutput.releaseFramingBytes(state.framingBytes - state.framer.bufferedBytes)
+                    state.framingBytes = state.framer.bufferedBytes
+                }
                 return try state.framer.append(data)
             }
             for message in messages { deliver(message) }
-        } catch { fail(error.localizedDescription) }
+        } catch {
+            fail(error.localizedDescription)
+        }
     }
 
     private func deliver(_ line: Data) {
         var line = line
         while let last = line.last, last == 0x0D || last == 0x20 { line.removeLast() }
-        guard let message = JSONValue.parse(line) else {
-            // A line-mode CLI may print a banner before its JSON events.
-            if framing == .contentLength { fail("The agent sent malformed JSON.") }
-            return
-        }
         guard !state.withLock({ $0.outputFinished }) else { return }
         let size = line.count
         guard localOutput.acquire(size) else {
@@ -350,16 +394,30 @@ final class StdioProcess: @unchecked Sendable {
             fail("The agent output backlog exceeded the shared limit.")
             return
         }
+        guard let message = JSONValue.parse(line) else {
+            localOutput.release(size)
+            aggregateOutput.release(size)
+            // Line-mode peers sometimes print a banner before their JSON events.
+            if framing == .contentLength { fail("The agent sent malformed JSON.") }
+            return
+        }
         continuation.yield(MessageStream.Entry(
             value: message, bytes: size, local: localOutput, aggregate: aggregateOutput
         ))
     }
 
     private func finishOutput() {
-        let remainder = state.withLock { state -> Data? in
-            guard !state.outputFinished else { return nil }
-            return state.framer.finish()
+        let result = state.withLock { state -> (Data?, Bool)? in
+            guard !state.framingFinished else { return nil }
+            state.framingFinished = true
+            let incomplete = state.framer.hasIncompleteContentLength
+            let remainder = state.framer.finish()
+            aggregateOutput.releaseFramingBytes(state.framingBytes)
+            state.framingBytes = 0
+            return (remainder, incomplete)
         }
+        guard let (remainder, incomplete) = result else { return }
+        if incomplete { fail("The agent closed an incomplete message.") }
         if failureReason == nil, let remainder { deliver(remainder) }
         state.withLock { $0.outputFinished = true }
         continuation.finish()

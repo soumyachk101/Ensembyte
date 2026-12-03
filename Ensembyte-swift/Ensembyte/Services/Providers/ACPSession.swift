@@ -190,7 +190,11 @@ final class ACPSession: ProviderSession {
                 ], timeout: .seconds(3_600))
                 self?.finishPrompt(result["stopReason"]?.string, error: nil)
             } catch {
-                self?.finishPrompt(nil, error: error)
+                if let failure = error as? RPCError, failure.code == -32001 {
+                    connection.close(reason: failure.message)
+                } else {
+                    self?.finishPrompt(nil, error: error)
+                }
             }
         }
     }

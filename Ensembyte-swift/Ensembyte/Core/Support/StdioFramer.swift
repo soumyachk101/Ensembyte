@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses provider message bytes and the configured framing mode.
+ * [OUTPUT]: Finds complete frames and exposes buffered and unfinished frame state.
+ * [POS]: Owns partial wire frames for StdioProcess.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 struct StdioFramer {
@@ -18,6 +24,9 @@ struct StdioFramer {
     private var scanned = 0
     private var bodyLength: Int?
     private static let separator = Data("\r\n\r\n".utf8)
+
+    var bufferedBytes: Int { buffer.count }
+    var hasIncompleteContentLength: Bool { framing == .contentLength && (bodyLength != nil || !buffer.isEmpty) }
 
     init(framing: Framing) {
         self.framing = framing

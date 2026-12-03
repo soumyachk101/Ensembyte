@@ -57,7 +57,7 @@ final class JSONRPCConnection {
     private var nextID = 1
     private struct Pending {
         let continuation: CheckedContinuation<JSONValue, Error>
-        let timer: Task<Void, Never>
+        let timer: Task<Void, Never>?
     }
 
     private var pending: [RPCID: Pending] = [:]
@@ -81,7 +81,7 @@ final class JSONRPCConnection {
         }
     }
 
-    func request(_ method: String, _ params: JSONValue = .null, timeout: Duration = .seconds(90)) async throws -> JSONValue {
+    func request(_ method: String, _ params: JSONValue = .null, timeout: Duration? = .seconds(90)) async throws -> JSONValue {
         guard !isClosed else { throw RPCError(code: -32000, message: "The agent process is not running.") }
         guard pending.count < 128 else { throw RPCError(code: -32002, message: "Too many agent requests are waiting.") }
         let id = RPCID.int(nextID)
@@ -89,13 +89,15 @@ final class JSONRPCConnection {
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                let timer = Task { [weak self] in
-                    do {
-                        try await Task.sleep(for: timeout)
-                        self?.complete(id, with: .failure(RPCError(code: -32001, message: "The agent request timed out.")))
-                    } catch is CancellationError {
-                    } catch {
-                        self?.complete(id, with: .failure(error))
+                let timer = timeout.map { duration in
+                    Task { [weak self] in
+                        do {
+                            try await Task.sleep(for: duration)
+                            self?.complete(id, with: .failure(RPCError(code: -32001, message: "The agent request timed out.")))
+                        } catch is CancellationError {
+                        } catch {
+                            self?.complete(id, with: .failure(error))
+                        }
                     }
                 }
                 pending[id] = Pending(continuation: continuation, timer: timer)
@@ -110,7 +112,7 @@ final class JSONRPCConnection {
 
     private func complete(_ id: RPCID, with result: Result<JSONValue, Error>) {
         guard let request = pending.removeValue(forKey: id) else { return }
-        request.timer.cancel()
+        request.timer?.cancel()
         request.continuation.resume(with: result)
     }
 
@@ -126,14 +128,24 @@ final class JSONRPCConnection {
         write(["id": id.json, "error": ["code": .int(code), "message": .string(message)]], completion: completion)
     }
 
-    func close() {
+    func close(reason: String? = nil) {
         process.terminate()
-        didClose()
+        didClose(reason: reason)
     }
 
     func closeAndWait(timeout: TimeInterval) async {
         close()
         await process.terminateAndWait(timeout: timeout)
+    }
+
+    func closeGracefully(method: String, timeout: Duration) async {
+        defer { close() }
+        guard !isClosed else { return }
+        _ = try? await request(method, timeout: timeout)
+    }
+
+    func waitForProcessExit(timeout: TimeInterval) async {
+        await process.waitUntilExit(timeout: timeout)
     }
 
     private func write(_ message: [String: JSONValue], completion: (@MainActor (Bool) -> Void)? = nil) {
@@ -151,8 +163,9 @@ final class JSONRPCConnection {
 
     private func handle(_ message: JSONValue) {
         guard !isClosed, let object = message.object else { return }
+        // Some peers omit the version marker. An explicit marker must identify JSON-RPC 2.0.
         let version = object["jsonrpc"]
-        guard version == .string("2.0") || (version == nil && !sendsVersion) else {
+        guard version == nil || version == .string("2.0") else {
             process.terminate()
             didClose(reason: "The agent used an unsupported JSON-RPC version.")
             return
@@ -173,7 +186,7 @@ final class JSONRPCConnection {
         guard let rawID = object["id"], let id = RPCID(rawID), pending[id] != nil else { return }
         if let error = object["error"], !error.isNull {
             complete(id, with: .failure(RPCError(
-                code: error["code"]?.int ?? -32603,
+                code: Self.errorCode(error["code"]),
                 message: error["message"]?.string ?? "The agent returned an error.",
                 data: error["data"]
             )))
@@ -181,6 +194,14 @@ final class JSONRPCConnection {
             complete(id, with: .success(result))
         } else {
             complete(id, with: .failure(RPCError(code: -32603, message: "The agent response has no result.")))
+        }
+    }
+
+    private static func errorCode(_ raw: JSONValue?) -> Int {
+        switch raw {
+        case .int(let code): return code
+        case .double(let code): return Int(exactly: code) ?? -32603
+        default: return -32603
         }
     }
 

@@ -83,7 +83,7 @@ extension JSONValue {
     var int: Int? {
         switch self {
         case .int(let value): value
-        case .double(let value): value.isFinite ? Int(value) : nil
+        case .double(let value): value.isFinite ? Int(exactly: value.rounded(.towardZero)) : nil
         case .string(let value): Int(value)
         default: nil
         }
