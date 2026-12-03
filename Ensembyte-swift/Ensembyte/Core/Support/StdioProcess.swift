@@ -1,7 +1,12 @@
+/**
+ * [INPUT]: Uses Darwin child processes, StdioFramer, and provider JSON values.
+ * [OUTPUT]: Provides bounded bidirectional transport and deterministic framed protocol errors.
+ * [POS]: Owns the subprocess and stream shared by local provider adapters.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 import Darwin
 import Synchronization
-import os
 
 /// A child process that exchanges JSON messages over stdio, one per line or
 /// behind a `Content-Length` header.
@@ -12,26 +17,78 @@ import os
 final class StdioProcess: @unchecked Sendable {
     typealias Framing = StdioFramer.Framing
 
+    final class OutputBudget: Sendable {
+        private struct Usage {
+            var bytes = 0
+            var messages = 0
+        }
+
+        private let maximumBytes: Int
+        private let maximumMessages: Int
+        private let usage = Mutex(Usage())
+
+        init(bytes: Int, messages: Int) {
+            maximumBytes = bytes
+            maximumMessages = messages
+        }
+
+        var bufferedBytes: Int { usage.withLock { $0.bytes } }
+
+        fileprivate func acquire(_ bytes: Int) -> Bool {
+            usage.withLock {
+                guard bytes <= maximumBytes - $0.bytes, $0.messages < maximumMessages else { return false }
+                $0.bytes += bytes
+                $0.messages += 1
+                return true
+            }
+        }
+
+        fileprivate func release(_ bytes: Int) {
+            usage.withLock {
+                $0.bytes -= bytes
+                $0.messages -= 1
+            }
+        }
+    }
+
+    private static let sharedOutput = OutputBudget(bytes: 512 * 1024 * 1024, messages: 65_536)
+
     struct MessageStream: AsyncSequence, Sendable {
         typealias Element = JSONValue
-        fileprivate struct Entry: Sendable {
+
+        fileprivate final class Entry: Sendable {
             let value: JSONValue
-            let bytes: Int
+            private let bytes: Int
+            private let local: OutputBudget
+            private let aggregate: OutputBudget
+
+            init(value: JSONValue, bytes: Int, local: OutputBudget, aggregate: OutputBudget) {
+                self.value = value
+                self.bytes = bytes
+                self.local = local
+                self.aggregate = aggregate
+            }
+
+            deinit {
+                local.release(bytes)
+                aggregate.release(bytes)
+            }
         }
+
         struct AsyncIterator: AsyncIteratorProtocol {
             fileprivate var base: AsyncStream<Entry>.Iterator
-            fileprivate let consumed: @Sendable (Int) -> Void
+
             mutating func next(isolation actor: isolated (any Actor)?) async -> JSONValue? {
-                guard let entry = await base.next(isolation: actor) else { return nil }
-                consumed(entry.bytes)
-                return entry.value
+                await base.next(isolation: actor)?.value
             }
+
             mutating func next() async -> JSONValue? { await next(isolation: #isolation) }
         }
+
         fileprivate let stream: AsyncStream<Entry>
-        fileprivate let consumed: @Sendable (Int) -> Void
+
         func makeAsyncIterator() -> AsyncIterator {
-            AsyncIterator(base: stream.makeAsyncIterator(), consumed: consumed)
+            AsyncIterator(base: stream.makeAsyncIterator())
         }
     }
 
@@ -58,18 +115,15 @@ final class StdioProcess: @unchecked Sendable {
     }
 
     private let state: Mutex<State>
-    /// Bytes delivered but not yet read off `messages`; apart from `state` because the
-    /// stream's iterator decrements it and a `Mutex` cannot be captured by a closure.
-    private let ingressBytes: OSAllocatedUnfairLock<Int>
+    private let localOutput = OutputBudget(bytes: 256 * 1024 * 1024, messages: 16_384)
+    private let aggregateOutput: OutputBudget
 
-    init(executable: URL, arguments: [String], directory: URL, environment: [String: String], framing: Framing = .lines) {
+    init(executable: URL, arguments: [String], directory: URL, environment: [String: String],
+         framing: Framing = .lines, aggregateOutput: OutputBudget? = nil) {
         let stream = AsyncStream.makeStream(of: MessageStream.Entry.self)
         state = Mutex(State(framer: StdioFramer(framing: framing)))
-        let ingress = OSAllocatedUnfairLock(initialState: 0)
-        ingressBytes = ingress
-        messages = MessageStream(stream: stream.stream, consumed: { bytes in
-            ingress.withLock { $0 -= bytes }
-        })
+        self.aggregateOutput = aggregateOutput ?? Self.sharedOutput
+        messages = MessageStream(stream: stream.stream)
         continuation = stream.continuation
         self.framing = framing
         process.executableURL = executable
@@ -280,21 +334,25 @@ final class StdioProcess: @unchecked Sendable {
     private func deliver(_ line: Data) {
         var line = line
         while let last = line.last, last == 0x0D || last == 0x20 { line.removeLast() }
-        guard !line.isEmpty, let message = JSONValue.parse(line) else { return }
-        guard !state.withLock({ $0.outputFinished }) else { return }
-        let size = line.count
-        let accepted = ingressBytes.withLock { queued in
-            guard queued <= 256 * 1024 * 1024 - size else { return false }
-            queued += size
-            return true
-        }
-        guard accepted else {
-            if !state.withLock({ $0.outputFinished }) { fail("The agent output backlog exceeded 256 MB.") }
+        guard let message = JSONValue.parse(line) else {
+            // A line-mode CLI may print a banner before its JSON events.
+            if framing == .contentLength { fail("The agent sent malformed JSON.") }
             return
         }
-        if case .terminated = continuation.yield(MessageStream.Entry(value: message, bytes: size)) {
-            ingressBytes.withLock { $0 -= size }
+        guard !state.withLock({ $0.outputFinished }) else { return }
+        let size = line.count
+        guard localOutput.acquire(size) else {
+            fail("The agent output backlog exceeded the process limit.")
+            return
         }
+        guard aggregateOutput.acquire(size) else {
+            localOutput.release(size)
+            fail("The agent output backlog exceeded the shared limit.")
+            return
+        }
+        continuation.yield(MessageStream.Entry(
+            value: message, bytes: size, local: localOutput, aggregate: aggregateOutput
+        ))
     }
 
     private func finishOutput() {
@@ -309,9 +367,13 @@ final class StdioProcess: @unchecked Sendable {
 
     private func appendError(_ data: Data) {
         state.withLock { state in
-            state.errorBuffer.append(data)
-            if state.errorBuffer.count > 64_000 {
-                state.errorBuffer = Data(state.errorBuffer.suffix(16_000))
+            let capacity = 16_000
+            if data.count >= capacity {
+                state.errorBuffer = Data(data.suffix(capacity))
+            } else {
+                let overflow = state.errorBuffer.count + data.count - capacity
+                if overflow > 0 { state.errorBuffer.removeFirst(overflow) }
+                state.errorBuffer.append(data)
             }
         }
     }
@@ -332,9 +394,11 @@ final class StdioProcess: @unchecked Sendable {
         for waiter in timed { waiter.resume() }
 
         // A grandchild can inherit stdout and keep it open after the provider exits.
-        let handle = stdout.fileHandleForReading
+        let output = stdout.fileHandleForReading
+        let diagnostics = stderr.fileHandleForReading
         DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [weak self] in
-            handle.readabilityHandler = nil
+            output.readabilityHandler = nil
+            diagnostics.readabilityHandler = nil
             self?.finishOutput()
         }
     }

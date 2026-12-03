@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses JSONValue and the bounded StdioProcess transport.
+ * [OUTPUT]: Exchanges versioned RPC requests, deadlines, and terminal errors.
+ * [POS]: Owns pending request lifetimes for providers that speak JSON-RPC.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 enum RPCID: Hashable, Sendable {
@@ -7,7 +13,9 @@ enum RPCID: Hashable, Sendable {
     init?(_ value: JSONValue) {
         switch value {
         case .int(let id): self = .int(id)
-        case .double(let id): self = .int(Int(id))
+        case .double(let number):
+            guard let id = Int(exactly: number) else { return nil }
+            self = .int(id)
         case .string(let id): self = .string(id)
         default: return nil
         }
@@ -47,7 +55,12 @@ final class JSONRPCConnection {
     private let process: StdioProcess
     private let sendsVersion: Bool
     private var nextID = 1
-    private var pending: [RPCID: CheckedContinuation<JSONValue, Error>] = [:]
+    private struct Pending {
+        let continuation: CheckedContinuation<JSONValue, Error>
+        let timer: Task<Void, Never>
+    }
+
+    private var pending: [RPCID: Pending] = [:]
     private var readTask: Task<Void, Never>?
 
     init(process: StdioProcess, sendsVersion: Bool) {
@@ -68,27 +81,37 @@ final class JSONRPCConnection {
         }
     }
 
-    func request(_ method: String, _ params: JSONValue = .null) async throws -> JSONValue {
-        if isClosed {
-            throw RPCError(code: -32000, message: "The agent process is not running.")
-        }
+    func request(_ method: String, _ params: JSONValue = .null, timeout: Duration = .seconds(90)) async throws -> JSONValue {
+        guard !isClosed else { throw RPCError(code: -32000, message: "The agent process is not running.") }
+        guard pending.count < 128 else { throw RPCError(code: -32002, message: "Too many agent requests are waiting.") }
         let id = RPCID.int(nextID)
         nextID += 1
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                guard !Task.isCancelled else {
-                    continuation.resume(throwing: CancellationError())
-                    return
+                let timer = Task { [weak self] in
+                    do {
+                        try await Task.sleep(for: timeout)
+                        self?.complete(id, with: .failure(RPCError(code: -32001, message: "The agent request timed out.")))
+                    } catch is CancellationError {
+                    } catch {
+                        self?.complete(id, with: .failure(error))
+                    }
                 }
-                pending[id] = continuation
+                pending[id] = Pending(continuation: continuation, timer: timer)
                 write(["id": id.json, "method": .string(method), "params": params])
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.pending.removeValue(forKey: id)?.resume(throwing: CancellationError())
+                self?.complete(id, with: .failure(CancellationError()))
             }
         }
+    }
+
+    private func complete(_ id: RPCID, with result: Result<JSONValue, Error>) {
+        guard let request = pending.removeValue(forKey: id) else { return }
+        request.timer.cancel()
+        request.continuation.resume(with: result)
     }
 
     func notify(_ method: String, _ params: JSONValue = .null) {
@@ -120,14 +143,20 @@ final class JSONRPCConnection {
         if sendsVersion { message["jsonrpc"] = "2.0" }
         process.send(.object(message)) { [weak self] succeeded in
             Task { @MainActor [weak self] in
-                if !succeeded { self?.didClose() }
+                if !succeeded { self?.close() }
                 completion?(succeeded)
             }
         }
     }
 
     private func handle(_ message: JSONValue) {
-        guard let object = message.object else { return }
+        guard !isClosed, let object = message.object else { return }
+        let version = object["jsonrpc"]
+        guard version == .string("2.0") || (version == nil && !sendsVersion) else {
+            process.terminate()
+            didClose(reason: "The agent used an unsupported JSON-RPC version.")
+            return
+        }
         if let method = object["method"]?.string {
             let params = object["params"] ?? .null
             if let rawID = object["id"], let id = RPCID(rawID) {
@@ -141,29 +170,29 @@ final class JSONRPCConnection {
             }
             return
         }
-        guard let rawID = object["id"], let id = RPCID(rawID),
-              let continuation = pending.removeValue(forKey: id) else { return }
+        guard let rawID = object["id"], let id = RPCID(rawID), pending[id] != nil else { return }
         if let error = object["error"], !error.isNull {
-            continuation.resume(throwing: RPCError(
+            complete(id, with: .failure(RPCError(
                 code: error["code"]?.int ?? -32603,
                 message: error["message"]?.string ?? "The agent returned an error.",
                 data: error["data"]
-            ))
+            )))
+        } else if let result = object["result"] {
+            complete(id, with: .success(result))
         } else {
-            continuation.resume(returning: object["result"] ?? .null)
+            complete(id, with: .failure(RPCError(code: -32603, message: "The agent response has no result.")))
         }
     }
 
-    private func didClose() {
+    private func didClose(reason: String? = nil) {
         guard !isClosed else { return }
         isClosed = true
-        let tail = process.failureReason ?? process.errorTail.trimmed
+        let tail = reason ?? process.failureReason ?? process.errorTail.trimmed
         let failure = RPCError(code: -32000, message: tail.isEmpty ? "The agent process exited." : tail)
-        let waiting = Array(pending.values)
-        pending.removeAll()
-        for continuation in waiting { continuation.resume(throwing: failure) }
+        for id in Array(pending.keys) { complete(id, with: .failure(failure)) }
         onClose?(tail)
     }
+
 }
 
 extension RPCError {

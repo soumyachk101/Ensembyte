@@ -212,6 +212,12 @@ final class PiSession: ProviderSession {
         process.send(["type": .string("compact")])
     }
 
+    func stopAndWait(timeout: TimeInterval) async {
+        let process = process
+        stop()
+        await process?.terminateAndWait(timeout: timeout)
+    }
+
     func stop() {
         stopped = true
         process?.terminate()

@@ -187,7 +187,7 @@ final class ACPSession: ProviderSession {
                 let result = try await connection.request("session/prompt", [
                     "sessionId": .string(sessionID),
                     "prompt": .array(prompt),
-                ])
+                ], timeout: .seconds(3_600))
                 self?.finishPrompt(result["stopReason"]?.string, error: nil)
             } catch {
                 self?.finishPrompt(nil, error: error)
@@ -217,6 +217,12 @@ final class ACPSession: ProviderSession {
     }
 
     func answerQuestion(_ requestID: String, answers: [String: [String]]) {}
+
+    func stopAndWait(timeout: TimeInterval) async {
+        let connection = connection
+        stop()
+        await connection?.closeAndWait(timeout: timeout)
+    }
 
     func stop() {
         isStopping = true
