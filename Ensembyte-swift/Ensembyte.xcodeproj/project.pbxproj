@@ -23,10 +23,13 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
-		10A4FE001438EB941DA81FD3 /* Update module documentation exceptions */ = {
+		10A4FE001438EB941DA81FD3 /* Engineering documentation exceptions */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				App/Runtime/AGENTS.md,
 				Core/Update/AGENTS.md,
+				Services/MCP/AGENTS.md,
+				Services/Store/AGENTS.md,
 				Services/Update/AGENTS.md,
 			);
 			target = 4B31F9E5C0971540385DFA07 /* Ensembyte */;
@@ -36,7 +39,7 @@
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		1FE1AC417CC87A1DFFE838AB /* Ensembyte */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
-			exceptions = (10A4FE001438EB941DA81FD3 /* Update module documentation exceptions */);
+			exceptions = (10A4FE001438EB941DA81FD3 /* Engineering documentation exceptions */);
 			explicitFileTypes = {
 			};
 			explicitFolders = (

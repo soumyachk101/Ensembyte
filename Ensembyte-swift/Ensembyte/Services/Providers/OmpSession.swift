@@ -48,6 +48,7 @@ final class OmpSession: ProviderSession {
     private var settingsFile: URL?
     private var gateURL: URL?
 
+    private var clientTurnID: UUID?
     private var turnActive = false
     private var interruptRequested = false
     /// The prompt whose `prompt_result` ends the turn.
@@ -291,6 +292,8 @@ final class OmpSession: ProviderSession {
             effort = wanted
         }
         writeGate(finalReport: input.isFinalReport)
+        guard !turnActive, self.process === process else { throw ProviderError.notRunning }
+        clientTurnID = input.clientTurnID
         turnActive = true
         interruptRequested = false
         isFinalReport = input.isFinalReport
@@ -906,6 +909,8 @@ final class OmpSession: ProviderSession {
     private func finishTurn() {
         guard turnActive else { return }
         turnActive = false
+        let identity = clientTurnID.map(ProviderTurnCompletion.client)
+        clientTurnID = nil
         promptID = nil
         finishSettledHeads()
         let error = turnError
@@ -916,14 +921,14 @@ final class OmpSession: ProviderSession {
             onEvent?(.planCompleted(id: "\(launchID)-plan-\(turnCounter)", markdown: lastReplyText))
         }
         if interruptRequested {
-            onEvent?(.turnCompleted(status: .interrupted, error: nil))
+            onEvent?(.turnCompleted(status: .interrupted, error: nil, identity: identity))
         } else if let error {
             // A spent usage limit says so first, with the time it comes back when the provider gave one.
             let limit = spentLimit(error)
             if limit.isSpent { onEvent?(.usageLimit(resetsAt: limit.resetsAt)) }
-            onEvent?(.turnCompleted(status: .failed, error: error))
+            onEvent?(.turnCompleted(status: .failed, error: error, identity: identity))
         } else {
-            onEvent?(.turnCompleted(status: .completed, error: nil))
+            onEvent?(.turnCompleted(status: .completed, error: nil, identity: identity))
         }
         interruptRequested = false
     }
@@ -1127,7 +1132,7 @@ final class OmpSession: ProviderSession {
         removeLaunchFiles()
         if turnActive {
             turnActive = false
-            onEvent?(.turnCompleted(status: interruptRequested ? .interrupted : .failed, error: tail.flatMap { $0.isEmpty ? nil : $0 }))
+            onEvent?(.turnCompleted(status: interruptRequested ? .interrupted : .failed, error: tail.flatMap { $0.isEmpty ? nil : $0 }, identity: clientTurnID.map(ProviderTurnCompletion.client)))
         }
         guard !stopped else { return }
         started = false

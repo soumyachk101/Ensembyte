@@ -286,7 +286,7 @@ class OpenAICompatibleSession: ProviderSession {
 
     private func performTurn(_ input: TurnInput) async throws {
         guard !Task.isCancelled else {
-            await finishInterrupted()
+            finishInterrupted(turnID: input.clientTurnID)
             return
         }
         guard sessionID != nil, !isStopping else { throw ProviderError.notRunning }
@@ -410,34 +410,34 @@ class OpenAICompatibleSession: ProviderSession {
                 if !shouldContinue || interrupted { break }
             }
         } catch is CancellationError {
-            await finishInterrupted()
+            finishInterrupted(turnID: input.clientTurnID)
             return
         } catch let error as ProviderError {
-            onEvent?(.turnCompleted(status: .failed, error: error.localizedDescription))
+            onEvent?(.turnCompleted(status: .failed, error: error.localizedDescription, identity: input.clientTurnID.map(ProviderTurnCompletion.client)))
             return
         } catch {
             if interrupted || Task.isCancelled {
-                await finishInterrupted()
+                finishInterrupted(turnID: input.clientTurnID)
             } else {
-                onEvent?(.turnCompleted(status: .failed, error: friendlyError(error.localizedDescription, statusCode: 0)))
+                onEvent?(.turnCompleted(status: .failed, error: friendlyError(error.localizedDescription, statusCode: 0), identity: input.clientTurnID.map(ProviderTurnCompletion.client)))
             }
             return
         }
 
         if interrupted || Task.isCancelled {
-            await finishInterrupted()
+            finishInterrupted(turnID: input.clientTurnID)
             return
         }
         if hitCeiling {
             // The tool results are in history, so "continue" resumes cleanly.
             onEvent?(.notice(Notice(level: .warning, message: "\(config.title) paused after \(Self.maxRoundsPerTurn) rounds of tool calls in one turn. Say “continue” to pick up where it left off.")))
-            onEvent?(.turnCompleted(status: .interrupted, error: nil))
+            onEvent?(.turnCompleted(status: .interrupted, error: nil, identity: input.clientTurnID.map(ProviderTurnCompletion.client)))
             return
         }
         if interactionMode == .plan, !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             onEvent?(.planCompleted(id: nextID("plan"), markdown: finalText))
         }
-        onEvent?(.turnCompleted(status: .completed, error: nil))
+        onEvent?(.turnCompleted(status: .completed, error: nil, identity: input.clientTurnID.map(ProviderTurnCompletion.client)))
     }
 
     func interrupt() async {
@@ -811,10 +811,10 @@ class OpenAICompatibleSession: ProviderSession {
         message.isEmpty ? "\(config.title) stopped before finishing." : message
     }
 
-    private func finishInterrupted() async {
+    private func finishInterrupted(turnID: UUID?) {
         for (_, continuation) in pendingApprovals { continuation.resume(returning: false) }
         pendingApprovals.removeAll()
-        onEvent?(.turnCompleted(status: .interrupted, error: nil))
+        onEvent?(.turnCompleted(status: .interrupted, error: nil, identity: turnID.map(ProviderTurnCompletion.client)))
     }
 
     // MARK: - Tools

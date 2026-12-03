@@ -32,6 +32,8 @@ final class PiSession: ProviderSession {
     private var model: String?
     private var effort: String?
 
+    private var clientTurnID: UUID?
+    private var promptID: String?
     private var turnActive = false
     private var interruptRequested = false
     /// Namespaces ids per launch, so a resumed thread never streams into an old entry.
@@ -179,6 +181,8 @@ final class PiSession: ProviderSession {
             process.send(["type": .string("set_thinking_level"), "level": .string(wanted)])
             effort = wanted
         }
+        guard !turnActive, self.process === process else { throw ProviderError.notRunning }
+        clientTurnID = input.clientTurnID
         turnActive = true
         interruptRequested = false
         turnError = nil
@@ -187,7 +191,9 @@ final class PiSession: ProviderSession {
         toolNames.removeAll()
         toolInputs.removeAll()
         editSnapshots.removeAll()
-        var prompt: JSONValue = ["type": .string("prompt"), "message": .string(input.text)]
+        let id = "ensembyte-turn-\(turnCounter)"
+        promptID = id
+        var prompt: JSONValue = ["type": "prompt", "id": .string(id), "message": .string(input.text)]
         let images: [JSONValue] = input.images.compactMap { image in
             guard image.isImage, let data = try? Data(contentsOf: image.url) else { return nil }
             return ["type": "image", "data": .string(data.base64EncodedString()), "mimeType": .string(image.mimeType)]
@@ -306,7 +312,7 @@ final class PiSession: ProviderSession {
             guard let id = message["id"]?.string else { return }
             if let continuation = pendingResponses.removeValue(forKey: id) {
                 continuation.resume(returning: message)
-            } else if message["command"]?.string == "prompt", message["success"]?.bool == false {
+            } else if id == promptID, message["command"]?.string == "prompt", message["success"]?.bool == false {
                 turnError = message["error"]?.string ?? message["message"]?.string ?? "Pi reported an error."
                 finishTurn()
             }
@@ -516,6 +522,9 @@ final class PiSession: ProviderSession {
     private func finishTurn() {
         guard turnActive else { return }
         turnActive = false
+        let identity = clientTurnID.map(ProviderTurnCompletion.client)
+        clientTurnID = nil
+        promptID = nil
         let error = turnError
         turnError = nil
         // Plan mode is the gate's read-only turn: its final reply is the plan.
@@ -524,11 +533,11 @@ final class PiSession: ProviderSession {
             onEvent?(.planCompleted(id: "\(launchID)-plan-\(turnCounter)", markdown: lastReplyText))
         }
         if interruptRequested {
-            onEvent?(.turnCompleted(status: .interrupted, error: nil))
+            onEvent?(.turnCompleted(status: .interrupted, error: nil, identity: identity))
         } else if let error {
-            onEvent?(.turnCompleted(status: .failed, error: error))
+            onEvent?(.turnCompleted(status: .failed, error: error, identity: identity))
         } else {
-            onEvent?(.turnCompleted(status: .completed, error: nil))
+            onEvent?(.turnCompleted(status: .completed, error: nil, identity: identity))
         }
         interruptRequested = false
     }
@@ -643,7 +652,7 @@ final class PiSession: ProviderSession {
         process = nil
         if turnActive {
             turnActive = false
-            onEvent?(.turnCompleted(status: interruptRequested ? .interrupted : .failed, error: tail.flatMap { $0.isEmpty ? nil : $0 }))
+            onEvent?(.turnCompleted(status: interruptRequested ? .interrupted : .failed, error: tail.flatMap { $0.isEmpty ? nil : $0 }, identity: clientTurnID.map(ProviderTurnCompletion.client)))
         }
         guard !stopped else { return }
         started = false
