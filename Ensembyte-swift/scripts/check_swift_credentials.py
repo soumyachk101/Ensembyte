@@ -1,4 +1,4 @@
-# [INPUT]: Scans Swift application source or a macOS app bundle supplied on the command line.
+# [INPUT]: Scans Swift source, its Git index, or a macOS app bundle.
 # [OUTPUT]: Reports credential indicators and scan failures without printing paths or matches.
 # [POS]: Guards DMG packaging before the app is signed or copied into the disk image.
 # [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 
 
@@ -54,11 +55,40 @@ def scan(path):
     return matches
 
 
+def index_contains_forbidden_resource(source, git):
+    if not git.is_absolute() or not git.is_file() or not os.access(git, os.X_OK):
+        raise ValueError("Git must be an absolute executable file")
+    root = source.resolve(strict=True)
+    pathspec = f":(icase,literal){root.name}/Resources/{FORBIDDEN_NAME}"
+    result = subprocess.run(
+        [str(git), "-c", "core.fsmonitor=false", "ls-files", "--error-unmatch", "--", pathspec],
+        cwd=root.parent,
+        env={
+            "PATH": os.defpath,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_TERMINAL_PROMPT": "0",
+        },
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=15,
+    )
+    if result.returncode not in (0, 1):
+        raise ValueError("could not read the Git index")
+    return result.returncode == 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="Check Swift source or an app bundle for credentials.")
     parser.add_argument("--source", type=Path, help="Swift application source directory")
     parser.add_argument("--bundle", type=Path, help="Built macOS app bundle")
+    parser.add_argument("--git-index", type=Path, help="Check the source index with this resolved Git executable")
     options = parser.parse_args()
+    if options.git_index is not None and options.source is None:
+        parser.error("--git-index requires --source")
     if options.source is None and options.bundle is None:
         parser.error("provide --source or --bundle")
 
@@ -77,6 +107,16 @@ def main():
         if matches:
             print(f"credential scan: {label} has {matches} file(s) with credential indicators", file=sys.stderr)
             status = max(status, 1)
+    if options.git_index is not None:
+        try:
+            indexed = index_contains_forbidden_resource(options.source, options.git_index)
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+            print("credential scan: could not scan Git index", file=sys.stderr)
+            status = 2
+        else:
+            if indexed:
+                print("credential scan: Git index includes a forbidden resource", file=sys.stderr)
+                status = max(status, 1)
     return status
 
 

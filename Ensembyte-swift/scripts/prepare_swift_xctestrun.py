@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""[INPUT]: Accepts a generated Xcode test plan and a fresh test home path.
+"""[INPUT]: Accepts a generated test plan, a fresh test home, and the resolved fixture Git.
 [OUTPUT]: Writes a test plan that isolates the app host and test subprocesses.
 [POS]: Runs between Swift build-for-testing and test-without-building.
 [PROTOCOL]: Update this header on change, then check AGENTS.md
 """
 
 import argparse
+import os
 import plistlib
 from pathlib import Path
 
 
-def prepare(source: Path, output: Path, home: Path) -> None:
+def prepare(source: Path, output: Path, home: Path, git_executable=None) -> None:
     with source.open("rb") as stream:
         plan = plistlib.load(stream)
     if not isinstance(plan, dict):
@@ -38,6 +39,11 @@ def prepare(source: Path, output: Path, home: Path) -> None:
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
         "ENSEMBYTE_UNIT_TEST_HOST": "1",
     }
+    if git_executable is not None:
+        if not git_executable.is_absolute() or not git_executable.is_file() or not os.access(git_executable, os.X_OK):
+            raise ValueError("the fixture Git executable must be an absolute executable file")
+        environment["ENSEMBYTE_TEST_GIT_EXECUTABLE"] = str(git_executable.resolve(strict=True))
+
     for target in targets:
         target.setdefault("EnvironmentVariables", {}).update(environment)
         if "TestingEnvironmentVariables" in target:
@@ -53,8 +59,9 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("home", type=Path)
+    parser.add_argument("--git-executable", type=Path)
     args = parser.parse_args()
     try:
-        prepare(args.source, args.output, args.home)
+        prepare(args.source, args.output, args.home, args.git_executable)
     except (OSError, ValueError, TypeError, KeyError, plistlib.InvalidFileException) as error:
         parser.exit(1, f"Cannot prepare Swift tests: {error}\n")

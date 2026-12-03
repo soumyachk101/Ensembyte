@@ -4,6 +4,7 @@
 # [PROTOCOL]: Update this header on change, then check AGENTS.md
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -70,6 +71,51 @@ class CredentialScanTests(unittest.TestCase):
         result = self.scan("--bundle", self.app)
         self.assertEqual(result.returncode, 2)
         self.assertNotIn(b"outside", result.stdout + result.stderr)
+
+    def test_rejects_an_indexed_resource_missing_from_a_linked_worktree(self):
+        executable = shutil.which("git")
+        self.assertIsNotNone(executable)
+        repo = self.root / "repository"
+        repo.mkdir()
+        git_environment = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(self.root),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+
+        def git(directory, *args):
+            subprocess.run(
+                [executable, "-C", str(directory), *map(str, args)],
+                env=git_environment, capture_output=True, check=True, timeout=10,
+            )
+
+        git(repo, "init", "--quiet")
+        git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--quiet", "--allow-empty", "-m", "Synthetic fixture")
+        linked = self.root / "linked"
+        git(repo, "worktree", "add", "--quiet", "--detach", linked, "HEAD")
+        source = linked / "Ensembyte"
+        resource = source / "Resources" / "GitHubAppPrivateKey.pem"
+        resource.parent.mkdir(parents=True)
+        resource.write_bytes(b"synthetic placeholder")
+        git(linked, "add", "--", resource)
+        resource.unlink()
+
+        result = self.scan("--source", source, "--git-index", executable)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"Git index", result.stderr)
+        self.assertNotIn(b"GitHubAppPrivateKey", result.stderr)
+
+        git(linked, "rm", "--cached", "--force", "--quiet", "--", resource)
+        self.assertEqual(self.scan("--source", source, "--git-index", executable).returncode, 0)
+
+    def test_git_index_scan_fails_closed_outside_a_repository(self):
+        executable = shutil.which("git")
+        self.assertIsNotNone(executable)
+        result = self.scan("--source", self.source, "--git-index", executable)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"could not scan Git index", result.stderr)
 
     def test_packager_rejects_credential_before_preparing_disk_image(self):
         (self.resources / "opaque-resource").write_bytes(TOKEN)
