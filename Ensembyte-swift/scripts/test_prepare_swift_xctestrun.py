@@ -24,10 +24,10 @@ class TestXCTestEnvironment(unittest.TestCase):
         self.output = self.root / "CoreTests-Isolated.xctestrun"
         self.home = self.root / "session home"
 
-    def prepare(self, plan):
+    def prepare(self, plan, *arguments):
         self.source.write_bytes(plistlib.dumps(plan))
         return subprocess.run(
-            [sys.executable, str(SCRIPT), str(self.source), str(self.output), str(self.home)],
+            [sys.executable, str(SCRIPT), str(self.source), str(self.output), str(self.home), *arguments],
             capture_output=True,
             text=True,
             check=False,
@@ -68,6 +68,28 @@ class TestXCTestEnvironment(unittest.TestCase):
         self.assertEqual(self.prepare(before).returncode, 0)
         for config in plistlib.loads(self.output.read_bytes())["TestConfigurations"]:
             self.check_target(config["TestTargets"][0])
+
+    def test_passes_a_resolved_executable_to_the_test_process(self):
+        git = self.root / "fixture git"
+        git.write_bytes(b"#!/bin/sh\nexit 0\n")
+        git.chmod(0o700)
+        target = self.fixture_target()
+        target["TestingEnvironmentVariables"] = {"ENSEMBYTE_TEST_GIT_EXECUTABLE": "/stale"}
+        result = self.prepare({"EnsembyteCoreTests": target}, "--git-executable", str(git))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        isolated = plistlib.loads(self.output.read_bytes())["EnsembyteCoreTests"]
+        for key in ("EnvironmentVariables", "TestingEnvironmentVariables"):
+            self.assertEqual(isolated[key]["ENSEMBYTE_TEST_GIT_EXECUTABLE"], str(git))
+
+    def test_rejects_an_unusable_git_executable_before_creating_the_plan(self):
+        git = self.root / "non-executable"
+        git.write_bytes(b"fixture")
+        git.chmod(0o600)
+        result = self.prepare({"EnsembyteCoreTests": self.fixture_target()}, "--git-executable", str(git))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Git executable", result.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.home.exists())
 
     def test_rejects_plans_without_test_targets(self):
         result = self.prepare({"__xctestrun_metadata__": {"FormatVersion": 2}, "TestConfigurations": []})

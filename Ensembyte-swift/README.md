@@ -73,29 +73,54 @@ xcodebuild -project Ensembyte.xcodeproj -scheme Ensembyte -configuration Debug \
 
 ### Native tests and CI
 
-From `Ensembyte-swift/`, run the same verification entry point as CI.
+From `Ensembyte-swift/`, run the native verification gate on Apple silicon.
 
 ```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_*.py'
 scripts/test_swift.sh
-python3 -m unittest discover -s scripts -p 'test_prepare_swift_xctestrun.py'
-python3 -m unittest discover -s scripts -p 'test_check_swift_credentials.py'
 ```
 
-The script prints its output directory and writes `Test.xcresult` there. Pass
-an empty directory as the first argument to choose the location. The
-`EnsembyteCoreTests` scheme builds an unsigned Debug host. The test runner
-uses a fresh home directory, skips interactive app startup, and runs with
-local fixtures. An Apple Developer account and provider credentials are
-unnecessary.
+The helper suite uses OpenSSL 3 to exercise signing with disposable fixture
+keys. The native runner prints its output directory and writes
+`Verification.txt` and `Test.xcresult`. Give each run a new, empty directory
+if you choose the output path yourself. `Verification.txt` records the
+source revision, working-tree state, and native toolchain.
 
-Earlier Swift CI used Xcode 16 with a macOS 15 deployment override and
-stopped after building. Swift CI now selects Xcode 26.6 on the arm64 macOS
-26 runner, uses the project deployment target, and uploads XCTest results.
-The isolated GitHub runner trusts the single reviewed SwiftTerm plugin revision.
-Review a dependency update before changing that fingerprint. With a fresh local
-Xcode profile, approve the matching SwiftTerm plugin in Xcode before running tests.
-An incompatible host, a missing SDK, or a missing test result cannot count
-as a pass.
+The shared XCTest scheme builds an unsigned Debug host. The runner gives it a
+fresh home and supplies the absolute Git executable from the selected Xcode
+toolchain. Before launching XCTest, the runner scans the source tree and
+checks the real Git index from the command-line verification process. This
+keeps linked-worktree metadata access out of the app host. XCTest checks
+source and bundle contents and uses local Git fixture repositories.
+The isolated test host skips interactive startup and uses synthetic
+fixtures. Building and running this gate requires no Apple Developer account
+or provider credentials.
+
+For Release qualification, use a separate, empty derived-data path and scan the
+built app before staging it.
+
+```sh
+release_root="$(mktemp -d "${TMPDIR:-/tmp}/ensembyte-swift-release.XXXXXX")"
+xcodebuild -project Ensembyte.xcodeproj -scheme Ensembyte -configuration Release \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath "$release_root" \
+  -onlyUsePackageVersionsFromResolvedFile ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+python3 scripts/check_swift_credentials.py --bundle "$release_root/Build/Products/Release/Ensembyte.app"
+```
+
+Swift CI and Swift CodeQL select Xcode 26.6 on the arm64 macOS 26 runner.
+Both authorize the reviewed SwiftTerm plugin against the checked-in pin and
+keep the project's deployment target. Swift CodeQL uses a traced build with
+Rosetta 2. Local Xcode 27 development builds have separate results because the
+traced scanner requires the older toolchain.
+[GitHub's CodeQL toolchain guidance](https://blog.github.com/changelog/2026-10-19-codeql-changes-for-macos-27-xcode-27-and-swift-6-4/)
+
+Use the run SHA to match GitHub evidence to the revision under review. The
+native workflow uploads its result bundle and verification record.
+A pending or queued run has no result. A cancelled run can be superseded by
+another run in its concurrency group. Require a completed result for the
+intended SHA before calling that hosted check verified.
+[macOS workflow](https://github.com/soumyachk101/Ensembyte/actions/workflows/swift-macos.yml)
+[CodeQL workflow](https://github.com/soumyachk101/Ensembyte/actions/workflows/codeql.yml)
 
 ## Packaging the macOS DMG
 

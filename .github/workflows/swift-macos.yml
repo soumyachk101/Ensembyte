@@ -47,22 +47,9 @@ jobs:
 
       - name: Trust the reviewed SwiftTerm build plugin
         run: |
-          python3 - <<'PYTHON'
-          import json
-          from pathlib import Path
-
-          reviewed = "5d14406844143538cd8f8851d2d8a67c1fe443e5"
-          lockfile = Path("Ensembyte.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
-          pins = json.loads(lockfile.read_text())["pins"]
-          pin = next((entry for entry in pins if entry["identity"] == "swiftterm"), {})
-          if pin.get("location") != "https://github.com/migueldeicaza/SwiftTerm" or pin.get("state", {}).get("revision") != reviewed:
-              raise SystemExit("Review SwiftTerm and update the Xcode plugin fingerprint before changing its pin.")
-
-          security = Path.home() / "Library/org.swift.swiftpm/security"
-          security.mkdir(parents=True, exist_ok=True)
-          approval = [{"fingerprint": reviewed, "packageIdentity": "swiftterm", "targetName": "SwiftTermBuildInfoPlugin"}]
-          (security / "plugins.json").write_text(json.dumps(approval))
-          PYTHON
+          python3 scripts/trust_swiftterm_plugin.py \
+            Ensembyte.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved \
+            "$HOME/Library/org.swift.swiftpm/security/plugins.json"
 
       - name: Check Swift fixture formatting
         run: |
@@ -71,8 +58,9 @@ jobs:
 
       - name: Run build helper tests
         run: |
-          python3 -m unittest discover -s scripts -p 'test_prepare_swift_xctestrun.py'
-          python3 -m unittest discover -s scripts -p 'test_check_swift_credentials.py'
+          ENSEMBYTE_OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          "$ENSEMBYTE_OPENSSL" version | grep -q '^OpenSSL 3[.]'
+          ENSEMBYTE_OPENSSL="$ENSEMBYTE_OPENSSL" python3 -m unittest discover -s scripts -p 'test_*.py'
 
       - name: Build and test with local fixtures
         run: scripts/test_swift.sh "$RUNNER_TEMP/ensembyte-swift"
@@ -82,7 +70,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: swift-xctest-results
-          path: ${{ runner.temp }}/ensembyte-swift/Test.xcresult
+          path: |
+            ${{ runner.temp }}/ensembyte-swift/Test.xcresult
+            ${{ runner.temp }}/ensembyte-swift/Verification.txt
           if-no-files-found: ignore
           retention-days: 7
 
