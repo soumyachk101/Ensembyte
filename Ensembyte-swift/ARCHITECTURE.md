@@ -108,6 +108,9 @@ The top-level assembly. Knows about everything.
 - App entry and lifecycle, settings model and defaults. GitHubConnection supplies GitHub credentials to the login environment for app-owned GitHub operations. The login environment checks expiry at use and keeps the credential out of terminal and provider processes.
 - Project library, thread runtime, and capture system.
 - The runtime layer: `ThreadRuntime`, `AutoContinue`, and `LimitHandoff` that drive background agent execution and recovery.
+- Account-capable sessions keep their launch account for reuse and reopen. Usage observations retain their account and reading time. Recent history stays in memory for the current app session.
+- A thread document stores the continuation under a per-thread lock. A claim compares the expected disk state before it commits. Automatic continuation checks the bound upstream session and a provider principal. Codex supplies the principal when its account endpoint provides the user ID. A claim restored after restart requires review.
+- An approved handoff commits its destination identity with cancellation of the source wait. Startup restores the unsent draft to that destination and preserves any existing draft or explicit discard.
 - Every feature view: sidebar, chat, composer, changes, terminal, palette, settings, usage, tour.
 - Welcome tour on first launch (six pages of real captures).
 - Notification and permission handling.

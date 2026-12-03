@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider configuration, messages, local and upstream turn identities.
- * [OUTPUT]: Defines the provider session protocol, turn input and emitted events.
+ * [OUTPUT]: Defines provider launch and resume configuration, turn input, and session events.
  * [POS]: Connects App runtime state to CLI and native provider adapters.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -63,6 +63,8 @@ struct SessionConfiguration: Sendable {
     /// The thread is a voice call's chat: Codex's own sub-agents stay off for it and, with
     /// Hydra on, it delegates through Ensembyte's delegation block like any other lead.
     var isVoiceOrchestrator = false
+    /// When false, startup must load the exact upstream ID.
+    var allowNewSession = true
 }
 
 /// One exchange of a conversation, for replaying it into a session that starts over.

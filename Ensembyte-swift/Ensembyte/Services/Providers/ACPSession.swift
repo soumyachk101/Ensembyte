@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses provider launch configuration, JSON-RPC, and MCP session access.
+ * [OUTPUT]: Launches ACP agents and loads existing sessions when the peer supports it.
+ * [POS]: Enforces the launch policy at the ACP session/load and session/new boundary.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// Spaces out the starts of ACP agent processes. An agent keeps a store of its own on this
@@ -297,16 +303,24 @@ final class ACPSession: ProviderSession {
             "cwd": .string(workingDirectory),
             "mcpServers": MCPProviderConfig.acpServers(for: mcpAccess, allowsHTTP: peerCapabilities?.httpMCP == true),
         ]
-        if let resumeID = configuration.resumeID, peerCapabilities?.loadSession == true {
+        if let resumeID = configuration.resumeID, !resumeID.isEmpty, peerCapabilities?.loadSession == true {
             var params = base
             params["sessionId"] = .string(resumeID)
             isReplaying = true
-            let result = try? await connection.request("session/load", .object(params))
-            isReplaying = false
-            if let result {
+            defer { isReplaying = false }
+            do {
+                let result = try await connection.request("session/load", .object(params))
+                if let loadedID = result["sessionId"]?.string, loadedID != resumeID {
+                    throw ProviderError.failed("The agent did not load the original conversation.")
+                }
                 sessionID = resumeID
                 return result
+            } catch where configuration.allowNewSession && !Task.isCancelled {
+                // Manual startup may recover in the same account with a new session.
             }
+        }
+        guard configuration.allowNewSession else {
+            throw ProviderError.failed("The agent cannot load the original conversation.")
         }
         let result = try await connection.request("session/new", .object(base))
         sessionID = result["sessionId"]?.string

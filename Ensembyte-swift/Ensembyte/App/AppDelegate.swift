@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses AppKit application events, the window model, and MCP tool approval requests.
- * [OUTPUT]: Coordinates launch, termination, notifications, and secure MCP confirmation.
+ * [OUTPUT]: Coordinates launch, wake reconciliation, termination, notifications, and secure MCP confirmation.
  * [POS]: Connects operating-system events and approval presentation to the app.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -30,6 +30,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             Task { await WebsiteCaptures.run(model: windows.model) }
             return
         }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(reconcileContinuationsAfterWake(_:)),
+            name: NSWorkspace.didWakeNotification, object: nil
+        )
         MCPProxy.shared.setToolConfirmation { server, tool, preview in
             await Self.confirmMCPTool(server: server, tool: tool, preview: preview)
         }
@@ -46,6 +50,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             UpdateInstallProgress.shared.armCelebration()
             windows.showSettings(page: .about)
         }
+    }
+
+    @objc private func reconcileContinuationsAfterWake(_ notification: Notification) {
+        guard let model, model.isLibraryLoaded else { return }
+        Task { await model.autoContinue.reconcile(model.threads.map(\.id), afterWake: true) }
     }
 
     private static func confirmMCPTool(server: String, tool: String, preview: String?) async -> Bool {

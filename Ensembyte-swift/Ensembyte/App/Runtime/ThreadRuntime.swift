@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider sessions, lifecycle gates, Hydra graph reservations, and app storage and workspace services.
- * [OUTPUT]: Applies provider events to the timeline, streams legacy delegation, admits complete Hydra graphs, and protects transcript originals.
+ * [OUTPUT]: Binds provider sessions to accounts, verifies continuations, and applies provider and Hydra events to the timeline.
  * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -218,6 +218,10 @@ final class ThreadRuntime {
     /// as a message: the source's prompt goes out ahead of the first ordinary message
     /// (see `startTurn`), and never becomes part of the user's own message or draft.
     private(set) var continuation: ThreadContinuation?
+    private(set) var continuationCheckpoint: ContinuationCheckpoint?
+    private var persistedHandoffDraft: ContinuationHandoffIntent?
+    @ObservationIgnored private var writingContinuation = false
+    @ObservationIgnored private var continuationWriteUnconfirmed = false
     private(set) var phase: RuntimePhase = .idle
     private(set) var isReverting = false
     private var requests = RuntimeRequests()
@@ -491,6 +495,8 @@ final class ThreadRuntime {
     @ObservationIgnored private var unsentSessionID: String?
     @ObservationIgnored private var lastFlushAt = ContinuousClock.now - .seconds(1)
     @ObservationIgnored private var sessionSignature: SessionSignature?
+    @ObservationIgnored private var sessionIdentity: String?
+    @ObservationIgnored private var requiredSessionID: String?
     /// Whether the anti-slop policy has already gone out as a fallback prefix on this
     /// session. The providers that cannot keep it in a system prompt get it once, with
     /// the first turn that carries text; a restarted, retried or explicitly compacted
@@ -630,9 +636,7 @@ final class ThreadRuntime {
         /// The anti-slop policy travels with the session, so flipping the setting
         /// restarts it and the policy in force is the one the session was made with.
         var antiSlopEnabled: Bool
-        /// The account's home the CLI runs in: switching the provider's account restarts the
-        /// session on the next send, resuming the same conversation from the shared history.
-        var accountHome: String?
+        var accountID: UUID?
     }
 
     init(threadID: UUID, app: AppModel) {
@@ -711,6 +715,12 @@ final class ThreadRuntime {
         }
         usage = usage ?? document.usage
         continuation = document.continuation ?? continuation
+        continuationCheckpoint = document.continuationCheckpoint ?? continuationCheckpoint
+        if let handoff = document.handoffDraft, handoff.destinationThreadID == threadID,
+           thread?.providerAccountID == handoff.destinationAccountID, thread?.provider == handoff.destinationProvider {
+            persistedHandoffDraft = handoff
+            if draft.isEmpty { draft.text = handoff.draftText }
+        }
         followUps = document.followUps.filter { !$0.isEmpty } + followUps
         hydraMerges = document.hydraMerges + hydraMerges
         // Thinking with no text is nothing to show or keep: Claude Code redacts its
@@ -837,6 +847,7 @@ final class ThreadRuntime {
         // load-time flag skips the lastStatus == .interrupted guard (the mark belongs to
         // the previous session, not a stop the user just made), so even a thread that was
         // stopped — or still running — when the app quit gets its prompts back to work.
+        if case .claimed = continuationCheckpoint?.state { return }
         flushFollowUpsIfIdle(resuming: true)
     }
 
@@ -948,6 +959,24 @@ final class ThreadRuntime {
         // With every message going to a head, the lead stays idle for the reports.
         if dispatchSentHead(text: outgoing, attachments: attachments) { return }
         Task { await ensureLoaded(); await startTurn(text: outgoing, attachments: attachments) }
+    }
+
+    var hasHandoffDraft: Bool { persistedHandoffDraft != nil }
+
+    func discardHandoffDraft() async {
+        let previous = draft
+        guard await clearPersistedHandoffDraft() else {
+            app?.showToast("The recovered draft could not be discarded.")
+            return
+        }
+        if draft == previous { draft = ComposerDraft() }
+    }
+
+    private func clearPersistedHandoffDraft() async -> Bool {
+        guard let intent = persistedHandoffDraft else { return true }
+        guard await DiskWriter.shared.clearHandoffDraft(intent) else { return false }
+        if persistedHandoffDraft == intent { persistedHandoffDraft = nil }
+        return true
     }
 
     func sendHydraBrief(_ text: String, attachments: [Attachment]) {
@@ -1376,7 +1405,7 @@ final class ThreadRuntime {
     /// brief to a head, shown as a pill rather than a plain bubble.
     private func startTurn(
         text: String, attachments: [Attachment], hydraHeads: [Int]? = nil,
-        hydraBrief: Bool = false, hydraTimeoutReport: Bool = false
+        hydraBrief: Bool = false, hydraTimeoutReport: Bool = false, continuationTurnID: UUID? = nil
     ) async {
         // A new turn must not race a provider-side archive. This wait occurs before
         // claiming the idle runtime, and the same session is restored before sending.
@@ -1388,7 +1417,7 @@ final class ThreadRuntime {
         }
         guard phase == .idle, !isReverting else {
             if finishUnstartedGraphHead(hydraBrief: hydraBrief, hydraTimeoutReport: hydraTimeoutReport, reason: "The head could not start its assigned turn.") { return }
-            enqueueFollowUp(text: text, attachments: attachments)
+            if continuationTurnID == nil { enqueueFollowUp(text: text, attachments: attachments) }
             return
         }
         guard let app, let initialThread = app.thread(threadID), let project = app.project(initialThread.projectID) else {
@@ -1411,11 +1440,32 @@ final class ThreadRuntime {
         }
         guard !initialThread.isArchived else {
             if finishUnstartedGraphHead(hydraBrief: hydraBrief, hydraTimeoutReport: hydraTimeoutReport, reason: "The head was archived before its turn started.") { return }
-            enqueueFollowUp(text: text, attachments: attachments)
+            if continuationTurnID == nil { enqueueFollowUp(text: text, attachments: attachments) }
             return
+        }
+        if let continuationTurnID {
+            guard acceptsContinuation(continuationTurnID) else { return }
+        } else if continuationCheckpoint?.state == .waiting {
+            guard await app.autoContinue.cancelWait(threadID), phase == .idle, thread == initialThread else {
+                enqueueFollowUp(text: text, attachments: attachments)
+                return
+            }
+        } else if continuationWriteUnconfirmed, let checkpoint = continuationCheckpoint {
+            guard await writeContinuation(checkpoint, replacing: checkpoint), phase == .idle, thread == initialThread else {
+                enqueueFollowUp(text: text, attachments: attachments)
+                return
+            }
+        }
+        if continuationTurnID == nil, persistedHandoffDraft != nil {
+            guard await clearPersistedHandoffDraft(), phase == .idle, thread == initialThread else {
+                if draft.isEmpty { draft = ComposerDraft(text: text, attachments: attachments) }
+                app.showToast("The recovered draft could not be prepared for sending.")
+                return
+            }
         }
         let turnIndex = (turns.map(\.index).max() ?? -1) + 1
         var turn = TurnRecord(index: turnIndex)
+        if let continuationTurnID { turn.id = continuationTurnID }
         let userItem = TimelineItem(turnID: turn.id, content: .user(UserMessage(text: text, attachments: attachments, hydraHeads: hydraHeads, hydraBrief: hydraBrief ? true : nil)))
         turn.userItemID = userItem.id
         turns.append(turn)
@@ -1531,7 +1581,13 @@ final class ThreadRuntime {
             // afterwards rather than handed back as a value, because a session is not
             // Sendable and this task is one of its own.
             if let warmup { await warmup.value }
-            let start = Task { () async throws -> Void in _ = try await self.ensureSession(directory: directory) }
+            let start = Task { () async throws -> Void in
+                if continuationTurnID != nil {
+                    _ = try await self.resumeBoundSession(directory: directory)
+                } else {
+                    _ = try await self.ensureSession(directory: directory)
+                }
+            }
             if await checkpoint.value {
                 updateTurn(turn.id) { $0.baseCheckpoint = checkpointRef }
             }
@@ -1604,6 +1660,13 @@ final class ThreadRuntime {
             // the send about to run, so a turn that aborts while starting keeps it waiting.
             if let notice = hydraBudget.takeDropNotice() {
                 prompt = notice + prompt
+            }
+            if let continuationTurnID {
+                guard let codex = session as? CodexSession, let principal = continuationCheckpoint?.principal,
+                      await currentPrincipal(codex) == principal,
+                      self.session === session, acceptsContinuation(continuationTurnID, starting: true) else {
+                    throw ProviderError.failed("The original account or session changed before continuation.")
+                }
             }
             phase = .running
             try await session.send(TurnInput(
@@ -1692,8 +1755,57 @@ final class ThreadRuntime {
         }
     }
 
-    private func ensureSession(directory: String, allowNewSession: Bool = true) async throws -> any ProviderSession {
+    /// Prepares a persisted account-owned session for durable continuation.
+    func resumeBoundSession(directory: String) async throws -> any ProviderSession {
+        guard let thread, thread.providerAccountID != nil else {
+            throw ProviderError.failed("Confirm which account owns this conversation before continuing automatically.")
+        }
+        guard thread.provider == .codex || thread.provider == .grok else {
+            throw ProviderError.failed("\(thread.provider.displayName) cannot verify exact resume for automatic continuation.")
+        }
+        return try await ensureSession(directory: directory, allowNewSession: false)
+    }
+
+    func ensureSession(directory: String, allowNewSession: Bool = true) async throws -> any ProviderSession {
         guard let app, let thread = app.thread(threadID) else { throw ProviderError.notRunning }
+        if !allowNewSession && thread.providerSessionID?.isEmpty != false {
+            throw ProviderError.failed("The original conversation has no upstream session ID to resume.")
+        }
+        let account = try app.providers.accounts.accountForSession(
+            thread.provider, boundAccountID: thread.providerAccountID, resuming: thread.providerSessionID != nil
+        )
+        let legacyResume = thread.provider.supportsAccounts && thread.providerAccountID == nil && thread.providerSessionID != nil
+        let mayStartNewSession = allowNewSession && !legacyResume
+        let expectedSessionID = mayStartNewSession ? nil : thread.providerSessionID
+        let launchEpoch = sessionEpoch
+
+        func validateLaunchTarget() throws {
+            guard !Task.isCancelled, let current = app.thread(threadID),
+                  current.provider == thread.provider, current.projectID == thread.projectID,
+                  current.worktreePath == thread.worktreePath, current.providerAccountID == thread.providerAccountID,
+                  current.providerAccountPrincipal == thread.providerAccountPrincipal,
+                  current.providerSessionID == thread.providerSessionID, current.providerResumeAt == thread.providerResumeAt else {
+                throw CancellationError()
+            }
+            if let account {
+                guard app.providers.isLiveAccount(account) else {
+                    throw ProviderError.failed("This conversation’s account is being removed.")
+                }
+                let boundAccountID = legacyResume ? nil : account.id
+                guard try app.providers.accounts.accountForSession(
+                    thread.provider, boundAccountID: boundAccountID, resuming: legacyResume
+                )?.id == account.id else {
+                    throw CancellationError()
+                }
+                if app.providers.accountState(account.id).auth == .signedOut {
+                    throw ProviderError.failed(
+                        "Sign in to this conversation’s \(thread.provider.displayName) account in Settings → Providers."
+                    )
+                }
+            }
+        }
+
+        try validateLaunchTarget()
         // Copilot switches modes live, except that Auto's assisted-approval judge is a
         // session flag: entering or leaving Auto resumes the session with it set right.
         let copilotLaunchMode: RuntimeMode? = thread.provider == .copilot && thread.runtimeMode == .auto ? .auto : nil
@@ -1707,6 +1819,8 @@ final class ThreadRuntime {
         // Claude, Codex and Copilot define the lead's Hydra policy at launch, with their own
         // sub-agent tool switched off; the API providers put it in their system prompt.
         // Either way the team is part of the session, and a change to it restarts one.
+        guard sessionEpoch == launchEpoch, !isStartingSession else { throw CancellationError() }
+        try validateLaunchTarget()
         let hydra = Self.keepsHydraPolicyInSystemPrompt(thread.provider) ? app.hydraLaunch(for: thread) : nil
         let signature = SessionSignature(
             provider: thread.provider,
@@ -1718,23 +1832,50 @@ final class ThreadRuntime {
             launchInteraction: thread.provider == .antigravity || thread.provider == .omp ? thread.interactionMode : nil,
             hydra: hydra,
             antiSlopEnabled: app.settings.antiSlopEnabled,
-            accountHome: app.providers.accounts.activeAccount(for: thread.provider)?.home
+            accountID: account?.id
         )
-        if let session, session.isRunning, sessionSignature == signature {
+        if let session, session.isRunning, sessionSignature == signature,
+           expectedSessionID == nil || expectedSessionID == sessionIdentity {
+            if let expected = thread.providerAccountPrincipal, let codex = session as? CodexSession {
+                guard await currentPrincipal(codex) == expected, self.session === session else {
+                    throw ProviderError.failed("Sign in as the original account to continue this conversation.")
+                }
+                try validateLaunchTarget()
+            }
             if let codex = session as? CodexSession, thread.hydra?.codexHistoryArchived == true {
                 try await codex.restoreHeadHistory()
+                guard sessionEpoch == launchEpoch, self.session === session else { throw CancellationError() }
+                try validateLaunchTarget()
                 app.updateHydraHead(threadID) {
                     $0.codexHistoryArchived = false
                     $0.providerHistoryIssue = nil
                 }
             }
+            if let expectedSessionID { requiredSessionID = expectedSessionID }
             return session
         }
         // A message sent right after launch waits for the login shell, where a CLI installed
         // off the fallback PATH is found; this must not read as "not installed".
         await LoginEnvironment.load()
+        guard sessionEpoch == launchEpoch, !isStartingSession else { throw CancellationError() }
+        try validateLaunchTarget()
         releaseSession(stop: true)
         try await waitForReplacedSessions()
+        try validateLaunchTarget()
+        let environment = app.providers.environment(for: thread.provider, account: account)
+
+        func start(_ candidate: any ProviderSession) async throws -> String {
+            session = candidate
+            sessionSignature = signature
+            requiredSessionID = expectedSessionID
+            let returnedID = try await sessionCoordinator.start(candidate)
+            guard session === candidate, !Task.isCancelled else { throw CancellationError() }
+            let reportedID = sessionIdentity ?? returnedID
+            if let expectedSessionID, returnedID != expectedSessionID || reportedID != expectedSessionID {
+                throw ProviderError.failed("The provider did not resume the original conversation.")
+            }
+            return reportedID
+        }
 
         if thread.provider.isAPIKeyBased {
             guard !app.settings.apiKey(for: thread.provider).isEmpty else {
@@ -1745,7 +1886,7 @@ final class ThreadRuntime {
                     provider: thread.provider,
                     executable: nil,
                     workingDirectory: URL(fileURLWithPath: directory),
-                    environment: app.providers.environment(for: thread.provider),
+                    environment: environment,
                     resumeID: resumeID,
                     resumeAt: resumeID == nil ? nil : thread.providerResumeAt,
                     model: thread.model,
@@ -1758,7 +1899,8 @@ final class ThreadRuntime {
                     solo: app.isSingleAgentMode(for: threadID),
                     transcript: apiTranscript(),
                     isHydraHead: thread.hydra?.kind == .ensembyte,
-                    antiSlopEnabled: signature.antiSlopEnabled
+                    antiSlopEnabled: signature.antiSlopEnabled,
+                    allowNewSession: mayStartNewSession
                 )
                 let created: any ProviderSession = switch thread.provider {
                 case .deepseek: DeepSeekSession(configuration: configuration)
@@ -1770,8 +1912,6 @@ final class ThreadRuntime {
                 return created
             }
             var candidate = makeAPISession(resumeID: thread.providerSessionID)
-            session = candidate
-            sessionSignature = signature
             let sessionID: String
             var started = false
             defer {
@@ -1785,19 +1925,20 @@ final class ThreadRuntime {
                 }
             }
             do {
-                sessionID = try await sessionCoordinator.start(candidate)
-            } catch where thread.providerSessionID != nil && thread.providerResumeAt == nil && allowNewSession && session === candidate && !Task.isCancelled {
+                sessionID = try await start(candidate)
+            } catch where thread.providerSessionID != nil && thread.providerResumeAt == nil && mayStartNewSession && session === candidate && !Task.isCancelled {
                 // The session that would not resume is let go of entirely, handler and
                 // all, before the one that starts over takes its place.
                 releaseSession(stop: true)
                 try await waitForReplacedSessions()
+                try validateLaunchTarget()
                 candidate = makeAPISession(resumeID: nil)
-                session = candidate
-                sessionSignature = signature
-                sessionID = try await sessionCoordinator.start(candidate)
+                sessionID = try await start(candidate)
             }
-            guard session === candidate, !Task.isCancelled else { throw CancellationError() }
+            guard session === candidate else { throw CancellationError() }
+            try validateLaunchTarget()
             started = true
+            sessionIdentity = sessionID
             app.updateThread(threadID) { $0.providerSessionID = sessionID }
             return candidate
         }
@@ -1810,7 +1951,7 @@ final class ThreadRuntime {
                 provider: thread.provider,
                 executable: executable,
                 workingDirectory: URL(fileURLWithPath: directory),
-                environment: app.providers.environment(for: thread.provider),
+                environment: environment,
                 resumeID: resumeID,
                 resumeAt: resumeID == nil ? nil : thread.providerResumeAt,
                 model: thread.model,
@@ -1826,7 +1967,8 @@ final class ThreadRuntime {
                 codexHistoryArchived: thread.hydra?.ownedCodexSessionID == resumeID && thread.hydra?.codexHistoryArchived == true,
                 codexHistoryDirectory: thread.hydra?.ownedCodexWorkingDirectory,
                 antiSlopEnabled: signature.antiSlopEnabled,
-                isVoiceOrchestrator: thread.isVoiceSession
+                isVoiceOrchestrator: thread.isVoiceSession,
+                allowNewSession: mayStartNewSession
             )
             let created: any ProviderSession = switch thread.provider {
             case .codex: CodexSession(configuration: configuration)
@@ -1846,10 +1988,9 @@ final class ThreadRuntime {
         }
 
         var candidate = makeSession(resumeID: thread.providerSessionID)
-        session = candidate
-        sessionSignature = signature
         let sessionID: String
         var started = false
+        var discardResumeAnchor = false
         defer {
             if !started {
                 candidate.onEvent = nil
@@ -1861,8 +2002,8 @@ final class ThreadRuntime {
             }
         }
         do {
-            sessionID = try await sessionCoordinator.start(candidate)
-        } catch where allowNewSession && session === candidate && !Task.isCancelled
+            sessionID = try await start(candidate)
+        } catch where mayStartNewSession && session === candidate && !Task.isCancelled
             && !(thread.provider == .codex && thread.hydra?.codexHistoryArchived == true
                 && thread.hydra?.ownedCodexSessionID == thread.providerSessionID && thread.providerSessionID != nil)
             && Self.startsOver(after: error, resuming: thread) {
@@ -1872,8 +2013,9 @@ final class ThreadRuntime {
             // goes with it, and the chat is told its agent starts afresh.
             releaseSession(stop: true)
             try await waitForReplacedSessions()
+            try validateLaunchTarget()
             if Self.lostConversation(error) {
-                app.updateThread(threadID) { $0.providerResumeAt = nil }
+                discardResumeAnchor = true
                 if currentTurnID != nil {
                     appendNotice(.warning, "\(thread.provider.displayName) no longer has this conversation. It starts a new one here, without the messages above.")
                 }
@@ -1881,12 +2023,32 @@ final class ThreadRuntime {
                 appendNotice(.warning, "\(thread.provider.displayName) couldn't pick this conversation back up (\(error.localizedDescription)). It starts a new one here, without the messages above.")
             }
             candidate = makeSession(resumeID: nil)
-            session = candidate
-            sessionSignature = signature
-            sessionID = try await sessionCoordinator.start(candidate)
+            sessionID = try await start(candidate)
         }
-        guard session === candidate, !Task.isCancelled else { throw CancellationError() }
+        guard session === candidate else { throw CancellationError() }
+        try validateLaunchTarget()
+        let principal: ProviderAccountPrincipal?
+        if let codex = candidate as? CodexSession, account != nil, !legacyResume {
+            principal = await currentPrincipal(codex)
+            guard session === candidate else { throw CancellationError() }
+            try validateLaunchTarget()
+            if let expected = thread.providerAccountPrincipal, principal != expected {
+                throw ProviderError.failed("Sign in as the original account to continue this conversation.")
+            }
+        } else {
+            principal = nil
+        }
         started = true
+        let newAccountID = thread.providerSessionID == nil && thread.providerAccountID == nil ? account?.id : nil
+        let mayBindPrincipal = principal != nil && thread.providerAccountPrincipal == nil
+            && (thread.providerSessionID == nil || thread.providerSessionID == sessionID)
+        if discardResumeAnchor || newAccountID != nil || mayBindPrincipal {
+            app.updateThread(threadID) {
+                if discardResumeAnchor { $0.providerResumeAt = nil }
+                if let newAccountID { $0.providerAccountID = newAccountID }
+                if mayBindPrincipal { $0.providerAccountPrincipal = principal }
+            }
+        }
         recordSessionID(sessionID)
         if let codex = candidate as? CodexSession { recoverCrashedCodexTurn(using: codex) }
         if thread.provider == .codex, thread.hydra?.kind == .ensembyte,
@@ -1902,6 +2064,12 @@ final class ThreadRuntime {
             }
         }
         return candidate
+    }
+
+    private func currentPrincipal(_ session: CodexSession) async -> ProviderAccountPrincipal? {
+        guard let status = try? await session.voiceRequest("account/read", ["refreshToken": false], seconds: 5)
+        else { return nil }
+        return ProviderRegistry.codexContinuationPrincipal(fromAccountStatus: status)
     }
 
     /// A completion owns one process incarnation and one completed turn. The strong
@@ -2034,7 +2202,8 @@ final class ThreadRuntime {
     /// through the session (`unsentSessionID`). A thread whose conversation the session
     /// picked up takes the ID at once: a provider may hand out a new one for it.
     private func recordSessionID(_ sessionID: String) {
-        guard let app else { return }
+        guard let app, !sessionID.isEmpty else { return }
+        sessionIdentity = sessionID
         if app.thread(threadID)?.providerSessionID == nil {
             unsentSessionID = sessionID
         } else {
@@ -2604,6 +2773,8 @@ final class ThreadRuntime {
         opensTurnAfterFinish = false
         deferredBackgroundTurnEvents.removeAll()
         sessionSignature = nil
+        sessionIdentity = nil
+        requiredSessionID = nil
         unsentSessionID = nil
         // A new session has a new history: whatever the fallback prefix did in the old
         // one, it has to go out again, and a forwarded context needs a new session to
@@ -2704,7 +2875,14 @@ final class ThreadRuntime {
         }
         switch event {
         case .sessionReady(let sessionID):
-            recordSessionID(sessionID)
+            if isStartingSession {
+                if !sessionID.isEmpty { sessionIdentity = sessionID }
+            } else if let requiredSessionID, sessionID != requiredSessionID {
+                stopSession()
+                appendNotice(.error, "The provider changed the original conversation’s session ID.")
+            } else {
+                recordSessionID(sessionID)
+            }
         case .turnStarted(let providerTurnID):
             if terminalGate.isPreparingTerminalWork(for: currentTurnID) {
                 opensTurnAfterFinish = true
@@ -2832,6 +3010,7 @@ final class ThreadRuntime {
     /// error was taken that way; the caller then neither posts it nor ends the turn.
     private func finishTurnUpdatingCLI(_ error: String, status: TurnStatus, turnID: UUID?) -> Bool {
         guard let turnID, let provider = thread?.provider, ProviderRegistry.updatesOwnCLI(provider),
+              continuationCheckpoint?.state != .claimed(continuationTurnID: turnID),
               ProviderRegistry.needsNewerCLI(error) else { return false }
         // Part of the turn, so the resend's rewind takes it away with the failed attempt.
         appendNotice(.info, "This model needs a newer \(provider.displayName). Updating it, then sending your message again.")
@@ -2962,6 +3141,12 @@ final class ThreadRuntime {
             if let providerAnchor { $0.providerAnchor = providerAnchor }
         }
         settleTodos(status, turnID: turnID)
+        if status == .completed, let previous = continuationCheckpoint, let owner = continuationOwner {
+            var checkpoint = previous
+            if checkpoint.complete(continuationTurnID: turnID, expectedOwner: owner) {
+                _ = await writeContinuation(checkpoint, replacing: previous)
+            }
+        }
         if let providerAnchor, thread?.providerResumeAt != nil {
             app?.updateThread(threadID) { $0.providerResumeAt = providerAnchor }
         }
@@ -4435,6 +4620,64 @@ final class ThreadRuntime {
 
     // MARK: - Persistence
 
+    var continuationOwner: ContinuationCheckpoint.Owner? {
+        guard let thread, let sessionID = thread.providerSessionID, !sessionID.isEmpty,
+              !thread.provider.supportsAccounts || thread.providerAccountID != nil else { return nil }
+        return .init(provider: thread.provider, accountID: thread.providerAccountID, providerSessionID: sessionID,
+                     principal: thread.providerAccountPrincipal)
+    }
+
+    var continuationSourceTurnID: UUID? { currentTurnID }
+
+    private func acceptsContinuation(_ id: UUID, starting: Bool = false) -> Bool {
+        guard let checkpoint = continuationCheckpoint, checkpoint.state == .claimed(continuationTurnID: id),
+              checkpoint.principal != nil, checkpoint.owner == continuationOwner, let app, app.settings.autoContinueAfterLimit,
+              let accountID = checkpoint.accountID, let account = app.providers.accounts.account(accountID),
+              account.provider == checkpoint.provider, app.providers.isLiveAccount(account),
+              app.providers.accountState(accountID).auth != .signedOut else { return false }
+        if starting { return currentTurnID == id }
+        return turns.last?.id == checkpoint.sourceTurnID
+    }
+
+    func sendClaimedContinuation(_ id: UUID) async {
+        await startTurn(text: AutoContinue.continueMessage, attachments: [], continuationTurnID: id)
+    }
+
+    func writeContinuation(_ checkpoint: ContinuationCheckpoint, replacing expected: ContinuationCheckpoint?) async -> Bool {
+        guard persistenceEnabled, !isLoadingHistory, !historyWriteBlocked, !writingContinuation,
+              continuationCheckpoint == expected,
+              let encoded = try? JSONEncoder.storage.encode(checkpoint),
+              let intended = try? JSONDecoder.storage.decode(ContinuationCheckpoint.self, from: encoded) else { return false }
+        writingContinuation = true
+        defer { writingContinuation = false }
+        continuationWriteUnconfirmed = true
+        saveRevision += 1
+        let revision = saveRevision
+        var savedTurns: [ThreadTurnReference] = []
+        let written: Bool
+        if let expected {
+            written = await DiskWriter.shared.compareAndUpdateContinuation(intended, threadID: threadID, replacing: expected)
+        } else {
+            var snapshot = snapshotForSave()
+            snapshot.head.continuationCheckpoint = intended
+            savedTurns = snapshot.head.turnIndex ?? []
+            written = await DiskWriter.shared.compareAndWriteContinuation(snapshot, replacing: nil)
+        }
+        guard written, persistenceEnabled, continuationCheckpoint == expected else {
+            continuationCheckpoint = await Storage.readContinuation(threadID)
+            return false
+        }
+        continuationCheckpoint = intended
+        continuationWriteUnconfirmed = false
+        if expected == nil {
+            lastSavedRevision = max(lastSavedRevision, revision)
+            for reference in savedTurns {
+                savedTurnRevisions[reference.id] = max(savedTurnRevisions[reference.id] ?? 0, reference.revision)
+            }
+        }
+        return true
+    }
+
     func scheduleSave() {
         guard persistenceEnabled, !historyWriteBlocked else { return }
         guard phase != .idle else {
@@ -4594,6 +4837,8 @@ final class ThreadRuntime {
         head.turns = turns.filter { !finishedIDs.contains($0.id) }
         head.usage = usage
         head.continuation = continuation
+        head.continuationCheckpoint = continuationCheckpoint
+        head.handoffDraft = persistedHandoffDraft
         head.followUps = followUps
         head.hydraMerges = hydraMerges
         return ThreadSave(head: head, dirtyTurns: dirty)
