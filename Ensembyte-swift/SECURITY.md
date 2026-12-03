@@ -18,11 +18,27 @@ We will acknowledge your report within 48 hours and provide a detailed response 
 
 ## Security Best Practices for Contributors
 
-- Never commit secrets, tokens, or credentials (even in fixtures or test data)
+- Use synthetic credentials in fixtures. Keep real credentials out of the repository, build inputs, and test results.
 - All credential handling must go through secure storage mechanisms (e.g., system keychain), never in plaintext
 - Network calls must use HTTPS and validate certificates
 - All user-supplied input must be sanitized and validated before processing
 - Process spawning and command execution must sanitize all inputs
+
+## Swift GitHub credentials
+
+Connect GitHub through browser sign-in, a personal token, or your GitHub CLI login. Ensembyte stores its own GitHub credentials in Keychain. Bot mode requires an explicitly configured key for the Ensembyte GitHub App in Source Control settings. The app checks token expiry when it starts an app-owned GitHub operation. General subprocesses use the user's login environment. Disconnect clears app credentials for future operations. A running GitHub operation retains the credentials supplied at launch. Revoke the credential at GitHub to invalidate it for running operations.
+
+From `Ensembyte-swift/`, run the source and artifact checks with Python 3.9 or later.
+
+```sh
+python3 scripts/check_swift_credentials.py --source Ensembyte
+python3 scripts/check_swift_credentials.py --bundle "/path/to/Ensembyte.app"
+python3 -m unittest discover -s scripts -p 'test_check_swift_credentials.py'
+```
+
+The DMG packager runs the bundle check before signing or staging the app. The scanner detects known GitHub token prefixes and private-key indicators. It reports counts and scan failures without printing matching content or file names.
+
+Keep any credential incident and its evidence in the private security channel. The repository owner should revoke the affected credentials, rotate authorized keys where needed, and review logs and permissions. The owner should also inventory historical source and distributed artifacts, coordinate cleanup, and confirm that replacement artifacts pass the checks. Obtain explicit authorization before rewriting Git history or replacing released artifacts.
 
 ## Dependency Security
 

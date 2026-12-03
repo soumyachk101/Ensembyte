@@ -1,0 +1,25 @@
+# scripts/
+> L2 | Parent: ../../AGENTS.md
+
+- bridge_server.mjs bridges the Swift app to browser automation.
+- build_changelog.py generates the website changelog from release notes.
+- build_project_symbol_catalogue.py generates the app’s project-symbol catalogue.
+- check_swift_credentials.py scans Swift source and built app bundles with redacted diagnostics.
+- deploy_site.sh deploys the project site.
+- hydra_heads.py runs the Hydra head workflow.
+- og-home.html defines the homepage social preview.
+- package_dmg.sh checks credentials and creates the macOS disk image.
+- posters_and_qa.py generates video posters and checks capture outputs.
+- publish_release.sh publishes prepared release artifacts.
+- quick_run.sh builds and launches the development app.
+- release.sh builds and packages the production app.
+- release_credits.py generates release credits.
+- sanitize_all_assets.py sanitizes app assets.
+- sanitize_all_swarm_images.py sanitizes illustration assets.
+- sanitize_website_images.py sanitizes website images.
+- sync_dev_data.sh copies data into the development app storage.
+- test_check_swift_credentials.py exercises the scanner and packaging gate with synthetic credentials.
+- tour_captures.py produces app tour media.
+- website_captures.py produces website media.
+
+[PROTOCOL]: Update this header on change, then check AGENTS.md

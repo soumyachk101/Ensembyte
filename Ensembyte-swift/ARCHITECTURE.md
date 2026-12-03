@@ -86,7 +86,7 @@ Core has no external app dependency and is unit-testable in isolation.
 
 Stateful subsystems that own persistence and external tool integration. Depends on Core only.
 
-- **Git** — diff parsing, blame, log, touched-paths, worktree creation, commit/push.
+- **Git** — repository operations, GitHub requests and cloning, and Keychain-backed GitHub credentials. Installation tokens belong to the configured App key and installation.
 - **Store** — on-disk JSON persistence with versioned migrations, crash-safe writes (tmp-then-rename).
 - **Providers** — adapters for each supported coding-agent CLI. Each adapter translates that tool's protocol into the app's unified event model.
 - **MCP** — the Model Context Protocol integration: catalog, store, bridge source, keychain, OAuth, proxy, wire protocol, and external sync.
@@ -105,7 +105,7 @@ Renderer-agnostic presentation logic. Depends on Core only.
 
 The top-level assembly. Knows about everything.
 
-- App entry and lifecycle, settings model and defaults.
+- App entry and lifecycle, settings model and defaults. GitHubConnection supplies GitHub credentials to the login environment for app-owned GitHub operations. The login environment checks expiry at use and keeps the credential out of terminal and provider processes.
 - Project library, thread runtime, and capture system.
 - The runtime layer: `ThreadRuntime`, `AutoContinue`, and `LimitHandoff` that drive background agent execution and recovery.
 - Every feature view: sidebar, chat, composer, changes, terminal, palette, settings, usage, tour.

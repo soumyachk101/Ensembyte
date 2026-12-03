@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses Foundation, Synchronization, and CommitCredit for subprocess execution.
+ * [OUTPUT]: Provides Shell, command classification, and process environments with Git-specific overlays.
+ * [POS]: Core process support shared by the app and its services.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 import Synchronization
 
@@ -347,7 +353,7 @@ private final class OutputCollector: Sendable {
 /// minimal PATH that cannot find provider CLIs, so this is captured once at launch.
 enum LoginEnvironment {
     private static let cached = Mutex<[String: String]?>(nil)
-    private static let overlay = Mutex<[String: String]>([:])
+    private static let overlay = Mutex<@Sendable (Date) -> [String: String]>({ _ in [:] })
     /// The one read of the login shell. Launch starts it; anything that resolves a CLI before
     /// it lands waits on the same task, so a codex under nvm is never reported missing.
     private static let loading = Mutex<Task<Void, Never>?>(nil)
@@ -358,16 +364,33 @@ enum LoginEnvironment {
         "__CFBundleIdentifier", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT",
     ]
 
+    static var withoutOverlay: [String: String] {
+        cached.withLock { $0 } ?? fallbackEnvironment
+    }
+
     static var current: [String: String] {
-        let base = cached.withLock { $0 } ?? fallbackEnvironment
-        let merged = base.merging(overlay.withLock { $0 }) { _, new in new }
-        // After the overlay, so a GitHub credential block's GIT_CONFIG_COUNT
-        // cannot drop the hooks path that credits ensembyte[bot] on commits.
+        CommitCredit.applying(to: withoutOverlay)
+    }
+
+    /// Local Git gets the chosen author without receiving a GitHub token.
+    static var localGit: [String: String] {
+        let authorKeys: Set<String> = [
+            "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+        ]
+        let identity = overlay.withLock { $0(Date()).filter { authorKeys.contains($0.key) } }
+        return CommitCredit.applying(to: withoutOverlay.merging(identity) { _, new in new })
+    }
+
+    /// GitHub network operations opt into the credential just before launching their child.
+    static var gitHub: [String: String] {
+        let values = overlay.withLock { $0(Date()) }
+        let merged = withoutOverlay.merging(values) { _, new in new }
+        // Add commit credit after the credential helper's Git configuration.
         return CommitCredit.applying(to: merged)
     }
 
-    /// The overlay is how a connected GitHub account reaches every process the app starts.
-    static func setOverlay(_ values: [String: String]) {
+    /// The overlay supplies time-limited credentials to app-owned GitHub operations.
+    static func setOverlay(_ values: @escaping @Sendable (Date) -> [String: String]) {
         overlay.withLock { $0 = values }
     }
 

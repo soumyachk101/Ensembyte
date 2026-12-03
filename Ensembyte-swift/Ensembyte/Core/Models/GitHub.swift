@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses Foundation for GitHub payloads, expiry dates, repository URLs, and diagnostic text.
+ * [OUTPUT]: Defines GitHub identities, repositories, credentials, repository references, and safe errors.
+ * [POS]: Core models shared by the Git service and GitHub views.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 struct GitHubUser: Codable, Equatable, Sendable {
@@ -75,6 +81,20 @@ struct GitHubDeviceCode: Equatable, Sendable {
     let interval: Int
 }
 
+struct GitHubAccessToken: Codable, Equatable, Sendable {
+    let value: String
+    let expiresAt: Date?
+
+    init(value: String, expiresAt: Date? = nil) {
+        self.value = value
+        self.expiresAt = expiresAt
+    }
+
+    func isUsable(at now: Date) -> Bool {
+        !value.isEmpty && (expiresAt.map { $0 > now } ?? true)
+    }
+}
+
 enum GitHubTokenSource: String, Codable, Sendable {
     case ensembyte, githubCLI, bot
 }
@@ -136,7 +156,8 @@ enum GitHubRepoReference {
 
 enum GitHubError: LocalizedError, Equatable {
     case unauthorized, denied, expired, notFound
-    case appKeyMissing
+    case appKeyMissing, appKeyInvalid, credentialChanged, credentialExpired, keychain
+    case network(Int?)
     case http(Int, String)
     case invalidResponse
     case cloneFailed(String)
@@ -147,10 +168,37 @@ enum GitHubError: LocalizedError, Equatable {
         case .denied: "The sign-in was cancelled on GitHub."
         case .expired: "The code expired. Try again."
         case .notFound: "That repository was not found, or your account cannot see it."
-        case .appKeyMissing: "The GitHub App's private key is missing, so the bot cannot sign in."
-        case let .http(code, message): "GitHub answered \(code): \(message)"
+        case .appKeyMissing: "Save the Ensembyte GitHub App’s private key in Source Control settings to connect the bot."
+        case .appKeyInvalid: "Enter a valid RSA private key for the Ensembyte GitHub App."
+        case .credentialChanged: "The GitHub credential changed. Connect again."
+        case .credentialExpired: "Your GitHub sign-in expired. Connect again."
+        case .keychain: "Ensembyte could not access the GitHub credential in Keychain. Unlock your Keychain and try again."
+        case let .network(code):
+            code.map { "Could not reach GitHub (network error \($0))." } ?? "Could not reach GitHub."
+        case let .http(code, message): "GitHub answered \(code): \(Self.redact(message))"
         case .invalidResponse: "GitHub sent an answer Ensembyte could not read."
-        case let .cloneFailed(message): message
+        case let .cloneFailed(message): Self.redact(message)
         }
+    }
+
+    static func redact(_ message: String, secrets: [String] = []) -> String {
+        var redacted = message
+        for secret in secrets where !secret.isEmpty {
+            redacted = redacted.replacingOccurrences(of: secret, with: "[redacted]")
+            if let encoded = secret.addingPercentEncoding(withAllowedCharacters: .alphanumerics) {
+                redacted = redacted.replacingOccurrences(of: encoded, with: "[redacted]", options: .caseInsensitive)
+            }
+        }
+        let patterns: [(String, String)] = [
+            (#"(?i)\b((?:proxy[-_ ]?)?authorization)["']?\s*[:=][^\r\n]*"#, "$1: [redacted]"),
+            (#"(?i)\b(Bearer|Basic)\s+[^\s,;"']+"#, "$1 [redacted]"),
+            (#"(://)[^/\s<>"']+@"#, "$1"),
+            (#"(?i)\b((?:access[_-]?token|oauth[_-]?token|github[_-]?token|gh[_-]?token|token|password)=)[^&\s<>"']+"#, "$1[redacted]"),
+            (#"\b(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#, "[redacted]"),
+        ]
+        for (pattern, replacement) in patterns {
+            redacted = redacted.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+        }
+        return redacted
     }
 }
