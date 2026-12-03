@@ -1,0 +1,19 @@
+# EnsembyteCoreTests/
+> L2 | Parent: ../../AGENTS.md
+
+The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte app host. The synchronized EnsembyteCoreTests group registers Swift files with the test target.
+
+- CommitCreditTests.swift tests co-author hook composition and commit behavior in temporary Git repositories.
+- GitHubBotTokenCacheTests.swift tests installation ID isolation, token replacement, removal, and refresh windows.
+- GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
+- GitHubCredentialPolicyTests.swift tests bundle policy, credential helper selection, cache expiry, and error redaction with local fixtures.
+- HydraCookbookTests.swift tests recipe structure, availability, and effort selection.
+- ISO8601Tests.swift tests timestamp parsing, rejection, and round trips.
+- JSONValueTests.swift tests JSON parsing, conversion, and display.
+- MCPOAuthTests.swift tests OAuth token refresh decisions.
+- ReorderLayoutTests.swift tests index changes during reordering.
+- StdioFramerTests.swift tests line and length-prefixed framing, limits, and reset.
+- ThreadContinuationTests.swift tests transcript selection, attachment retention, and continuation prompt limits.
+- ZaiResetConfirmTests.swift tests usage reset confirmation from allowance windows.
+
+[PROTOCOL]: Update this header on change, then check AGENTS.md

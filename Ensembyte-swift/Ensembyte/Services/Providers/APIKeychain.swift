@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses Security generic-password items scoped by service and account.
+ * [OUTPUT]: Provides Keychain reads, writes, and removal with optional error reporting.
+ * [POS]: Shared credential storage for provider keys and GitHub credentials.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 import Security
 
@@ -58,6 +64,10 @@ enum APIKeychain {
     }
 
     static func read(_ account: String, service: String = AppInfo.name) -> String? {
+        try? readChecked(account, service: service)
+    }
+
+    static func readChecked(_ account: String, service: String = AppInfo.name) throws -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -66,19 +76,29 @@ enum APIKeychain {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess,
               let data = item as? Data,
-              let key = String(data: data, encoding: .utf8),
-              !key.trimmed.isEmpty else { return nil }
-        return key.trimmed
+              let key = String(data: data, encoding: .utf8) else { throw AccessError.unavailable }
+        return key.trimmed.isEmpty ? nil : key.trimmed
     }
 
     static func delete(_ account: String, service: String = AppInfo.name) {
+        _ = deleteChecked(account, service: service)
+    }
+
+    static func deleteChecked(_ account: String, service: String = AppInfo.name) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    private enum AccessError: Error {
+        case unavailable
     }
 }

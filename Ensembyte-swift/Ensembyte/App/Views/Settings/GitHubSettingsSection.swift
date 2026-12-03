@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Observes GitHubConnection and uses the shared GitHub connection controls.
+ * [OUTPUT]: Renders GitHub account status, clone preferences, and App key setup and removal.
+ * [POS]: GitHub section of Source Control settings.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 
 struct GitHubSettingsSection: View {
@@ -30,25 +36,6 @@ struct GitHubSettingsSection: View {
                     .padding(.leading, 16)
                     .padding(.trailing, Chrome.rowControlTrailingPadding)
                     .padding(.vertical, 11)
-                    if connection.botConnected {
-                        ChromeRowDivider()
-                        HStack(spacing: 10) {
-                            Image("mcp-github").resizable().scaledToFit()
-                                .frame(width: 28, height: 28)
-                                .clipShape(Circle())
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Ensembyte[bot]")
-                                    .foregroundStyle(Chrome.primaryText)
-                                Text("Pushes and pull requests act as the app")
-                                    .font(.subheadline).foregroundStyle(Chrome.secondaryText)
-                            }
-                            Spacer(minLength: 12)
-                            Button("Disconnect") { connection.disconnectBot() }.buttonStyle(.glass)
-                        }
-                        .padding(.leading, 16)
-                        .padding(.trailing, Chrome.rowControlTrailingPadding)
-                        .padding(.vertical, 11)
-                    }
                     ChromeRowDivider()
                     ChromeRow(title: "Clone a repository", detail: "Clone one of your repositories and start a thread in it.") {
                         Button("Clone…") { GitHubClonePanel.shared.present(model: model) }.buttonStyle(.glass)
@@ -56,26 +43,6 @@ struct GitHubSettingsSection: View {
                     ChromeRowDivider()
                     ChromeRow(title: "Clone into", detail: (connection.cloneDirectory.path as NSString).abbreviatingWithTildeInPath) {
                         Button("Change…") { GitHubClonePanel.chooseCloneDirectory() }.buttonStyle(.glass)
-                    }
-                    ChromeRowDivider()
-                    ChromeRow(
-                        title: "App private key",
-                        detail: "The RSA private key from your GitHub App settings; Ensembyte[bot] signs with it. Stored in your Keychain."
-                    ) {
-                        HStack(spacing: 8) {
-                            SecureField("-----BEGIN RSA PRIVATE KEY-----", text: $botKeyDraft)
-                                .textFieldStyle(.roundedBorder)
-                                .lineLimit(1...4)
-                                .font(.system(size: 12, design: .monospaced))
-                                .frame(width: 280)
-                            Button(botKeyDraft.isEmpty ? "Remove" : "Save") {
-                                GitHubAppAuth.setKeychainKey(botKeyDraft)
-                            }
-                            .buttonStyle(.glass)
-                        }
-                        .onAppear {
-                            if botKeyDraft.isEmpty { botKeyDraft = GitHubAppAuth.storedKey() ?? "" }
-                        }
                     }
                 } else if case .checking = connection.phase {
                     HStack(spacing: 8) {
@@ -87,10 +54,44 @@ struct GitHubSettingsSection: View {
                     ChromeRow(title: "Connect GitHub", detail: "Clone your repositories and let agents push and open pull requests.") {
                         EmptyView()
                     }
-                    GitHubConnectView().padding(.horizontal, 16).padding(.bottom, 11)
+                    GitHubConnectView(showsBotControls: false).padding(.horizontal, 16).padding(.bottom, 11)
+                }
+                ChromeRowDivider()
+                ChromeRow(
+                    title: "App private key",
+                    detail: connection.botKeyConfigured
+                        ? "Saved in your Keychain. Paste a new key to replace it."
+                        : "Save the RSA private key for the Ensembyte GitHub App to connect Ensembyte[bot]."
+                ) {
+                    HStack(spacing: 8) {
+                        SecureField("RSA private key", text: $botKeyDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(width: 180)
+                        Button("Save") {
+                            if connection.saveBotKey(botKeyDraft) { botKeyDraft = "" }
+                        }
+                        .buttonStyle(.glass)
+                        .disabled(botKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if connection.botKeyConfigured {
+                            Button("Remove", role: .destructive) {
+                                connection.removeBotKey()
+                                botKeyDraft = ""
+                            }
+                            .buttonStyle(.glass)
+                        }
+                    }
+                }
+                if connection.botKeyConfigured || connection.botErrorMessage != nil {
+                    ChromeRowDivider()
+                    GitHubBotConnectView(showsSettingsLink: false)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
                 }
             }
         }
+        .task { connection.refreshBotKeyStatus() }
+        .onDisappear { botKeyDraft = "" }
     }
 
     private var accountDetail: String? {

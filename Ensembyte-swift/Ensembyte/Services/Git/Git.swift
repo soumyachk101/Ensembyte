@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses Shell, LoginEnvironment, and synchronization to invoke and bound native Git processes.
+ * [OUTPUT]: Exposes repository commands, forge operations, worktrees, diffs, and checkpoints.
+ * [POS]: Keeps repository I/O in Services and limits app credentials to network operations.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 import Synchronization
 
@@ -119,11 +125,12 @@ struct Git: Sendable {
         timeout: TimeInterval? = nil,
         lane: GitLane? = nil
     ) async throws -> ShellResult {
-        var environment = LoginEnvironment.current
+        let command = arguments.first(where: { !$0.hasPrefix("-") }) ?? ""
+        let networkCommands: Set<String> = ["push", "pull", "fetch", "clone", "ls-remote"]
+        var environment = networkCommands.contains(command) ? LoginEnvironment.gitHub : LoginEnvironment.localGit
         environment["GIT_TERMINAL_PROMPT"] = "0"
         environment["GIT_OPTIONAL_LOCKS"] = "0"
         environment.merge(extra) { _, new in new }
-        let command = arguments.first(where: { !$0.hasPrefix("-") }) ?? ""
         let assignedLane = lane ?? GitLane.inferred(command: command, environment: extra)
         // Merges read status and diffs too, so the bound only stops a read that has hung.
         let deadline = timeout ?? (command == "status" ? 60 : command == "diff" ? (arguments.contains("--binary") ? 300 : 90) : assignedLane == .long ? 300 : 120)
@@ -308,7 +315,7 @@ struct Git: Sendable {
             var arguments = ["pr", "create", "--title", title, "--body", body]
             if let source { arguments += ["--head", source] }
             if let target { arguments += ["--base", target] }
-            result = try await Shell.run(tool: "gh", arguments, in: directory, timeout: 300)
+            result = try await Shell.run(tool: "gh", arguments, in: directory, environment: LoginEnvironment.gitHub, timeout: 300)
         case .gitea:
             var arguments = ["pulls", "create", "--title", title, "--description", body]
             if let source { arguments += ["--head", source] }
@@ -360,7 +367,7 @@ struct Git: Sendable {
             let result: ShellResult
             switch link.forge {
             case .gitlab: result = try await Shell.run(tool: "glab", ["mr", "merge", number, "--yes", "--squash", "--remove-source-branch"], in: directory, timeout: 300)
-            case .github: result = try await Shell.run(tool: "gh", ["pr", "merge", number, "--merge"], in: directory, timeout: 300)
+            case .github: result = try await Shell.run(tool: "gh", ["pr", "merge", number, "--merge"], in: directory, environment: LoginEnvironment.gitHub, timeout: 300)
             case .gitea: result = try await Shell.run(tool: "tea", ["pulls", "merge", number], in: directory, timeout: 300)
             }
             if result.succeeded { return }

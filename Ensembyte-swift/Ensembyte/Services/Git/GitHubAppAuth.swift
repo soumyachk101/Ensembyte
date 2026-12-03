@@ -1,167 +1,215 @@
+/**
+ * [INPUT]: Uses the saved Ensembyte App key, Security signing, CryptoKit hashing, and GitHubAPI.
+ * [OUTPUT]: Lists app installations and mints, expires, and removes key-scoped installation tokens.
+ * [POS]: Owns App credential storage beneath GitHubConnection and the GitHub views.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+import CryptoKit
 import Foundation
 import Security
 
-enum GitHubAppAuth {
-    private static let service = "Ensembyte"
-}
+@MainActor
+final class GitHubAppAuth {
+    static let keychainKeyAccount = "GitHub Bot App Key"
+    private static let botTokenAccount = "GitHub Bot App Token v2"
 
-/// The bot side: signs the App's own JWTs with the bundled Ensembyte private
-/// key (or a key the user pasted over it) and mints installation access tokens,
-/// so pushes and pull requests act as `ensembyte[bot]` rather than the user's account.
-extension GitHubAppAuth {
-    private static let keychainKeyAccount = "GitHub Bot App Key"
-    private static let botTokenAccount = "GitHub Bot App Token"
+    private let storage: GitHubCredentialStorage
+    private let api: GitHubAPI
+    private let now: () -> Date
+    private let sign: @MainActor (String, Date) -> String?
+    private var keyGeneration = UUID()
+    private var discardCachedInstallations = false
+    private var installationGenerations: [Int: UUID] = [:]
 
-    /// Stores a key pasted in Settings, which overrides the bundled Ensembyte key.
-    /// An empty string removes that override and signing falls back to the bundle.
-    @discardableResult
-    public static func setKeychainKey(_ pem: String) -> Bool {
-        APIKeychain.set(pem, account: keychainKeyAccount, service: service)
+    init(storage: GitHubCredentialStorage, api: GitHubAPI, now: @escaping () -> Date = Date.init,
+         sign: @escaping @MainActor (String, Date) -> String? = GitHubAppAuth.appJWT) {
+        self.storage = storage
+        self.api = api
+        self.now = now
+        self.sign = sign
     }
 
-    /// A key the user pasted over the bundled Ensembyte key, or nil when they have not.
-    static func storedKey() -> String? {
-        guard !CaptureRun.isEnabled,
-              let keychain = APIKeychain.read(keychainKeyAccount, service: service),
-              !keychain.isEmpty else { return nil }
-        return keychain
+    func hasStoredKey() throws -> Bool {
+        try storage.read(Self.keychainKeyAccount) != nil
     }
 
-    /// The pasted key when there is one, otherwise `GitHubAppPrivateKey.pem` in the app bundle.
-    private static func privateKeyData() -> Data? {
-        if let keychain = storedKey() { return Data(keychain.utf8) }
-        guard let url = Bundle.main.url(forResource: "GitHubAppPrivateKey", withExtension: "pem"),
-              let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
-        return data
+    func setKeychainKey(_ pem: String?) throws {
+        let trimmed = pem?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, sign(trimmed, now()) == nil { throw GitHubError.appKeyInvalid }
+        // Clear the derived store before swapping keys so re-adding the same key starts empty.
+        try storage.write(Self.botTokenAccount, nil)
+        try storage.write(Self.keychainKeyAccount, trimmed)
+        keyGeneration = UUID()
+        installationGenerations = [:]
+        discardCachedInstallations = false
     }
 
-    /// A fresh RS256 GitHub App JWT, signed with the Security framework alone
-    /// (no external crypto): PKCS#1v15 SHA-256 over the base64url header and
-    /// claims. Valid for nine minutes, with a one-minute issuance skew.
-    public static func appJWT() -> String? {
-        guard let der = privateKeyDER() else { return nil }
-        var keyErr: Unmanaged<CFError>?
-        let attributes: [CFString: Any] = [
-            kSecAttrKeyType: kSecAttrKeyTypeRSA,
-            kSecAttrKeyClass: kSecAttrKeyClassPrivate,
-        ]
-        guard let key = SecKeyCreateWithData(der as CFData, attributes as CFDictionary, &keyErr) else {
-            return nil
-        }
-        let now = Int(Date().timeIntervalSince1970)
-        let claims: [String: Any] = ["iat": now - 60, "exp": now + 540, "iss": "\(GitHubAppIdentity.appId)"]
-        guard let headerJSON = try? JSONSerialization.data(withJSONObject: ["alg": "RS256", "typ": "JWT"]),
-              let claimsJSON = try? JSONSerialization.data(withJSONObject: claims) else { return nil }
-        let signingInput = base64url(headerJSON) + "." + base64url(claimsJSON)
-        var signatureErr: Unmanaged<CFError>?
-        guard let signature = SecKeyCreateSignature(
-            key, SecKeyAlgorithm.rsaSignatureMessagePKCS1v15SHA256,
-            signingInput.data(using: .utf8)! as CFData, &signatureErr) else { return nil }
-        return signingInput + "." + base64url(signature as Data)
-    }
-
-    /// The App key on disk is PEM; this Security API wants the PKCS#1 DER body,
-    /// so the base64 inside the armour is decoded back down to its raw bytes.
-    private static func privateKeyDER() -> Data? {
-        guard let pem = privateKeyData(),
-              let text = String(data: pem, encoding: .utf8) else { return nil }
-        let body = text.split(separator: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && !$0.hasPrefix("-----") }
-            .joined()
-        return Data(base64Encoded: body)
-    }
-
-    /// Every installation of the Ensembyte App, paginated.
-    public static func listInstallations() async throws -> [GitHubAppInstallation] {
-        guard let jwt = appJWT() else { throw GitHubError.appKeyMissing }
+    func listInstallations() async throws -> [GitHubAppInstallation] {
+        let key = try configuredKey()
+        let generation = keyGeneration
         var installations: [GitHubAppInstallation] = []
         for page in 1...50 {
             let url = URL(string: "https://api.github.com/app/installations?per_page=100&page=\(page)")!
-            let batch: [GitHubAppInstallation] = try await GitHubAPI.request(url, token: jwt)
+            let batch: [GitHubAppInstallation]
+            do {
+                batch = try await api.request(url, token: jwt(for: key))
+            } catch GitHubError.unauthorized {
+                try checkCurrent(key: key, generation: generation)
+                // A rejected App credential invalidates every token it minted.
+                keyGeneration = UUID()
+                installationGenerations = [:]
+                discardCachedInstallations = true
+                try storage.write(Self.botTokenAccount, nil)
+                throw GitHubError.unauthorized
+            }
+            try checkCurrent(key: key, generation: generation)
             installations.append(contentsOf: batch)
             if batch.count < 100 { break }
         }
         return installations
     }
 
-    /// An installation access token, cached in the Keychain per installation id
-    /// alongside its Unix expiry and re-minted once it is within five minutes
-    /// of expiring. Each id has its own entry, so connecting installation A
-    /// then B keeps B's token instead of returning A's.
-    public static func installationAccessToken(id: Int) async throws -> String {
-        if let cache = botTokenCache(id: id), Date().timeIntervalSince1970 < cache.expiresAt - 300 {
-            return cache.token
+    func installationAccessToken(id: Int) async throws -> GitHubAccessToken {
+        guard id > 0 else { throw GitHubError.notFound }
+        let key = try configuredKey()
+        let fingerprint = keyFingerprint(key)
+        let store = try botTokenStore(fingerprint: fingerprint)
+        let cached = store.byInstallation[id]
+        if let entry = store.activeEntry(id: id, now: now().timeIntervalSince1970) {
+            return entry.credential
         }
-        guard let jwt = appJWT() else { throw GitHubError.appKeyMissing }
-        struct TokenResponse: Decodable {
-            let token: String
-            let expires_at: Date
+        let generation = keyGeneration
+        let installationGeneration = installationGenerations[id]
+        let jwt = try jwt(for: key)
+        let response: TokenResponse
+        do {
+            response = try await api.request(
+                URL(string: "https://api.github.com/app/installations/\(id)/access_tokens")!,
+                token: jwt, form: [:])
+        } catch {
+            try checkCurrent(key: key, generation: generation, id: id, installationGeneration: installationGeneration)
+            let current = try botTokenStore(fingerprint: fingerprint).byInstallation[id]
+            if let failure = error as? GitHubError, case .network = failure,
+               let current, current.credential.isUsable(at: now()) {
+                return current.credential
+            }
+            if error as? GitHubError == .unauthorized, let cached, current == cached {
+                try removeBotToken(id: id)
+            }
+            throw error
         }
-        let response: TokenResponse = try await GitHubAPI.request(
-            URL(string: "https://api.github.com/app/installations/\(id)/access_tokens")!,
-            token: jwt, form: [:])
-        upsertBotTokenCache(
-            BotTokenCache(token: response.token, expiresAt: response.expires_at.timeIntervalSince1970),
-            id: id)
-        return response.token
+        try checkCurrent(key: key, generation: generation, id: id, installationGeneration: installationGeneration)
+        let entry = BotTokenCache(token: response.token, expiresAt: response.expires_at.timeIntervalSince1970)
+        guard entry.credential.isUsable(at: now()) else { throw GitHubError.credentialExpired }
+
+        var current = try botTokenStore(fingerprint: fingerprint)
+        if let replacement = current.byInstallation[id], replacement != cached, replacement.credential.isUsable(at: now()) {
+            return replacement.credential
+        }
+        current.upsert(entry, id: id)
+        try persistBotTokenStore(current)
+        return entry.credential
     }
 
-    /// Clears the cached token of the given installation; the stored App key
-    /// survives. No-op when the id has no entry, so nothing is written.
-    public static func removeBotToken(id: Int) {
-        guard botTokenStore().byInstallation[id] != nil else { return }
-        upsertBotTokenCache(nil, id: id)
+    func removeBotToken(id: Int) throws {
+        installationGenerations[id] = UUID()
+        guard let key = try storage.read(Self.keychainKeyAccount) else { return }
+        var store = try botTokenStore(fingerprint: keyFingerprint(key))
+        guard store.byInstallation[id] != nil else { return }
+        store.upsert(nil, id: id)
+        try persistBotTokenStore(store)
+    }
+
+    private struct TokenResponse: Decodable {
+        let token: String
+        let expires_at: Date
     }
 
     struct BotTokenCache: Codable, Equatable, Sendable {
         let token: String
         let expiresAt: Double
+
+        var credential: GitHubAccessToken {
+            GitHubAccessToken(value: token, expiresAt: Date(timeIntervalSince1970: expiresAt))
+        }
     }
 
-    /// The one Keychain item holding the per-installation cache, as a pure
-    /// value so the id-keying is testable without network or Keychain.
     struct BotTokenStore: Codable {
+        var fingerprint: String?
         var byInstallation: [Int: BotTokenCache] = [:]
 
-        /// The entry for one installation, or nil when it is absent or inside
-        /// its five-minute refresh window.
         func activeEntry(id: Int, now: TimeInterval = Date().timeIntervalSince1970) -> BotTokenCache? {
-            guard let entry = byInstallation[id], now < entry.expiresAt - 300 else { return nil }
+            guard let entry = byInstallation[id], !entry.token.isEmpty, now < entry.expiresAt - 300 else { return nil }
             return entry
         }
 
         mutating func upsert(_ entry: BotTokenCache?, id: Int) {
-            if let entry { byInstallation[id] = entry } else { byInstallation[id] = nil }
+            byInstallation[id] = entry
         }
     }
 
-    /// One Keychain item holds a `[Int: BotTokenCache]`: each installation id
-    /// owns its entry, so the cache is keyed by id even though it is a single
-    /// account. `entry` is nil to remove that id's token.
-    private static func upsertBotTokenCache(_ entry: BotTokenCache?, id: Int) {
-        var store = botTokenStore()
-        store.upsert(entry, id: id)
-        persistBotTokenStore(store)
+    private func configuredKey() throws -> String {
+        guard let key = try storage.read(Self.keychainKeyAccount) else { throw GitHubError.appKeyMissing }
+        return key
     }
 
-    private static func persistBotTokenStore(_ store: BotTokenStore) {
-        guard let data = try? JSONEncoder().encode(store),
-              let raw = String(data: data, encoding: .utf8) else { return }
-        APIKeychain.set(raw, account: botTokenAccount, service: service)
+    private func checkCurrent(key: String, generation: UUID, id: Int? = nil, installationGeneration: UUID? = nil) throws {
+        try Task.checkCancellation()
+        guard generation == keyGeneration,
+              id.map({ installationGenerations[$0] == installationGeneration }) ?? true,
+              try storage.read(Self.keychainKeyAccount) == key else { throw GitHubError.credentialChanged }
     }
 
-    private static func botTokenStore() -> BotTokenStore {
-        guard let raw = APIKeychain.read(botTokenAccount, service: service),
-              let data = raw.data(using: .utf8) else { return BotTokenStore() }
-        return (try? JSONDecoder().decode(BotTokenStore.self, from: data)) ?? BotTokenStore()
+    private func keyFingerprint(_ key: String) -> String {
+        Data(SHA256.hash(data: Data(key.utf8))).base64EncodedString()
     }
 
-    private static func botTokenCache(id: Int) -> BotTokenCache? {
-        botTokenStore().activeEntry(id: id)
+    private func botTokenStore(fingerprint: String) throws -> BotTokenStore {
+        if !discardCachedInstallations,
+           let raw = try storage.read(Self.botTokenAccount),
+           let store = try? JSONDecoder().decode(BotTokenStore.self, from: Data(raw.utf8)),
+           store.fingerprint == fingerprint {
+            return store
+        }
+        return BotTokenStore(fingerprint: fingerprint)
     }
 
-    /// JWT base64url: no padding, `-` and `_` in place of `+` and `/`.
+    private func persistBotTokenStore(_ store: BotTokenStore) throws {
+        let raw = try JSONEncoder().encode(store)
+        try storage.write(Self.botTokenAccount, String(decoding: raw, as: UTF8.self))
+        discardCachedInstallations = false
+    }
+
+    private func jwt(for key: String) throws -> String {
+        guard let jwt = sign(key, now()) else { throw GitHubError.appKeyInvalid }
+        return jwt
+    }
+
+    /// RS256 with the configured App ID, a one-minute issuance skew, and a nine-minute lifetime.
+    private static func appJWT(_ pem: String, _ date: Date) -> String? {
+        let body = pem
+            .replacingOccurrences(of: "-----BEGIN RSA PRIVATE KEY-----", with: "")
+            .replacingOccurrences(of: "-----END RSA PRIVATE KEY-----", with: "")
+            .replacingOccurrences(of: "-----BEGIN PRIVATE KEY-----", with: "")
+            .replacingOccurrences(of: "-----END PRIVATE KEY-----", with: "")
+            .filter { !$0.isWhitespace }
+        guard let der = Data(base64Encoded: body) else { return nil }
+        let attributes: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeRSA,
+            kSecAttrKeyClass: kSecAttrKeyClassPrivate,
+        ]
+        guard let key = SecKeyCreateWithData(der as CFData, attributes as CFDictionary, nil) else { return nil }
+        let now = Int(date.timeIntervalSince1970)
+        let claims: [String: Any] = ["iat": now - 60, "exp": now + 540, "iss": "\(GitHubAppIdentity.appId)"]
+        guard let headerJSON = try? JSONSerialization.data(withJSONObject: ["alg": "RS256", "typ": "JWT"]),
+              let claimsJSON = try? JSONSerialization.data(withJSONObject: claims) else { return nil }
+        let signingInput = base64url(headerJSON) + "." + base64url(claimsJSON)
+        guard let signature = SecKeyCreateSignature(
+            key, .rsaSignatureMessagePKCS1v15SHA256,
+            Data(signingInput.utf8) as CFData, nil) else { return nil }
+        return signingInput + "." + base64url(signature as Data)
+    }
+
     private static func base64url(_ data: Data) -> String {
         data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
