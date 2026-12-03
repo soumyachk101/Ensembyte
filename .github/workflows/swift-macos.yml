@@ -45,6 +45,25 @@ jobs:
           swift --version
           xcrun --sdk macosx --show-sdk-version
 
+      - name: Trust the reviewed SwiftTerm build plugin
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          from pathlib import Path
+
+          reviewed = "5d14406844143538cd8f8851d2d8a67c1fe443e5"
+          lockfile = Path("Ensembyte.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
+          pins = json.loads(lockfile.read_text())["pins"]
+          pin = next((entry for entry in pins if entry["identity"] == "swiftterm"), {})
+          if pin.get("location") != "https://github.com/migueldeicaza/SwiftTerm" or pin.get("state", {}).get("revision") != reviewed:
+              raise SystemExit("Review SwiftTerm and update the Xcode plugin fingerprint before changing its pin.")
+
+          security = Path.home() / "Library/org.swift.swiftpm/security"
+          security.mkdir(parents=True, exist_ok=True)
+          approval = [{"fingerprint": reviewed, "packageIdentity": "swiftterm", "targetName": "SwiftTermBuildInfoPlugin"}]
+          (security / "plugins.json").write_text(json.dumps(approval))
+          PYTHON
+
       - name: Check Swift fixture formatting
         run: |
           swift format lint --strict \
