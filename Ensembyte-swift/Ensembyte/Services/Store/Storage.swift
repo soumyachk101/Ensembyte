@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses local storage paths, LibraryStore, timeline values, and attachment metadata.
+ * [OUTPUT]: Exposes library recovery, per-turn documents, attachment storage, and serialized writes.
+ * [POS]: Coordinates persistence for App without reading application state.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import ImageIO
 import Synchronization
@@ -61,9 +67,18 @@ enum Storage {
         StoragePaths.directory(name)
     }
 
-    nonisolated static func loadLibrary() -> Library {
-        guard let data = try? Data(contentsOf: libraryURL) else { return Library() }
-        return (try? JSONDecoder.storage.decode(Library.self, from: data)) ?? Library()
+    nonisolated static func loadLibrary() -> LibraryStore.LoadResult {
+        DiskWriter.shared.readSynchronously {
+            let result = LibraryStore(root: root).load()
+            if case .loaded(let library) = result {
+                try? WorkspaceImportJournal(root: root).reconcile(knownThreads: Set(library.threads.map(\.id)))
+            }
+            return result
+        }
+    }
+
+    nonisolated static func restoreLibrary(_ recovery: LibraryStore.Recovery) async throws -> URL? {
+        try await DiskWriter.shared.restoreLibrary(recovery, at: libraryURL)
     }
 
     /// Reads and decodes a thread file. Safe from any thread: the decoder is made here.
@@ -115,8 +130,9 @@ enum Storage {
     }
 
     private static func readDocumentUnlocked(_ id: UUID, recentOnly: Bool) -> (document: ThreadDocument, cost: Int)? {
-        guard let data = try? Data(contentsOf: threadURL(id)),
-              var document = try? JSONDecoder.storage.decode(ThreadDocument.self, from: data) else { return nil }
+        guard let data = try? LibraryStore.readRegularFile(threadURL(id)),
+              var document = try? JSONDecoder.storage.decode(ThreadDocument.self, from: data),
+              document.threadID == id else { return nil }
         var cost = data.count
         if let index = document.turnIndex {
             let count = max(0, 6 - document.turns.count)
@@ -144,61 +160,70 @@ enum Storage {
         await DiskWriter.shared.read { readTurnsUnlocked(id, references: references) }
     }
 
-    /// Puts a thread's files that would not read somewhere a save can never reach: moved
-    /// when nothing of the thread could be read, copied when only older turns failed (the
-    /// newer ones are in use, and the next save prunes what its head no longer lists).
-    /// Returns the folder, or nil when there was nothing to keep or it could not be made.
-    ///
-    /// Must not be called from the main actor: it blocks the calling thread behind the
-    /// slowest in-flight write on the queue. Await `setAside(_:moving:)` instead.
-    nonisolated static func setAside(_ id: UUID, moving: Bool) -> URL? {
-        DiskWriter.shared.readSynchronously {
-            setAsideUnlocked(id, moving: moving)
-        }
+    /// Preserves the head and turn files together before recovery can change either.
+    /// The original paths stay in place until an authorized save supersedes them.
+    nonisolated static func setAside(_ id: UUID) async -> URL? {
+        await DiskWriter.shared.read { setAsideUnlocked(id) }
     }
 
-    /// The awaited twin of `setAside(_:moving:)`: it queues behind in-flight writes
-    /// instead of blocking the thread that asks.
-    nonisolated static func setAside(_ id: UUID, moving: Bool) async -> URL? {
-        await DiskWriter.shared.read {
-            setAsideUnlocked(id, moving: moving)
-        }
+    private static func setAsideUnlocked(_ id: UUID) -> URL? {
+        let archives = threadsDirectory.appendingPathComponent("Unreadable", isDirectory: true)
+        return preserveThreadFiles(id, head: threadURL(id), turns: turnsURL(id), under: archives)
     }
 
-    private static func setAsideUnlocked(_ id: UUID, moving: Bool) -> URL? {
+    nonisolated static func preserveThreadFiles(_ id: UUID, head: URL, turns: URL, under archives: URL) -> URL? {
         let manager = FileManager.default
-        let sources = [threadURL(id), turnsURL(id)].filter { manager.fileExists(atPath: $0.path) }
-        guard !sources.isEmpty else { return nil }
-        let stamp = ISO8601DateFormatter().string(from: .now).replacingOccurrences(of: ":", with: "-")
-        let folder = threadsDirectory.appendingPathComponent("Unreadable", isDirectory: true)
-            .appendingPathComponent("\(id.uuidString) \(stamp)", isDirectory: true)
+        let paths = [head, turns]
+        let identifier = UUID().uuidString
+        let pending = archives.appendingPathComponent(".staging-\(identifier)", isDirectory: true)
+        let folder = archives.appendingPathComponent("\(id.uuidString)-\(identifier)", isDirectory: true)
         do {
-            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
-            for source in sources {
-                let target = folder.appendingPathComponent(source.lastPathComponent)
-                if moving { try manager.moveItem(at: source, to: target) } else { try manager.copyItem(at: source, to: target) }
+            var sources: [URL] = []
+            for path in paths {
+                do {
+                    let attributes = try manager.attributesOfItem(atPath: path.path)
+                    let type = attributes[.type] as? FileAttributeType
+                    guard type == .typeRegular || type == .typeDirectory else { throw CocoaError(.fileReadUnknown) }
+                    sources.append(path)
+                } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                    continue
+                }
             }
+            guard !sources.isEmpty else { return nil }
+            try manager.createDirectory(at: pending, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            for source in sources {
+                try manager.copyItem(at: source, to: pending.appendingPathComponent(source.lastPathComponent))
+            }
+            try manager.moveItem(at: pending, to: folder)
             return folder
         } catch {
-            NSLog("Ensembyte could not set aside %@: %@", id.uuidString, error.localizedDescription)
+            try? manager.removeItem(at: pending)
+            NSLog("Ensembyte could not preserve unreadable thread %@.", id.uuidString)
             return nil
         }
     }
 
     private nonisolated static func readTurnsUnlocked(_ id: UUID, references: [ThreadTurnReference]) -> (document: ThreadDocument, cost: Int)? {
+        readTurns(id, from: turnsURL(id), references: references)
+    }
+
+    nonisolated static func readTurns(_ id: UUID, from directory: URL, references: [ThreadTurnReference]) -> (document: ThreadDocument, cost: Int) {
         var document = ThreadDocument(threadID: id)
-        document.turnIndex = references
+        var intactReferences: [ThreadTurnReference] = []
         document.itemPositions = [:]
         var cost = 0
         for reference in references {
-            guard let data = try? Data(contentsOf: turnURL(id, reference.id)),
+            let url = directory.appendingPathComponent("\(reference.id.uuidString).json")
+            guard let data = try? LibraryStore.readRegularFile(url),
                   let file = try? JSONDecoder.storage.decode(StoredTurnFile.self, from: data),
-                  let stored = file.revisions[String(reference.revision)], stored.turn.id == reference.id else { return nil }
+                  let stored = file.revisions[String(reference.revision)], stored.turn.id == reference.id else { continue }
+            intactReferences.append(reference)
             document.turns.append(stored.turn)
             document.items += stored.items.filter { !$0.isEmptyReasoning }.map(\.cleanedOfEmDashes)
             document.itemPositions?.merge(stored.itemPositions) { _, new in new }
             cost += data.count
         }
+        document.turnIndex = intactReferences
         sortItems(&document)
         return (document, cost)
     }
@@ -256,44 +281,62 @@ enum Storage {
         return Attachment(id: id, name: name, path: destination.path, mimeType: MimeType.of(fileExtension))
     }
 
-    /// Removes attachment files no thread refers to any more: the photos of a deleted
-    /// thread, a draft's that was never sent, a follow-up's that was dropped. A file is
-    /// only an orphan once it is a day old, so a draft still open when the app relaunches
-    /// keeps its files, and only files named the way `importAttachment` names them go.
-    /// Runs off the main actor; the thread files are scanned as text, never decoded.
+    /// Deletes only aged, app-owned attachment files after reading every reference source.
     nonisolated static func sweepOrphanedAttachments() async {
         let attachments = attachmentsDirectory
         let threads = threadsDirectory
-        await Task.detached(priority: .utility) {
-            let fileManager = FileManager.default
-            guard let names = try? fileManager.contentsOfDirectory(atPath: attachments.path), !names.isEmpty,
-                  let documents = fileManager.enumerator(at: threads, includingPropertiesForKeys: nil)?.allObjects as? [URL] else { return }
-            var referenced = Set<String>()
-            for document in documents where document.pathExtension == "json" {
-                guard let data = try? Data(contentsOf: document) else { continue }
-                let text = String(decoding: data, as: UTF8.self)
-                // The encoder writes the path's slashes as `\/`.
-                for match in text.matches(of: #/attachments\\?\/([0-9A-Fa-f-]{36}\.[A-Za-z0-9]+)/#) {
-                    referenced.insert(String(match.output.1))
-                }
-                // A forwarded continuation keeps its own copy of the metadata, and the
-                // files it names stay referenced while the thread holding it is on disk.
-                if text.contains("\"continuation\""),
-                   let stored = try? JSONDecoder.storage.decode(StoredContinuation.self, from: data) {
-                    for attachment in stored.continuation?.attachments ?? [] {
-                        referenced.insert(attachment.url.lastPathComponent)
-                    }
+        let cutoff = Date.now.addingTimeInterval(-24 * 60 * 60)
+        await DiskWriter.shared.read {
+            sweepOrphanedAttachments(in: attachments, referencedBy: threads, olderThan: cutoff)
+        }
+    }
+
+    nonisolated static func sweepOrphanedAttachments(in attachments: URL, referencedBy threads: URL, olderThan cutoff: Date) {
+        let fileManager = FileManager.default
+        guard let names = try? fileManager.contentsOfDirectory(atPath: attachments.path), !names.isEmpty else { return }
+        let enumerationFailed = Mutex(false)
+        guard let documents = fileManager.enumerator(
+            at: threads,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+            errorHandler: { _, _ in
+                enumerationFailed.withLock { $0 = true }
+                return false
+            }
+        ) else { return }
+        var referenced = Set<String>()
+        for case let document as URL in documents {
+            guard let values = try? document.resourceValues(forKeys: [.isSymbolicLinkKey]),
+                  values.isSymbolicLink != true else { return }
+            guard document.pathExtension == "json" else { continue }
+            guard let values = try? document.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true, let size = values.fileSize, size <= 128 * 1024 * 1024,
+                  let data = try? LibraryStore.readRegularFile(document),
+                  let json = try? JSONSerialization.jsonObject(with: data), json is [String: Any] else { return }
+
+            let text = String(decoding: data, as: UTF8.self)
+            for match in text.matches(of: #/attachments\\?\/([0-9A-Fa-f-]{36}\.[A-Za-z0-9]+)/#) {
+                referenced.insert(String(match.output.1))
+            }
+            if text.contains("\"continuation\"") {
+                guard let stored = try? JSONDecoder.storage.decode(StoredContinuation.self, from: data) else { return }
+                for attachment in stored.continuation?.attachments ?? [] {
+                    referenced.insert(attachment.url.lastPathComponent)
                 }
             }
-            let cutoff = Date.now.addingTimeInterval(-24 * 60 * 60)
-            for name in names where !referenced.contains(name) {
-                guard name.wholeMatch(of: #/[0-9A-Fa-f-]{36}\.[A-Za-z0-9]+/#) != nil else { continue }
-                let url = attachments.appendingPathComponent(name)
-                guard let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-                      modified < cutoff else { continue }
-                try? fileManager.removeItem(at: url)
-            }
-        }.value
+        }
+        guard !enumerationFailed.withLock({ $0 }) else { return }
+
+        for name in names where !referenced.contains(name) {
+            guard let extensionStart = name.lastIndex(of: "."),
+                  UUID(uuidString: String(name[..<extensionStart])) != nil,
+                  name[name.index(after: extensionStart)...].wholeMatch(of: #/[A-Za-z0-9]+/#) != nil else { continue }
+            let url = attachments.appendingPathComponent(name)
+            let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
+            guard let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true, values.isSymbolicLink != true,
+                  let modified = values.contentModificationDate, modified < cutoff else { continue }
+            try? fileManager.removeItem(at: url)
+        }
     }
 
     /// How many files a message carries.
@@ -601,15 +644,50 @@ final class DiskWriter: Sendable {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async { [self] in
                 do {
-                    let data = try JSONEncoder.storage.encode(value)
-                    try data.write(to: url, options: .atomic)
-                    sizes.withLock { $0[url] = data.count }
+                    let size = try persist(value, to: url)
+                    sizes.withLock { $0[url] = size }
                     errors.withLock { $0[url] = nil }
                     for completion in completions { completion(true) }
                     continuation.resume()
                 } catch {
                     errors.withLock { $0[url] = error.localizedDescription }
                     for completion in completions { completion(false) }
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func commitWorkspaceImport(_ documents: [ThreadDocument], library: Library, root: URL) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                let store = LibraryStore(root: root)
+                let journal = WorkspaceImportJournal(root: root)
+                do {
+                    let marker = try journal.prepare(documents)
+                    try store.save(library)
+                    try? journal.complete(marker)
+                    continuation.resume()
+                } catch {
+                    if case .loaded(let existing) = store.load() {
+                        try? journal.reconcile(knownThreads: Set(existing.threads.map(\.id)))
+                    }
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// An explicit restore uses the same queue as ordinary library writes.
+    func restoreLibrary(_ recovery: LibraryStore.Recovery, at url: URL) async throws -> URL? {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in
+                do {
+                    let preserved = try LibraryStore(root: url.deletingLastPathComponent()).restore(recovery)
+                    errors.withLock { $0[url] = nil }
+                    continuation.resume(returning: preserved)
+                } catch {
+                    errors.withLock { $0[url] = error.localizedDescription }
                     continuation.resume(throwing: error)
                 }
             }
@@ -688,13 +766,21 @@ final class DiskWriter: Sendable {
         queue.sync {}
     }
 
+    private func persist(_ value: any Encodable, to url: URL) throws -> Int {
+        if let library = value as? Library, url.lastPathComponent == "library.json" {
+            return try LibraryStore(root: url.deletingLastPathComponent()).save(library)
+        }
+        let data = try JSONEncoder.storage.encode(value)
+        try data.write(to: url, options: .atomic)
+        return data.count
+    }
+
     @discardableResult
     private func write(_ value: any Encodable, to url: URL) -> Int? {
         do {
-            let data = try JSONEncoder.storage.encode(value)
-            try data.write(to: url, options: .atomic)
+            let size = try persist(value, to: url)
             errors.withLock { $0[url] = nil }
-            return data.count
+            return size
         } catch {
             errors.withLock { $0[url] = error.localizedDescription }
             NSLog("Ensembyte could not save %@: %@", url.lastPathComponent, error.localizedDescription)

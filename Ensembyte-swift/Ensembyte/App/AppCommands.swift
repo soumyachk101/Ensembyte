@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses the selected app workspace, keyboard shortcuts, and native menu commands.
+ * [OUTPUT]: Exposes the application's file, thread, and explicit archive actions.
+ * [POS]: Builds the menu bar for the active application model.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 
 struct AppCommands: Commands {
@@ -33,6 +39,11 @@ struct AppCommands: Commands {
             Button("Add project…") { model.chooseProjectFolder() }
                 .keyboardShortcut(shortcuts.keyboardShortcut(for: .addProject))
             Button("Clone from GitHub…") { GitHubClonePanel.shared.present(model: model) }
+            Divider()
+            Button("Export workspace conversations…") { Task { await model.exportCurrentWorkspace() } }
+                .disabled(!model.isLibraryLoaded || model.isTransferringWorkspace || model.currentProject == nil)
+            Button("Import workspace conversations…") { Task { await model.importCurrentWorkspace() } }
+                .disabled(!model.isLibraryLoaded || model.isTransferringWorkspace || model.currentProject == nil)
         }
 
         CommandGroup(after: .windowSize) {
