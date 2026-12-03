@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses the active workspace, authorized IDE file services, and editor buffer state.
+ * [OUTPUT]: Presents native Files, Changes, and Terminal tabs for the selected thread.
+ * [POS]: Passes the active workspace to file listing, editor operations, and buffer selection.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 import Foundation
 
@@ -77,23 +83,24 @@ struct IDESectionView: View {
     private var filesTab: some View {
         let directory = model.workingDirectory
         let content: some View = Group {
-            if directory == nil {
-                emptyHint("Select a thread to browse its files.")
-            } else {
+            if let directory {
                 HStack(spacing: 0) {
-                    FileTreeColumn(directory: directory!, store: model.ideEditor, selectedFile: $selectedFile)
+                    FileTreeColumn(directory: directory, store: model.ideEditor, selectedFile: $selectedFile)
                         .frame(width: 200)
                     Rectangle()
                         .fill(Chrome.overlay(0.12))
                         .frame(width: 1)
-                    EditorColumn(store: model.ideEditor, selectedFile: $selectedFile)
+                    EditorColumn(workspace: directory, store: model.ideEditor, selectedFile: $selectedFile)
                 }
+            } else {
+                emptyHint("Select a thread to browse its files.")
             }
         }
+        .onChange(of: directory) { _, _ in selectedFile = nil }
         .onChange(of: selectedFile) { _, path in
             // The tree's pick is the editor's: open it into a buffer, and keep
             // the store's selection in step with the tree's highlight.
-            if let path { model.ideEditor.open(path) }
+            if let path, let directory { model.ideEditor.open(path, workspace: directory) }
             model.ideEditor.select(path)
         }
         return content
@@ -176,7 +183,7 @@ private struct FileTreeColumn: View {
         // One-level listing; restarting when the working directory moves keeps
         // the root in step with the thread, and the state resets with it.
         .task(id: directory) {
-            nodes = IDEFileTree.children(of: directory) ?? []
+            nodes = IDEFileTree.children(of: directory, workspace: directory) ?? []
             expanded.removeAll()
             loadedChildren.removeAll()
             fileFilter = ""
@@ -185,7 +192,7 @@ private struct FileTreeColumn: View {
         // agent write to an open buffer is detected on this tab too.
         .task(id: directory) {
             while !Task.isCancelled {
-                store.checkDiskDrift()
+                store.checkDiskDrift(workspace: directory)
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -295,7 +302,7 @@ private struct FileTreeColumn: View {
             } else {
                 expanded.insert(node.id)
                 if loadedChildren[node.id] == nil {
-                    loadedChildren[node.id] = IDEFileTree.children(of: node.id) ?? []
+                    loadedChildren[node.id] = IDEFileTree.children(of: node.id, workspace: directory) ?? []
                 }
             }
         }
@@ -346,6 +353,7 @@ private struct FileTreeColumn: View {
 /// on disk under an edited buffer. The text lives in `IDEEditorStore`, not
 /// here — this view only moves it.
 private struct EditorColumn: View {
+    let workspace: String
     let store: IDEEditorStore
     @Binding var selectedFile: String?
 
@@ -354,7 +362,8 @@ private struct EditorColumn: View {
 
     /// The buffer currently on screen, when it is open.
     private var file: IDEEditorStore.OpenFile? {
-        selectedFile.flatMap(store.openFile(at:))
+        guard let selectedFile, store.belongsToWorkspace(selectedFile, workspace: workspace) else { return nil }
+        return store.openFile(at: selectedFile)
     }
 
     var body: some View {
@@ -471,7 +480,7 @@ private struct EditorColumn: View {
         ChromeTextButton(symbol: "square.and.arrow.down", title: "Save", help: "Save \((path as NSString).lastPathComponent)") {
             // A failed write leaves the buffer dirty, and the note says why;
             // a success clears it.
-            saveError = store.save(path)
+            saveError = store.save(path, workspace: workspace)
         }
         .keyboardShortcut("s", modifiers: .command)
     }
@@ -486,7 +495,7 @@ private struct EditorColumn: View {
             Spacer(minLength: 0)
             Button {
                 guard let path = selectedFile else { return }
-                store.reload(path)
+                store.reload(path, workspace: workspace)
             } label: {
                 Text("Reload")
                     .font(.system(size: 12, weight: .medium))
@@ -496,7 +505,7 @@ private struct EditorColumn: View {
             .accessibilityLabel("Reload from disk")
             Button {
                 guard let path = selectedFile else { return }
-                store.keepMine(path)
+                store.keepMine(path, workspace: workspace)
             } label: {
                 Text("Keep my edits")
                     .font(.system(size: 12, weight: .medium))

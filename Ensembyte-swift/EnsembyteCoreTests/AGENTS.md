@@ -7,6 +7,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - GitHubBotTokenCacheTests.swift tests installation ID isolation, token replacement, removal, and refresh windows.
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
 - GitHubCredentialPolicyTests.swift tests bundle policy, credential helper selection, cache expiry, and error redaction with local fixtures.
+- GitSafetyTests.swift checks leased pushes, checkout preservation, and forge merge identity with local fixtures.
 - HydraCookbookTests.swift tests recipe structure, availability, and effort selection.
 - ISO8601Tests.swift tests timestamp parsing, rejection, and round trips.
 - JSONValueTests.swift tests JSON parsing, conversion, and display.
@@ -17,6 +18,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - TestFixtureIntegrationTests.swift exercises the isolated app host, fake CLI framing, and expiry-aware HTTP requests.
 - TestFixtures.swift provides a temporary workspace, synthetic CLI, manual clock, and in-memory HTTP transport.
 - ThreadContinuationTests.swift tests transcript selection, attachment retention, and continuation prompt limits.
+- WorkspaceFileBoundaryTests.swift tests native and IDE workspace access, redacted denials, and bounded file reads and edits.
 - ZaiResetConfirmTests.swift tests usage reset confirmation from allowance windows.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

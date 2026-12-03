@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses Hydra turn and head state, Git worktrees, and forge operations.
+ * [OUTPUT]: Publishes selected Hydra work with guarded pushes and records merge outcomes.
+ * [POS]: Coordinates Hydra's optional automatic repository landing.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import Foundation
 
@@ -30,7 +36,7 @@ private enum HydraProjectMerge {
 extension AppModel {
     /// One project's share of a job: the paths this merge takes, the turns and heads they
     /// settle, the paths that lie under no checkout, and the heads' files.
-    typealias HydraWork = (paths: [String], turnIDs: [UUID], headIDs: [UUID], outside: [String], heads: [HydraMergeHead])
+    typealias HydraWork = (paths: [String], unverified: [String], turnIDs: [UUID], headIDs: [UUID], outside: [String], heads: [HydraMergeHead])
 
     /// Whether any chat's team work is on its way to the remote right now.
     var isAnyHydraMergeRunning: Bool { liveRuntimes.contains { $0.isHydraMerging } }
@@ -144,6 +150,11 @@ extension AppModel {
         func strayBody(_ paths: [String]) -> String {
             let shown = paths.prefix(6).map { "`\($0)`" }.joined(separator: ", ") + (paths.count > 6 ? " and \(paths.count - 6) more" : "")
             return "\(paths.count == 1 ? "1 file was" : "\(paths.count) files were") changed outside every project: \(shown). Add the folder that holds them to the sidebar and ask for the merge again."
+        }
+        let unverified = groups.flatMap { $0.work.unverified }
+        if !unverified.isEmpty {
+            note(leadID, "Hydra paused the merge.", "Review local changes whose ownership Hydra could not verify before sending them.")
+            return
         }
         groups.removeAll { $0.work.paths.isEmpty }
         guard !groups.isEmpty else {
@@ -260,18 +271,19 @@ extension AppModel {
         }
 
         do {
+            let origin = try await git.verifiedOrigin()
             let status = await git.status()
-            let target = await git.defaultBranch()
+            let target = try await git.remoteDefaultBranch(at: origin)
             let current = status?.branch
             // On the default branch the commit goes to a branch of its own, made and pushed
             // without ever being checked out; on any other branch it is that branch's.
-            let ownBranch = current == nil || current == target
-            let branch = ownBranch ? Self.hydraBranchName(for: lead) : current!
-            let spent = ownBranch ? false : await branchIsSpent(git, branch: branch, target: target)
+            let branch = Self.hydraBranchName(for: lead)
+            try await git.fetch()
+            let remoteBase = try await git.commitHash(of: "origin/\(target)")
 
             // A commit landing while the work is prepared (the user's, in a terminal) moves
             // HEAD under it. That is no reason to stop: the work is prepared again on top.
-            var prepared: (head: String, commit: String, message: String, files: [DiffFile], merged: [String: Data])?
+            var prepared: (commit: String, message: String, files: [DiffFile])?
             // The text engine writes the message from the patch; a retry with the same
             // patch reuses it rather than asking again.
             var described: (patch: String, message: String)?
@@ -282,17 +294,14 @@ extension AppModel {
                 // checkout that fell behind never sends a request that conflicts on the forge.
                 var parent = head
                 var tree: String?
-                var merged: [String: Data] = [:]
-                if ownBranch, (try? await git.fetch()) != nil,
-                   let remote = try? await git.commitHash(of: "origin/\(target)"), remote != head,
-                   (spent ? true : await git.isAncestor(head, of: remote)) {
+                if remoteBase != head {
+                    let remote = remoteBase
                     guard let rebased = try await git.captureTree(paths: sorted, onto: remote, from: head) else {
                         let files = sorted.count == 1 ? "a file" : "files"
                         return fail("Hydra did not merge: `\(target)` changed the same lines.", "The remote changed \(files) the team changed too, in the same places. The work is in the checkout: bring `\(target)` in (`git pull`), settle the overlap, and the merge goes out by itself.")
                     }
                     parent = remote
                     tree = rebased.tree
-                    merged = rebased.merged
                 }
                 let captured: String
                 if let tree {
@@ -307,20 +316,14 @@ extension AppModel {
                 // merge from the same checkout, or committed by hand. The job is spent either
                 // way, and there is nothing to tell: the work is where it was meant to go.
                 if try await captured == git.treeHash(of: parent) {
-                    // A retry after a failed merge request sends the branch again; the
-                    // job's commit being on the branch does not mean it is on main.
-                    if !ownBranch,
-                       (try? await git.commitHash(of: "refs/ensembyte/sent/\(branch)")) == head,
-                       (try? await git.commitHash(of: "refs/ensembyte/merged/\(branch)")) != head {
-                        let base = await git.mergeBase(head, "origin/\(target)") ?? parent
-                        let patch = (try? await git.diff(from: base, to: head)) ?? ""
-                        let files = await Task.detached(priority: .utility) { DiffParser.parse(patch) }.value
-                        prepared = (head, head, try await git.message(of: head), files, [:])
-                        break
-                    }
                     return .alreadyOnMain
                 }
 
+                guard let checkpoint = runtime.hydraUnmergedTurns.last?.endCheckpoint,
+                      try Set(sorted).isDisjoint(with: await git.changedPaths(from: checkpoint, to: captured))
+                else {
+                    return fail("Hydra paused the merge.", "The captured files differ from the turn checkpoint. Review them before publishing.")
+                }
                 let patch = (try? await git.diff(from: parent, to: captured)) ?? ""
                 // A whole job's patch is big and parsing it counts every line: off the main
                 // actor, so the chat stays live while the work goes out.
@@ -337,30 +340,25 @@ extension AppModel {
                 // Writing the branch to a commit prepared from `head` drops anything committed
                 // since: HEAD is read again, and a checkout that moved is prepared again.
                 guard try await git.commitHash() == head else { continue }
-                prepared = (head, commit, message, files, merged)
+                prepared = (commit, message, files)
                 break
             }
             guard let prepared else {
                 return fail("Hydra did not merge: the checkout kept moving.", "Commits kept landing on `\(current ?? target)` while the team's work was prepared. The work is in the checkout and goes out on the next try.", retryable: true)
             }
-            let head = prepared.head
             let files = prepared.files
             let subject = TextCleanup.singleLine(prepared.message, limit: 72)
 
-            if ownBranch {
-                // The job's own branch: one per chat, rebuilt on each try, so a retry updates
-                // the request it opened instead of opening another.
-                try await git.updateRef("refs/heads/\(branch)", to: prepared.commit)
-            } else if prepared.commit != head {
-                // The checkout's own branch must still be where it was read.
-                try await git.updateRef("refs/heads/\(branch)", to: prepared.commit, expecting: head)
-                // The branch moved under the checkout: the index catches up, the working
-                // tree already has the content.
-                try await git.resetIndex(paths: sorted)
-                try await git.updateRef("refs/ensembyte/sent/\(branch)", to: prepared.commit)
-            }
+            let remote = try await git.remoteBranchHead(branch, at: origin)
+            let pendingRef = "refs/ensembyte/pending-push/\(branch)"
+            let sentRef = "refs/ensembyte/pushed/\(branch)"
+            let pending = try? await git.commitHash(of: pendingRef)
+            let sent = try? await git.commitHash(of: sentRef)
+            guard remote == sent || remote == pending else { throw GitError.staleRemoteBranch }
+            try await git.updateRef(pendingRef, to: prepared.commit, expecting: pending)
             advance(.pushing)
-            try await git.pushBranch(branch, force: ownBranch)
+            try await git.pushBranch(branch, commit: prepared.commit, expectingRemoteHead: remote, origin: origin)
+            try await git.updateRef(sentRef, to: prepared.commit, expecting: sent)
 
             let body = mergeRequestBody(for: lead, files: files, through: Set(work.turnIDs), runtime: runtime)
             advance(.opening)
@@ -381,14 +379,19 @@ extension AppModel {
             }
             advance(.merging)
             do {
-                try await git.mergePullRequest(link)
+                guard settings.hydraAutoMerge else { throw GitError.mergeNeedsManualReview }
+                try await git.mergePullRequest(
+                    link, origin: origin, source: branch, target: target, expectedHead: prepared.commit
+                )
+            } catch GitError.unexpectedMergeTarget {
+                return fail("Hydra paused the merge.", GitError.unexpectedMergeTarget.localizedDescription, label: link.label, url: url)
+            } catch GitError.mergeNeedsManualReview {
+                return fail("Hydra paused the merge.", GitError.mergeNeedsManualReview.localizedDescription, label: link.label, url: url)
             } catch {
                 return fail("Hydra opened \(link.label) but could not merge it.", "\(url.absoluteString)\n\n\(error.localizedDescription)\n\nThe next try brings the request up to date with `\(target)` and merges it.", label: link.label, url: url, retryable: true)
             }
 
-            if !ownBranch {
-                try? await git.updateRef("refs/ensembyte/merged/\(branch)", to: prepared.commit)
-            }
+            try await git.updateRef("refs/ensembyte/merged/\(branch)", to: prepared.commit)
 
             var lines = ["\(url.absoluteString)", "", Self.filesLine(files) + " landed on `\(target)` from `\(branch)`."]
             if !work.heads.isEmpty {
@@ -406,22 +409,19 @@ extension AppModel {
             // ignored or missing paths, a sibling chat's files) is not said: none of it
             // was this merge's to take, and every line about it read as if something
             // had gone wrong.
-            if ownBranch {
-                advance(.syncing)
-                let synced = await syncDefaultBranch(git, from: head, target: target, ownPaths: sorted, merged: prepared.merged)
-                lines.append(synced ? "The checkout is up to date." : "The checkout was left as it was: `\(target)` moved on in other ways meanwhile, or the team's files changed again; `git pull` when it suits you.")
-            } else if lead.worktreePath != nil {
-                // The lead worked in a worktree: the project's own checkout follows when it can.
-                advance(.syncing)
-                let main = Git(project.path)
-                if await main.status()?.branch == target, await main.dirtyPaths().isEmpty, !(await main.hasOperationInProgress()) {
-                    if (try? await main.pullFastForward()) != nil { lines.append("The project checkout is up to date.") }
-                }
+            advance(.syncing)
+            let checkoutStatus = try? await git.output(["status", "--porcelain", "--untracked-files=all"])
+            if current == target, checkoutStatus?.isEmpty == true, (try? await git.pullFastForward()) != nil {
+                lines.append("The checkout is up to date.")
+            } else {
+                lines.append("The local checkout and index were preserved. Sync them when ready.")
             }
             runtime.recordHydraMerge(HydraMergeRecord(at: .now, outcome: .merged, project: project.name, label: link.label, url: url, files: files.count, detail: nil))
             note(leadID, title("Hydra merged \(link.label)"), lines.joined(separator: "\n"))
             existingRuntime(for: leadID)?.noteDiffChanged()
             return .merged
+        } catch GitError.staleRemoteBranch {
+            return fail("Hydra paused the merge.", GitError.staleRemoteBranch.localizedDescription)
         } catch {
             return fail("Hydra could not merge the team's work.", "\(error.localizedDescription)\n\nThe work is in the checkout; the next try sends it again.", retryable: true)
         }
@@ -652,25 +652,27 @@ extension AppModel {
         let siblingFiles = siblingOwnedPaths(in: checkout, projectID: projectID, excluding: leadID)
         let siblingClaims = Set(siblingFiles.reserved.keys)
         let blockingClaims = siblingFiles.blocking
-        if sweepsCheckout,
-           let base = turns.first?.baseCheckpoint,
-           let alreadyDirty = try? await git.changedPaths(from: "HEAD", to: base),
-           let now = try? await git.captureTree(),
-           let changedSince = try? await git.changedPaths(from: base, to: now) {
-            let theirs = Set(alreadyDirty)
-            let fresh = changedSince.filter { !theirs.contains($0) }
-            paths.formUnion(fresh.filter { !siblingClaims.contains($0) })
-        }
-
-        // Nothing waits on another chat. A file another chat also claims goes out with
-        // this job when this job's own tools or heads wrote it: whole, the way the
-        // checkout has it, and that chat's merge later finds it on the branch already.
-        // One this job only saw change on disk while its turn ran (a turn's touched paths
-        // are read off the checkout's diff) is the other chat's work, and goes out with
-        // that chat's merge instead. This used to hold the whole job with a note that it
-        // was waiting for another chat, and a finished chat could sit unmerged for good.
         let ownEdits = Set(edited.compactMap { TouchedPaths.relative($0, root: checkout) })
-        paths.subtract(Set(blockingClaims.keys).subtracting(ownEdits))
+        var unverified = paths.subtracting(ownEdits).subtracting(siblingClaims)
+        if sweepsCheckout, let base = turns.first?.baseCheckpoint,
+           let alreadyDirty = try? await git.changedPaths(from: "HEAD", to: base) {
+            unverified.formUnion(paths.intersection(alreadyDirty))
+        }
+        paths.formIntersection(ownEdits)
+        paths.subtract(Set(blockingClaims.keys))
+        paths.subtract(unverified)
+        if !paths.isEmpty {
+            // Shared checkouts cannot establish exclusive ownership of simultaneous edits.
+            let isolated = thread(leadID)?.worktreePath == checkout && sweepsCheckout
+            let checkpoint = turns.last?.endCheckpoint
+            if isolated, let checkpoint,
+               (try? await git.hasReviewableChanges(paths: paths.sorted(), at: checkpoint)) == true {
+                // The reviewed paths still match the isolated turn checkpoint.
+            } else {
+                unverified.formUnion(paths)
+                paths.removeAll()
+            }
+        }
         paths = paths.filter { !TouchedPaths.isBuildOutput($0) }
         paths.subtract(await git.ignoredPaths(among: paths.sorted()))
         let tracked = await git.trackedPaths(among: paths.sorted())
@@ -685,7 +687,7 @@ extension AppModel {
         }
         // What this merge settles: every turn and head of the job. A file left to another
         // chat goes out with that chat's merge, not this one's.
-        return (paths.sorted(), turns.map(\.id), headPaths.map(\.id), outside.sorted(), heads)
+        return (paths.sorted(), unverified.sorted(), turns.map(\.id), headPaths.map(\.id), outside.sorted(), heads)
     }
 
     /// Files another chat's team put or is still putting in this same checkout that no
@@ -787,69 +789,6 @@ extension AppModel {
         let landedHeadWork = hydraTeam(of: lead.id).contains { $0.hydra.map { $0.mergedAt == nil && ($0.landing?.landed ?? false) } ?? false }
         guard let live else { return lead.lastStatus == .completed }
         return live.turns.last?.status == .completed && (!live.hydraUnmergedTurns.isEmpty || landedHeadWork)
-    }
-
-    /// A non-default branch is spent when it holds nothing `origin/<target>` lacks.
-    private func branchIsSpent(_ git: Git, branch: String, target: String) async -> Bool {
-        do {
-            let head = try await git.commitHash()
-            if (try? await git.commitHash(of: "refs/ensembyte/merged/\(branch)")) == head { return true }
-            guard let base = await git.mergeBase("HEAD", "origin/\(target)") else { return false }
-            let own = try await git.changedPaths(from: base, to: "HEAD")
-            if own.isEmpty { return true }
-            let changed = Set(try await git.changedPaths(from: "HEAD", to: "origin/\(target)"))
-            return !own.contains { changed.contains($0) }
-        } catch {
-            return false
-        }
-    }
-
-    /// Brings the checkout's current branch, default or not, up to the merge without touching the working
-    /// tree: the branch moves to what origin has, the index takes the merged version of the
-    /// team's files (the working tree already holds it), and any other file the remote
-    /// changed meanwhile is checked out only where it is clean locally. Returns false, and
-    /// changes nothing, where that cannot be done safely. `headIsMerged` is for a branch
-    /// the forge squashed, whose tip is no ancestor of the remote.
-    private func syncDefaultBranch(_ git: Git, from head: String, target: String, ownPaths: [String], merged: [String: Data] = [:], headIsMerged: Bool = false) async -> Bool {
-        let remote = "origin/\(target)"
-        guard (try? await git.fetch()) != nil, (headIsMerged ? true : await git.isAncestor(head, of: remote)) else { return false }
-        // A file merged three ways went out holding the remote's changes as well: the
-        // checkout takes that result, but only while the file still holds what was merged
-        // from. A file edited again since is left alone, and so is the whole checkout.
-        let root = git.directory
-        var mergedFrom: [String: Data] = [:]
-        for (path, _) in merged {
-            guard let working = try? Data(contentsOf: root.appendingPathComponent(path)) else { return false }
-            mergedFrom[path] = working
-        }
-        guard let changed = try? await git.changedPaths(from: head, to: remote) else { return false }
-        let own = Set(ownPaths)
-        let others = changed.filter { !own.contains($0) }
-        let dirty = Set(await git.dirtyPaths())
-        guard others.allSatisfy({ !dirty.contains($0) }) else { return false }
-        // One git process answers for every path at once; a process per path took a
-        // remote that had moved on by thousands of files minutes to sort.
-        let present = await git.presentPaths(among: others, in: remote)
-        let kept = others.filter { present.contains($0) }
-        let gone = others.filter { !present.contains($0) }
-        // `reset --soft` moves the branch with no expected old value, so a commit made in
-        // a terminal while the merge ran would be left with nothing pointing at it. The
-        // checkout is left alone instead, and `git pull` is the user's to run.
-        guard (try? await git.commitHash()) == head else { return false }
-        do {
-            try await git.resetSoft(to: remote)
-            try await git.resetIndex(paths: ownPaths)
-            try await git.checkoutPaths(from: remote, kept)
-            try await git.removePaths(gone)
-            for (path, content) in merged {
-                let url = root.appendingPathComponent(path)
-                guard (try? Data(contentsOf: url)) == mergedFrom[path] else { continue }
-                try content.write(to: url, options: .atomic)
-            }
-            return true
-        } catch {
-            return false
-        }
     }
 
     /// The commit message: written by the text engine from the patch, like the commit
