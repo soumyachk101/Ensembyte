@@ -25,10 +25,25 @@ struct GitBranch: Identifiable, Hashable, Sendable {
 
 enum GitError: LocalizedError, Sendable {
     case timedOut(command: String)
+    case dirtyWorktree
+    case ambiguousOrigin
+    case unknownRemoteDefault
+    case protectedPush
+    case staleRemoteBranch
+    case unexpectedMergeTarget
+    case mergeNeedsManualReview
 
     var errorDescription: String? {
         switch self {
         case .timedOut(let command): "Timed out running \(command)."
+        case .dirtyWorktree: "This worktree contains local files or edits. Its contents were preserved."
+        case .ambiguousOrigin: "Automated Git operations require one matching fetch and push destination for origin."
+        case .unknownRemoteDefault: "The remote default branch could not be verified."
+        case .protectedPush: "Automated pushes cannot update the remote default branch."
+        case .staleRemoteBranch: "The remote branch has changed. Review its current head before retrying."
+        case .unexpectedMergeTarget: "The merge request does not match this repository, branch, or prepared commit."
+        case .mergeNeedsManualReview: "Open the merge request in the forge to review and merge it there."
+
         }
     }
 }
@@ -234,7 +249,9 @@ struct Git: Sendable {
     }
 
     func removeWorktree(at path: String) async throws {
-        try Self.check(await run(["worktree", "remove", "--force", path]))
+        let status = try await Git(path).output(["status", "--porcelain", "--untracked-files=all", "--ignored=matching"])
+        guard status.isEmpty else { throw GitError.dirtyWorktree }
+        try Self.check(await run(["worktree", "remove", "--", path]))
     }
 
     func remoteURL() async -> String? {
@@ -244,7 +261,12 @@ struct Git: Sendable {
 
     /// The https page for the origin remote, when it is a hosted repository.
     func remoteWebURL() async -> URL? {
-        guard var remote = await remoteURL() else { return nil }
+        guard let remote = await remoteURL() else { return nil }
+        return Self.webURL(for: remote)
+    }
+
+    static func webURL(for remote: String) -> URL? {
+        var remote = remote
         if remote.hasSuffix(".git") { remote.removeLast(4) }
         if remote.hasPrefix("git@"), let colon = remote.firstIndex(of: ":") {
             let host = remote[remote.index(remote.startIndex, offsetBy: 4)..<colon]
@@ -356,27 +378,6 @@ struct Git: Sendable {
         if remote.contains("gitlab") { return .gitlab }
         if remote.contains("github") { return .github }
         return .gitea
-    }
-
-    /// Lands a request with the forge's own CLI. GitLab answers 405 while it is still
-    /// checking a fresh request, so that is tried again a few times.
-    func mergePullRequest(_ link: MergeRequestLink) async throws {
-        let number = String(link.number)
-        var lastFailure = "The request could not be merged."
-        for attempt in 0..<6 {
-            let result: ShellResult
-            switch link.forge {
-            case .gitlab: result = try await Shell.run(tool: "glab", ["mr", "merge", number, "--yes", "--squash", "--remove-source-branch"], in: directory, timeout: 300)
-            case .github: result = try await Shell.run(tool: "gh", ["pr", "merge", number, "--merge"], in: directory, environment: LoginEnvironment.gitHub, timeout: 300)
-            case .gitea: result = try await Shell.run(tool: "tea", ["pulls", "merge", number], in: directory, timeout: 300)
-            }
-            if result.succeeded { return }
-            lastFailure = result.failureMessage
-            let text = (result.output + result.errorOutput).lowercased()
-            guard link.forge == .gitlab, text.contains("405") || text.contains("not allowed") || text.contains("checking") else { break }
-            try? await Task.sleep(for: .seconds(3 + attempt * 2))
-        }
-        throw ShellError(lastFailure)
     }
 
     // MARK: - Landing a team's work
@@ -510,13 +511,6 @@ struct Git: Sendable {
     /// not exist yet.
     func updateRef(_ ref: String, to commit: String, expecting old: String?) async throws {
         try Self.check(await run(["update-ref", ref, commit, old ?? ""], lane: .checkpoint))
-    }
-
-    /// Pushes a branch. `force` is for a branch Ensembyte owns outright (a Hydra job's),
-    /// which a retry rebuilds on a newer base, so its open merge request follows along
-    /// instead of a second one being opened.
-    func pushBranch(_ name: String, force: Bool = false) async throws {
-        try Self.check(await run(["push", "-u"] + (force ? ["--force"] : []) + ["origin", "refs/heads/\(name):refs/heads/\(name)"], timeout: 300))
     }
 
     func fetch() async throws {
