@@ -1,4 +1,11 @@
+/**
+ * [INPUT]: Uses release metadata, pinned signing trust, the verified update pipeline, and macOS tools.
+ * [OUTPUT]: Downloads, stages, and hands off authenticated release artifacts after user consent.
+ * [POS]: Owns the UI-facing update lifecycle and the installed-version watermark.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
+import CryptoKit
 import Foundation
 import Security
 
@@ -221,21 +228,16 @@ final class UpdateInstallProgress {
     }
 }
 
-/// Downloads a release, checks it is Ensembyte's, and hands it to a small installer that swaps
-/// it in once the app has quit and relaunches it.
-///
-/// The image is mounted and its app copied out; the copy is what gets checked (its Developer
-/// ID signature must be the team's and its identifier this app's, its version the one the
-/// user accepted, and Gatekeeper must accept it) and what gets installed. The running app
-/// cannot replace itself, so a shell script waits for it to quit, moves the old bundle aside,
-/// moves the new one into its place, clears the quarantine the check already covered, and
-/// opens it. A marker in the defaults lets the relaunched build finish the story.
+/// Authenticates release bytes before mounting the image or handing off to the installer.
 @MainActor
 final class AppUpdater {
     static let shared = AppUpdater()
 
     nonisolated static let teamID = "NARHG44L48"
     private static let relaunchVersionKey = "appUpdater_pendingRelaunchVersion"
+    private static let installedVersionFloorKey = "appUpdater_installedVersionFloor"
+    private static let maximumImageBytes: Int64 = 2_000_000_000
+    private static let maximumManifestBytes: Int64 = 65_536
     /// How long the app may stay alive after the handoff before the installer is called off.
     private static let handoffTimeout: TimeInterval = 25
 
@@ -251,20 +253,36 @@ final class AppUpdater {
         let defaults = UserDefaults.standard
         guard let pending = defaults.string(forKey: Self.relaunchVersionKey) else { return false }
         defaults.removeObject(forKey: Self.relaunchVersionKey)
-        return pending == AppInfo.version
+        guard pending == AppInfo.version, let installed = AppVersion(pending) else { return false }
+        let floor = defaults.string(forKey: Self.installedVersionFloorKey).flatMap(AppVersion.init)
+        if floor.map({ $0 < installed }) ?? true {
+            defaults.set(installed.description, forKey: Self.installedVersionFloorKey)
+        }
+        return true
+    }
+
+    static var supportsInlineInstall: Bool {
+        #if DEBUG
+        false
+        #else
+        Bundle.main.url(forResource: "ReleaseSigningPublicKey", withExtension: "txt") != nil
+        #endif
     }
 
     func install(_ update: AvailableUpdate) {
-        guard installTask == nil else { return }
+        guard installTask == nil, Self.supportsInlineInstall, update.hasSignedManifest else { return }
         installTask = Task { [self] in
             defer { installTask = nil }
             progress.begin()
             do {
-                let image = try await download(update.downloadURL, assetURL: update.assetAPIURL)
-                progress.beginVerification()
-                let staged = try await stage(image: image, expectedVersion: update.version)
+                let staged = try await prepareVerifiedUpdate(update)
                 progress.beginStaging()
-                try handOff(staged: staged, version: update.version)
+                do {
+                    try handOff(staged: staged, version: update.version)
+                } catch {
+                    try? FileManager.default.removeItem(at: staged.deletingLastPathComponent())
+                    throw error
+                }
             } catch {
                 progress.fail()
                 await MainActor.run {
@@ -278,16 +296,58 @@ final class AppUpdater {
         }
     }
 
-    // MARK: - Download
+    private func prepareVerifiedUpdate(_ update: AvailableUpdate) async throws -> URL {
+        #if DEBUG
+        throw UpdateInstallError("Development builds use the local development build and cannot install public updates.")
+        #else
+        let assetName = update.downloadURL.lastPathComponent
+        guard ReleaseAssetURLPolicy.isPublishedAsset(
+            update.downloadURL, repository: UpdateChecker.projectURL, tag: update.tag, name: assetName
+        ) else { throw UpdateInstallError("The update does not point to its published release asset.") }
 
-    private func download(_ url: URL, assetURL: URL? = nil) async throws -> URL {
-        let destination = FileManager.default.temporaryDirectory
-            .appending(path: "EnsembyteUpdate-\(UUID().uuidString).dmg")
-        let downloader = Downloader { fraction in
-            Task { @MainActor in UpdateInstallProgress.shared.noteDownloadProgress(fraction) }
+        guard let keyURL = Bundle.main.url(forResource: "ReleaseSigningPublicKey", withExtension: "txt"),
+              let text = try? String(contentsOf: keyURL, encoding: .utf8),
+              let raw = Data(base64Encoded: text.trimmed),
+              let key = try? Curve25519.Signing.PublicKey(rawRepresentation: raw)
+        else { throw UpdateInstallError("The installed app has no trusted release signing key.") }
+
+        let metadata = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(
+            at: metadata, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: metadata) }
+        func readSidecar(_ suffix: String, limit: Int64) async throws -> Data {
+            let name = assetName + suffix
+            let url = update.downloadURL.deletingLastPathComponent().appending(path: name)
+            guard ReleaseAssetURLPolicy.isPublishedAsset(
+                url, repository: UpdateChecker.projectURL, tag: update.tag, name: name
+            ) else { throw UpdateInstallError("The release metadata URL is invalid.") }
+            let destination = metadata.appending(path: name)
+            try await Downloader(maximumBytes: limit).download(url, to: destination)
+            return try Data(contentsOf: destination)
         }
-        try await downloader.download(url, assetURL: assetURL, to: destination)
-        return destination
+        let manifest = try await readSidecar(".manifest.json", limit: Self.maximumManifestBytes)
+        let signature = try await readSidecar(".manifest.sig", limit: 64)
+        let requirements = ReleaseManifestVerifier.Requirements(
+            expectedVersion: update.version, installedVersion: AppInfo.version,
+            lastInstalledVersion: UserDefaults.standard.string(forKey: Self.installedVersionFloorKey),
+            architecture: "arm64", artifactName: assetName, maximumArtifactBytes: Self.maximumImageBytes
+        )
+        return try await ReleaseUpdatePipeline.prepare(
+            manifest: manifest, signature: signature, trustedPublicKey: key,
+            requirements: requirements, now: .now, temporaryDirectory: metadata,
+            download: { destination, signedLength in
+                let transfer = Downloader(maximumBytes: signedLength) { fraction in
+                    Task { @MainActor in UpdateInstallProgress.shared.noteDownloadProgress(fraction) }
+                }
+                try await transfer.download(update.downloadURL, to: destination)
+                self.progress.beginVerification()
+            },
+            stage: { image, release in
+                try await self.stage(image: image, expectedVersion: release.version)
+            }
+        )
+        #endif
     }
 
     // MARK: - Verify and stage
@@ -296,6 +356,12 @@ final class AppUpdater {
         let staging = FileManager.default.temporaryDirectory
             .appending(path: "EnsembyteUpdate-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var stagedSuccessfully = false
+        defer {
+            if !stagedSuccessfully {
+                try? FileManager.default.removeItem(at: staging)
+            }
+        }
         let mount = staging.appending(path: "image", directoryHint: .isDirectory)
         let attach = try await Shell.run(
             URL(filePath: "/usr/bin/hdiutil"),
@@ -336,6 +402,7 @@ final class AppUpdater {
         if !gatekeeper.succeeded && Self.hasDeveloperIDSignature(staged) {
             throw UpdateInstallError("Gatekeeper did not accept the downloaded app. \(gatekeeper.failureMessage)")
         }
+        stagedSuccessfully = true
         return staged
     }
 
@@ -403,7 +470,7 @@ final class AppUpdater {
     private func handOff(staged: URL, version: String) throws {
         let currentApp = Bundle.main.bundleURL
         let parent = currentApp.deletingLastPathComponent()
-        let destination = parent.appending(path: "Ensembyte.app")
+        let destination = currentApp
         guard FileManager.default.isWritableFile(atPath: parent.path) else {
             throw UpdateInstallError("Ensembyte cannot replace itself in \(parent.path). Move it to your Applications folder and try again.")
         }
@@ -442,7 +509,7 @@ final class AppUpdater {
 
     /// Waits for the app to quit, swaps the bundles, and opens the new one. A swap that fails
     /// puts the old app back. Everything it was given is cleaned up at the end.
-    private static let installerScript = """
+    static let installerScript = """
     #!/bin/sh
     # Ensembyte update installer: waits for the app to quit, swaps in the update, relaunches.
     trap '' HUP
@@ -454,25 +521,30 @@ final class AppUpdater {
       i=$((i + 1))
       if [ "$i" -gt 240 ]; then echo "The app did not quit"; rm -rf "$STAGING"; exit 1; fi
     done
-    BACKUP="$(dirname "$DEST")/.$(basename "$DEST").previous"
-    rm -rf "$BACKUP"
-    if [ -e "$DEST" ]; then
-      mv "$DEST" "$BACKUP" || { echo "Could not move the installed app aside"; rm -rf "$STAGING"; exit 1; }
+    if [ ! -d "$NEW" ] || [ -L "$NEW" ] || [ "$DEST" != "$OLD" ]; then
+      echo "The staged update is unavailable"; rm -rf "$STAGING"; exit 1
     fi
-    if mv "$NEW" "$DEST"; then
-      rm -rf "$BACKUP"
-      if [ -n "$OLD" ] && [ "$OLD" != "$DEST" ] && [ -e "$OLD" ]; then
-        rm -rf "$OLD"
-      fi
-    else
+    SWAP="$(mktemp -d "$(dirname "$DEST")/.ensembyte-update.XXXXXX")" || { rm -rf "$STAGING"; exit 1; }
+    if ! /usr/bin/ditto "$NEW" "$SWAP/incoming.app"; then
+      rm -rf "$SWAP" "$STAGING"; exit 1
+    fi
+    if ! mv "$DEST" "$SWAP/previous.app"; then
+      echo "Could not set aside the installed app"; rm -rf "$SWAP" "$STAGING"; exit 1
+    fi
+    if ! mv "$SWAP/incoming.app" "$DEST"; then
       echo "Could not move the update into place"
-      [ -e "$BACKUP" ] && mv "$BACKUP" "$DEST"
+      if mv "$SWAP/previous.app" "$DEST"; then rm -rf "$SWAP"; fi
       rm -rf "$STAGING"
       exit 1
     fi
-    xattr -dr com.apple.quarantine "$DEST" 2>/dev/null
-    open "$DEST"
-    rm -rf "$STAGING"
+    if /usr/bin/open "$DEST"; then
+      rm -rf "$SWAP" "$STAGING"
+    else
+      echo "macOS did not open the new app"
+      if mv "$DEST" "$SWAP/incoming.app" && mv "$SWAP/previous.app" "$DEST"; then rm -rf "$SWAP"; fi
+      rm -rf "$STAGING"
+      exit 1
+    fi
     """
 }
 
@@ -488,44 +560,63 @@ struct UpdateInstallError: LocalizedError {
 /// One download to a file, with byte progress. Kept as a delegate so a large image streams
 /// to disk instead of through memory.
 private final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let maximumBytes: Int64
     private let onProgress: @Sendable (Double) -> Void
     private var continuation: CheckedContinuation<URL, Error>?
     private var destination: URL?
     private let lock = NSLock()
+    private var wasCancelled = false
 
-    init(onProgress: @escaping @Sendable (Double) -> Void) {
+    init(maximumBytes: Int64, onProgress: @escaping @Sendable (Double) -> Void = { _ in }) {
+        self.maximumBytes = maximumBytes
         self.onProgress = onProgress
     }
 
-    func download(_ url: URL, assetURL: URL? = nil, to destination: URL) async throws {
+    func download(_ url: URL, to destination: URL) async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 30
-        configuration.timeoutIntervalForResource = 1800
+        configuration.timeoutIntervalForResource = maximumBytes < 1_000_000 ? 60 : 900
         configuration.waitsForConnectivity = false
+        configuration.httpShouldSetCookies = false
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        defer { session.invalidateAndCancel() }
         self.destination = destination
 
-        let token = GitHubAuth.cachedToken()
-        let effectiveURL: URL
-        if let token, !token.isEmpty, let assetURL {
-            effectiveURL = assetURL
-        } else {
-            effectiveURL = url
-        }
-
-        var request = URLRequest(url: effectiveURL)
+        var request = URLRequest(url: url)
         request.setValue("Ensembyte/\(AppInfo.version)", forHTTPHeaderField: "User-Agent")
-        if let token, !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            if effectiveURL == assetURL {
-                request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        let task = session.downloadTask(with: request)
+        let _: URL = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let cancelled = lock.withLock {
+                    if wasCancelled { return true }
+                    self.continuation = continuation
+                    return false
+                }
+                if cancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    task.resume()
+                }
             }
+        } onCancel: {
+            self.lock.withLock { self.wasCancelled = true }
+            self.finish(.failure(CancellationError()))
+            task.cancel()
         }
-        _ = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
-            lock.withLock { self.continuation = continuation }
-            session.downloadTask(with: request).resume()
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        guard let origin = response.url,
+              let redirected = ReleaseAssetURLPolicy.redirectedRequest(from: origin, to: request)
+        else {
+            finish(.failure(UpdateInstallError("The release download returned an unexpected redirect.")))
+            completionHandler(nil)
+            return
         }
+        completionHandler(redirected)
     }
 
     private func finish(_ result: Result<URL, Error>) {
@@ -537,6 +628,11 @@ private final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard totalBytesWritten <= maximumBytes, totalBytesExpectedToWrite <= maximumBytes else {
+            finish(.failure(UpdateInstallError("The release asset exceeds its allowed length.")))
+            downloadTask.cancel()
+            return
+        }
         guard totalBytesExpectedToWrite > 0 else {
             onProgress(0)
             return
@@ -550,12 +646,16 @@ private final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked
             finish(.failure(UpdateInstallError("The download had nowhere to go.")))
             return
         }
-        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            finish(.failure(UpdateInstallError("The download failed with HTTP \(http.statusCode).")))
+        guard let http = downloadTask.response as? HTTPURLResponse, http.statusCode == 200 else {
+            let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? -1
+            finish(.failure(UpdateInstallError("The download failed with HTTP \(status).")))
             return
         }
         do {
-            try? FileManager.default.removeItem(at: destination)
+            guard let size = try location.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  Int64(size) <= maximumBytes else {
+                throw UpdateInstallError("The release asset exceeds its allowed length.")
+            }
             try FileManager.default.moveItem(at: location, to: destination)
             finish(.success(destination))
         } catch {

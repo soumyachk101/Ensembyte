@@ -1,43 +1,14 @@
+/**
+ * [INPUT]: Uses AppVersion, GitHub release metadata, and the release asset URL policy.
+ * [OUTPUT]: Presents available stable updates and their published disk images.
+ * [POS]: Discovers updates. AppUpdater verifies artifacts before mounting.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import Foundation
 import LocalAuthentication
 import Security
 import UserNotifications
-
-/// A release version as GitHub tags it: `v1.2.3` or `1.2`. Anything with a prerelease suffix
-/// (`-nightly.…`, `-beta.1`) is not a version the app offers, so it does not parse.
-struct AppVersion: Comparable, Hashable, CustomStringConvertible, Sendable {
-    let components: [Int]
-
-    init?(_ raw: String) {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("v") || text.hasPrefix("V") { text.removeFirst() }
-        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
-        guard (1...3).contains(parts.count) else { return nil }
-        var numbers: [Int] = []
-        for part in parts {
-            guard !part.isEmpty, part.allSatisfy(\.isNumber), let number = Int(part) else { return nil }
-            numbers.append(number)
-        }
-        while numbers.count < 3 { numbers.append(0) }
-        components = numbers
-    }
-
-    var description: String {
-        components.map(String.init).joined(separator: ".")
-    }
-
-    /// The tag without its leading v: the version as the release calls itself.
-    static func text(ofTag tag: String) -> String {
-        var text = tag.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("v") || text.hasPrefix("V") { text.removeFirst() }
-        return text
-    }
-
-    static func < (lhs: AppVersion, rhs: AppVersion) -> Bool {
-        lhs.components.lexicographicallyPrecedes(rhs.components)
-    }
-}
 
 /// A newer release on GitHub: what the About page describes and the installer downloads.
 struct AvailableUpdate: Codable, Equatable, Sendable {
@@ -51,6 +22,9 @@ struct AvailableUpdate: Codable, Equatable, Sendable {
     var releasedAt: Date?
     /// The release page, for reading the notes in the browser.
     var pageURL: URL
+    var signedManifestAvailable: Bool? = nil
+
+    var hasSignedManifest: Bool { signedManifestAvailable == true }
 
     var assetAPIURL: URL? {
         guard let assetId else { return nil }
@@ -68,7 +42,7 @@ struct AvailableUpdate: Codable, Equatable, Sendable {
 
 
 
-/// Checks the app's GitLab releases for a newer version and remembers what it found.
+/// Checks the app's GitHub releases for a newer version and remembers what it found.
 ///
 /// A check reads the public releases API, keeps the newest stable version that ships a disk
 /// image, and compares it with the running build. The result is persisted, so the About page
@@ -263,19 +237,31 @@ final class UpdateChecker {
         for release in releases {
             guard !release.prerelease, !release.draft, let version = AppVersion(release.tagName) else { continue }
             if let publishedAt = release.publishedAt, publishedAt > .now { continue }
-            let asset = release.assets.first(where: { $0.isDiskImageForThisMac }) ?? release.assets.first(where: { $0.isDiskImage })
-            let fallbackDownloadURL = releasesURL.appending(path: "download/\(release.tagName)/Ensembyte-swift.dmg")
-            let downloadURL = asset.flatMap({ URL(string: $0.browserDownloadURL) }) ?? fallbackDownloadURL
-            let pageURL = release.htmlURL.flatMap(URL.init(string:)) ?? releasesURL.appending(path: "tag/\(release.tagName)")
+            func isPublished(_ asset: GitHubRelease.Asset) -> Bool {
+                guard let url = URL(string: asset.browserDownloadURL) else { return false }
+                return ReleaseAssetURLPolicy.isPublishedAsset(
+                    url, repository: projectURL, tag: release.tagName, name: asset.name
+                )
+            }
+            let published = release.assets.filter(isPublished)
+            let images = published.filter(\.isDiskImageForThisMac)
+            func hasSidecars(_ asset: GitHubRelease.Asset) -> Bool {
+                published.contains { $0.name == asset.name + ".manifest.json" && ($0.size ?? 0) > 0 }
+                    && published.contains { $0.name == asset.name + ".manifest.sig" && $0.size == 64 }
+            }
+            guard let asset = images.first(where: hasSidecars) ?? images.first,
+                  let downloadURL = URL(string: asset.browserDownloadURL) else { continue }
+            let pageURL = releasesURL.appending(path: "tag/" + release.tagName)
             let candidate = AvailableUpdate(
                 version: AppVersion.text(ofTag: release.tagName),
                 tag: release.tagName,
                 downloadURL: downloadURL,
-                assetId: asset?.id,
-                size: asset?.size,
+                assetId: asset.id,
+                size: asset.size,
                 notes: release.body ?? "",
                 releasedAt: release.publishedAt,
-                pageURL: pageURL
+                pageURL: pageURL,
+                signedManifestAvailable: hasSidecars(asset)
             )
             if let current = best, current.0 >= version { continue }
             best = (version, candidate)
@@ -288,9 +274,6 @@ final class UpdateChecker {
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
         request.setValue("Ensembyte/\(AppInfo.version)", forHTTPHeaderField: "User-Agent")
-        if let token = GitHubAuth.cachedToken(), !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
         guard let (_, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
               http.expectedContentLength > 0 else { return nil }
