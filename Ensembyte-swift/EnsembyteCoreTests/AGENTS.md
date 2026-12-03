@@ -5,7 +5,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - CommitCreditTests.swift tests co-author hook composition and commit behavior in temporary Git repositories.
 - GitHubBotTokenCacheTests.swift tests installation ID isolation, token replacement, removal, and refresh windows.
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
-- GitHubCredentialPolicyTests.swift tests bundle policy, credential helper selection, cache expiry, and error redaction with local fixtures.
+- GitHubCredentialPolicyTests.swift tests source and bundle packaging policy, credential helper selection, expiry, and redaction.
 - GitSafetyTests.swift checks leased pushes, checkout preservation, and forge merge identity with local fixtures.
 - HydraCookbookTests.swift tests recipe structure, availability, and effort selection.
 - ISO8601Tests.swift tests timestamp parsing, rejection, and round trips.

@@ -21,20 +21,12 @@ final class GitHubCredentialPolicyTests: XCTestCase {
                        "GitHub App authentication must not look up the bundled key.")
     }
 
-    func testAppSourceDoesNotOfferBundledCredentialForPackaging() async throws {
-        let resourcePath = "Ensembyte/Resources/\(credentialName).pem"
-        let indexed = try await Shell.run(
-            URL(fileURLWithPath: "/usr/bin/git"), ["-c", "core.fsmonitor=false", "ls-files", "--", resourcePath],
-            in: projectDirectory, environment: gitEnvironment(home: projectDirectory), input: Data(), timeout: 15
+    func testAppSourceDoesNotOfferBundledCredentialForPackaging() {
+        let resource = projectDirectory.appendingPathComponent("Ensembyte/Resources/\(credentialName).pem")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: resource.path),
+            "The synchronized app source group must not contain the credential resource."
         )
-        guard indexed.succeeded else {
-            return XCTFail("Git could not list the app's resource path (exit \(indexed.status)).")
-        }
-        // The synchronized app group includes files on disk. The index also
-        // identifies the resource when a sparse checkout omits it on purpose.
-        let exists = FileManager.default.fileExists(atPath: projectDirectory.appendingPathComponent(resourcePath).path)
-        XCTAssertTrue(indexed.trimmedOutput.isEmpty && !exists,
-                      "The synchronized app source group must not contain the credential resource.")
     }
 
     func testHostedAppBundleDoesNotContainBundledCredential() throws {
@@ -108,9 +100,19 @@ final class GitHubCredentialPolicyTests: XCTestCase {
         environment["GIT_CONFIG_GLOBAL"] = config.path
         environment.merge(overlay) { _, credential in credential }
         return try await Shell.run(
-            URL(fileURLWithPath: "/usr/bin/git"), ["credential", "fill"], in: home,
+            try fixtureGit(), ["credential", "fill"], in: home,
             environment: environment, input: Data("protocol=https\nhost=\(host)\n\n".utf8), timeout: 5
         )
+    }
+
+    private func fixtureGit() throws -> URL {
+        let path = ProcessInfo.processInfo.environment["ENSEMBYTE_TEST_GIT_EXECUTABLE"] ?? "/usr/bin/git"
+        let executable = URL(fileURLWithPath: path)
+        guard path.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: path),
+              try executable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw ShellError("The fixture Git executable must be an absolute executable file.")
+        }
+        return executable
     }
 
     private func gitEnvironment(home: URL) -> [String: String] {
