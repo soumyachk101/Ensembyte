@@ -103,9 +103,9 @@ jobs:
             -project Ensembyte.xcodeproj \
             -scheme Ensembyte \
             -configuration Debug \
-            -destination 'platform=macOS,arch=arm64' \
+            -destination 'generic/platform=macOS' \
             -onlyUsePackageVersionsFromResolvedFile \
-            CODE_SIGNING_ALLOWED=NO \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO \
             build
 
       - name: Perform CodeQL Analysis
