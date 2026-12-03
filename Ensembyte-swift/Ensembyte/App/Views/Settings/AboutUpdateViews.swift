@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses the version checker, release metadata, and authenticated update installer.
+ * [OUTPUT]: Shows release notes, manual downloads, and the signed inline update action.
+ * [POS]: The Settings surface for macOS release discovery and installation consent.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
@@ -586,7 +592,13 @@ private struct AboutVersionPill: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isReady: Bool {
-        checker.updateAvailable && checker.update != nil && !progress.showsProgressUI
+        checker.updateAvailable && checker.update?.hasSignedManifest == true
+            && AppUpdater.supportsInlineInstall && !progress.showsProgressUI
+    }
+
+    private var manualRelease: URL? {
+        guard checker.updateAvailable, !isReady, let update = checker.update else { return nil }
+        return UpdateChecker.releasesURL.appending(path: "tag/" + update.tag)
     }
 
     /// What the pill says when it is not the install button. The seal used to claim "Up to
@@ -641,6 +653,14 @@ private struct AboutVersionPill: View {
                 .padding(.vertical, Chrome.capsuleVerticalPadding)
                 .fixedSize()
                 .chromeGlassCapsule()
+            } else if let manualRelease {
+                Link("View release", destination: manualRelease)
+                    .font(.system(size: 12, weight: .semibold))
+                    .padding(.horizontal, Chrome.capsuleHorizontalPadding)
+                    .frame(height: Chrome.capsuleContentHeight)
+                    .padding(.vertical, Chrome.capsuleVerticalPadding)
+                    .chromeGlassCapsule()
+                    .help("Open the release page for manual installation")
             } else {
                 Button {
                     guard let update = checker.update, isReady else { return }
