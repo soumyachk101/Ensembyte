@@ -1,6 +1,13 @@
+/**
+ * [INPUT]: Uses the local library, provider services, settings, and application state.
+ * [OUTPUT]: Coordinates projects, threads, startup, recovery, and persistence.
+ * [POS]: Startup keeps the library read-only until storage returns a valid revision.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 import UserNotifications
+import UniformTypeIdentifiers
 
 struct AppAlert: Identifiable {
     let id = UUID()
@@ -150,7 +157,12 @@ final class AppModel {
     /// again every few minutes; it skips anything still running, so a busy chat is left alone.
     @ObservationIgnored private var hydraMergeSweepTask: Task<Void, Never>?
     private(set) var isLibraryLoaded = false
-    @ObservationIgnored private var libraryLoad: Task<Library, Never>?
+    private(set) var libraryRecovery: LibraryStore.Recovery?
+    private(set) var libraryStartupError: String?
+    private(set) var isRecoveringLibrary = false
+    private(set) var isTransferringWorkspace = false
+    @ObservationIgnored private var isCommittingWorkspaceArchive = false
+    @ObservationIgnored private var libraryLoad: Task<LibraryStore.LoadResult, Never>?
     @ObservationIgnored private var restoreSelectionAfterLoad = false
     @ObservationIgnored private var persistenceEnabled = true
     @ObservationIgnored private var didRequestNotifications = false
@@ -300,7 +312,28 @@ final class AppModel {
         }
         let load = Task.detached(priority: .userInitiated) { Storage.loadLibrary() }
         libraryLoad = load
-        var library = await load.value
+        let result = await load.value
+        var library: Library
+        switch result {
+        case .firstLaunch:
+            library = Library()
+            do {
+                try await DiskWriter.shared.writeOrThrow(library, to: Storage.libraryURL)
+            } catch {
+                libraryStartupError = "Ensembyte could not create the first library revision."
+                libraryLoad = nil
+                return
+            }
+        case .loaded(let stored):
+            library = stored
+        case .recoveryRequired(let recovery):
+            libraryRecovery = recovery
+            libraryStartupError = nil
+            libraryLoad = nil
+            return
+        }
+        libraryRecovery = nil
+        libraryStartupError = nil
         for index in library.threads.indices {
             if library.threads[index].lastStatus == .running {
                 library.threads[index].lastStatus = .interrupted
@@ -376,6 +409,89 @@ final class AppModel {
         // files no thread refers to any more go, a day after they were written.
         guard !CaptureRun.isEnabled else { return }
         await Storage.sweepOrphanedAttachments()
+    }
+
+    func restoreLibraryBackup() async {
+        guard let libraryRecovery, libraryRecovery.canRestore, !isRecoveringLibrary else { return }
+        isRecoveringLibrary = true
+        defer { isRecoveringLibrary = false }
+        do {
+            _ = try await Storage.restoreLibrary(libraryRecovery)
+            await bootstrap()
+        } catch {
+            alert = AppAlert(title: "Could not restore the library", message: error.localizedDescription)
+        }
+    }
+
+    func showLibraryFiles() {
+        NSWorkspace.shared.activateFileViewerSelecting([Storage.root])
+    }
+
+    func exportCurrentWorkspace() async {
+        guard isLibraryLoaded, !isTransferringWorkspace, let project = currentProject else { return }
+        let selected = threads.filter { $0.projectID == project.id && !$0.isHelper }
+        let panel = NSSavePanel()
+        panel.title = "Export Workspace Conversations"
+        panel.message = "Exports chat text with known credential patterns redacted. It skips attachments, tool output, session state, and local workspace settings."
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "Ensembyte Workspace.json"
+        guard panel.runModal() == .OK, let target = panel.url else { return }
+        isTransferringWorkspace = true
+        defer { isTransferringWorkspace = false }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                var snapshots: [(ChatThread, ThreadDocument)] = []
+                for thread in selected {
+                    if let document = await Storage.readDocument(thread.id, recent: false)?.document {
+                        snapshots.append((thread, document))
+                    } else if thread.lastStatus != nil {
+                        throw WorkspaceArchive.Invalid.incompleteHistory
+                    }
+                }
+                let data = try WorkspaceArchive.encode(project: project, threads: snapshots)
+                try data.write(to: target, options: .atomic)
+            }.value
+            showToast("Workspace conversations exported")
+        } catch {
+            alert = AppAlert(title: "Workspace export failed", message: error.localizedDescription)
+        }
+    }
+
+    func importCurrentWorkspace() async {
+        guard isLibraryLoaded, !isTransferringWorkspace, let destination = currentProject else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Import Workspace Conversations"
+        panel.message = "Import text conversations into \(destination.name) with fresh session identities."
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let source = panel.url else { return }
+        isTransferringWorkspace = true
+        defer { isTransferringWorkspace = false }
+        do {
+            let imported = try await Task.detached(priority: .userInitiated) {
+                try WorkspaceArchive.decode(WorkspaceArchive.read(source), into: destination)
+            }.value
+            guard project(destination.id) != nil, isLibraryLoaded, persistenceEnabled else {
+                alert = AppAlert(title: "Workspace import failed", message: "The destination workspace is no longer available.")
+                return
+            }
+
+            isCommittingWorkspaceArchive = true
+            saveTask?.cancel()
+            saveTask = nil
+            defer {
+                isCommittingWorkspaceArchive = false
+                scheduleSave()
+            }
+            let added = imported.map(\.thread)
+            var snapshot = Library()
+            snapshot.projects = projects
+            snapshot.threads = threads + added
+            try await DiskWriter.shared.commitWorkspaceImport(imported.map(\.document), library: snapshot, root: Storage.root)
+            threads += added
+            showToast("Imported \(added.count) conversations")
+        } catch {
+            alert = AppAlert(title: "Workspace import failed", message: error.localizedDescription)
+        }
     }
 
     // MARK: - Lookup
@@ -728,6 +844,10 @@ final class AppModel {
 
     @discardableResult
     func newThread(in project: Project? = nil, workspace: WorkspaceMode? = nil) -> ChatThread? {
+        guard libraryRecovery == nil, libraryStartupError == nil else {
+            showToast("Restore access to the library before creating a thread.")
+            return nil
+        }
         guard let project = project ?? currentProject else {
             chooseProjectFolder()
             return nil
@@ -1550,7 +1670,7 @@ final class AppModel {
     /// and a quarter (September 22). Restarting the wait on each change also meant a steady
     /// stream of changes never saved at all.
     func scheduleSave() {
-        guard persistenceEnabled, isLibraryLoaded, saveTask == nil else { return }
+        guard persistenceEnabled, isLibraryLoaded, !isCommittingWorkspaceArchive, saveTask == nil else { return }
         let sinceLast = lastLibrarySave.map { ContinuousClock.now - $0 } ?? .seconds(60)
         let wait = max(.milliseconds(400), .seconds(4) - sinceLast)
         saveTask = Task { [weak self] in
@@ -1574,7 +1694,7 @@ final class AppModel {
     /// Flush recovery metadata before an opt-in provider archive. A capture or a disk
     /// write failure cannot authorize a provider-side change.
     func saveProviderHistoryIntent() async throws {
-        guard isLibraryLoaded, persistenceEnabled, !CaptureRun.isEnabled else {
+        guard isLibraryLoaded, persistenceEnabled, !isCommittingWorkspaceArchive, !CaptureRun.isEnabled else {
             throw ProviderError.failed("Provider history changes require a persistent library.")
         }
         var library = Library()
@@ -1593,7 +1713,7 @@ final class AppModel {
         var library = Library()
         library.projects = projects
         library.threads = threads
-        DiskWriter.shared.writeSynchronously(library, to: Storage.libraryURL)
+        if !isCommittingWorkspaceArchive { DiskWriter.shared.writeSynchronously(library, to: Storage.libraryURL) }
         for runtime in runtimes.values {
             runtime.cancelPersistence()
             runtime.stopSession()

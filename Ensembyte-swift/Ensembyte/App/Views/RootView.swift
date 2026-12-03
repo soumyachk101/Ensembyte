@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses the app library state, selected workspace, and app-level recovery actions.
+ * [OUTPUT]: Presents the workspace, recovery status, and global app feedback.
+ * [POS]: Keeps library recovery visible above the workspace until loading succeeds.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
@@ -526,6 +532,11 @@ struct RootView: View {
                 CommandPalette()
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let message = model.libraryRecovery?.reason.message ?? model.libraryStartupError {
+                libraryRecoveryBanner(message)
+            }
+        }
         .overlay(alignment: .bottom) {
             if let toast = model.toast {
                 ToastPill(message: toast.message)
@@ -564,6 +575,27 @@ struct RootView: View {
         } message: { alert in
             Text(alert.message)
         }
+    }
+
+    private func libraryRecoveryBanner(_ message: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle")
+                .foregroundStyle(Chrome.danger)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Library recovery").font(.headline)
+                Text(message).font(.caption)
+            }
+            Spacer()
+            Button("Show library files") { model.showLibraryFiles() }
+            Button("Retry") { Task { await model.bootstrap() } }
+            if model.libraryRecovery?.canRestore == true {
+                Button("Restore backup") { Task { await model.restoreLibraryBackup() } }
+            }
+        }
+        .padding(12)
+        .background(.regularMaterial)
+        .disabled(model.isRecoveringLibrary)
     }
 
     @discardableResult

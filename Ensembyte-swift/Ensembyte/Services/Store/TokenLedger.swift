@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses provider usage values and local app storage.
+ * [OUTPUT]: Aggregates per-provider token spend and supplies usage history.
+ * [POS]: Keeps daily usage persistence independent of library recovery.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 import Observation
 
