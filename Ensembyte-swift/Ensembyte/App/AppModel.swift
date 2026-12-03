@@ -449,7 +449,7 @@ final class AppModel {
                     }
                 }
                 let data = try WorkspaceArchive.encode(project: project, threads: snapshots)
-                try data.write(to: target, options: .atomic)
+                try LibraryStore.writeAtomically(data, to: target)
             }.value
             showToast("Workspace conversations exported")
         } catch {
