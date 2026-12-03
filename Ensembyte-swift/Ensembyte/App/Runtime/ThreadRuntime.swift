@@ -1565,7 +1565,7 @@ final class ThreadRuntime {
             }
             if let command { app.providers.recordCommand(command.name, for: thread.provider) }
         } catch {
-            guard currentTurnID == turn.id else { return }
+            guard currentTurnID == turn.id, terminalGate.reserveDelivery(turn.id) else { return }
             if finishTurnUpdatingCLI(error.localizedDescription, status: .failed, turnID: turn.id) { return }
             appendNotice(.error, error.localizedDescription)
             await finishTurn(status: .failed, turnID: turn.id)
