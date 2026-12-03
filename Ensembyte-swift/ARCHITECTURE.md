@@ -313,7 +313,9 @@ Lead agent (your chat)
 - Heads can be queued (run one at a time) or launched in parallel.
 - The lead's floating panel shows each head's status, tool calls, and token spend.
 
-In the Swift app, the Hydra model lives in Core (`Hydra.swift`, `HydraCookbook.swift`, `HydraDelegationStream.swift`) and is orchestrated by `AppModel+Hydra.swift`, `AppModel+HydraPairs.swift`, and `AppModel+HydraMerge.swift`. The CookBook recipe resolution and delegation stream are pure support code that any layer can depend on.
+In the Swift app, Hydra's delegation models, previews, and scheduler live in Core. At the end of a successful lead turn, `ThreadRuntime` validates the whole delegation before starting any head. Legacy blocks still use the parallel head queue. Blocks with task IDs use `HydraTaskScheduler` to reserve each lead's head slots, CPU and memory capacity units, and provider slots. Capacity units are scheduling weights. Execution time and provider-reported token counts remain separate from those weights.
+
+`AppModel+Hydra` prepares each graph head's isolated Git worktree before sending its brief. A clean completion makes dependents ready. A failed or stopped prerequisite blocks its descendants. Only a worktree preparation failure can use the task's bounded retries. Graph state lives in the running lead's runtime.
 
 ---
 

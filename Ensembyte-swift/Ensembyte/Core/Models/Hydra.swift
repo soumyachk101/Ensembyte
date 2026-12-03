@@ -1,3 +1,10 @@
+/**
+ * [INPUT]: Uses Foundation, SwiftUI, Core provider models, and Hydra delegation entry decoding.
+ * [OUTPUT]: Provides Hydra configuration, head and merge state, and the delegation prompt and admission API.
+ * [POS]: Defines the Core contracts used by Hydra runtime and views.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+
 import Foundation
 import SwiftUI
 
@@ -375,6 +382,8 @@ struct HydraHeadInfo: Codable, Hashable, Sendable {
     var toolUseID: String?
     /// The delegation a Ensembyte-run head belongs to: its report waits for the others.
     var batchID: UUID?
+    /// Stable task ID within the owning dependency graph.
+    var graphTaskID: String?
     /// The head profile the delegation routed this head to, when the pair has profiles:
     /// shown with the head and consulted again if the head is steered on.
     var profile: String?
@@ -445,6 +454,7 @@ struct HydraHeadInfo: Codable, Hashable, Sendable {
         nativeTaskID = container.value(.nativeTaskID, default: nil)
         toolUseID = container.value(.toolUseID, default: nil)
         batchID = container.value(.batchID, default: nil)
+        graphTaskID = container.value(.graphTaskID, default: nil)
         profile = container.value(.profile, default: nil)
         // Ensembyte owns a Ensembyte-run head's turn, so it can always stop one; only a
         // native head depends on the provider having said so.
@@ -529,6 +539,12 @@ struct HydraDelegation: Hashable, Sendable {
     /// The head profile the lead routed the task to (`"profile"` in the block); nil runs
     /// the head on the pair's shared worker model and effort.
     var profile: String?
+    /// The task ID and its prerequisite IDs within this delegation block.
+    var id: String? = nil
+    var dependsOn: [String] = []
+    var cpuUnits: Int = 1
+    var memoryUnits: Int = 1
+    var maxRetries: Int = 0
 }
 
 /// The stages a Hydra merge walks through, in this order, one dot each on the merging
@@ -759,6 +775,10 @@ enum HydraPrompts {
         return "Your heads so far: " + parts.joined(separator: ", ") + "."
     }
 
+    private static let delegationGraphRule = """
+    A Hydra block holds up to 32 entries. Independent tasks can omit all graph fields. If any entry uses a graph field, give every entry a unique case-sensitive "id" with 1–64 ASCII letters, digits, hyphens, or underscores, starting with a letter or digit. Use "dependsOn" for an array of prerequisite IDs in the same block. Forward references are allowed. List each prerequisite once and avoid self-dependencies and cycles. A dependent task waits for its prerequisites to succeed. Omit "dependsOn" for an empty list. Use integers for "cpuUnits" (1–32, default 1), "memoryUnits" (1–64, default 1), and "maxRetries" (0–2, default 0). Retries are reserved for failures known to occur before work starts.
+    """
+
     /// The standing rules for every lead, whatever its provider: when to delegate, how,
     /// and what the reports mean. The API sessions and Claude, Codex and Copilot keep this
     /// in their system prompt, once; every other CLI session gets it in front of every
@@ -798,7 +818,7 @@ enum HydraPrompts {
         [{"task": "short title", "prompt": "complete, self-contained instructions with the exact files and acceptance criteria"}]
         ```
 
-        and stop there: do not wait, poll or verify anything after it. When a request is yours to do alone, do it and end with no block at all: an empty block sends no heads and is not needed. An entry may also carry its head's announced name, as in `{"task": "...", "prompt": "...", "name": "Otto"}`: the announced name is authoritative and the spawned head carries exactly it, so repeating the same block spawns the same names. An entry for work in another project carries `"project"` with that project's name or path, as in `{"task": "...", "prompt": "...", "project": "gaze-site"}`. Name new heads with the next roster names in order after the team listed above (Hank, Walter, Ada, Otto, Nova, Remy, Iris, Milo, Juno, Ezra, Lena, Bo, Kai, Vera, Finn, Mira, Odin, Suki, Rex, Zola, Pip, Ivo, Lux, Tova, Gus, then Hank 2 and so on), and omit the name when unsure: the next heads in order go out instead. Never invent names outside the roster: there is no head called Ives (the roster has Ivo), and an unknown name falls back to the next head in order rather than renaming anyone.\(profileRule) Inside a prompt never open a fenced code block of your own (three backticks would end the hydra block early and no head would go out): describe code in words, quote identifiers with single backticks, or indent a snippet by four spaces. Each entry goes out to a head the moment its closing brace streams, before the block is finished, so write the entries in the order the heads should start and complete one entry before beginning the next. \(whereHeadsWork); heads never see your context, so write every prompt for a capable colleague who has read nothing yet, with the exact files, symbols and acceptance criteria, give no two heads the same file, and give no head work that rests on another head's unfinished changes: they run in parallel and never see each other's work. Keep each brief bounded: one head, one task, one report you can act on. \(briefRule) \(verificationRule) \(projectRule(projects)) A head can be sent to read and report as well as to change files, so the reading goes out in parallel too. Say in one line which heads you sent out and what each one does.\(whoTheHeadsAre)\(onlyTheBlock)\(whatHeadsCanDo)\(planRule) The reports arrive as a later message with the work already in place: build on them, do not redo them, never send out heads to verify or redo other heads, and never use git status or git diff to check on heads, since the checkout changes under you while they work. A message that opens with [Hydra] is from Ensembyte, not the user.\(reviewsHeads ? " " + reviewRule : "")\(autoMerges ? " " + autoMergeRule : "") \(reportStyleRule)
+        Stop after the block. Do not wait, poll or verify anything after it. \(delegationGraphRule) When a request is yours to do alone, do it and end with no block at all: an empty block sends no heads and is not needed. An entry may also carry its head's announced name, as in `{"task": "...", "prompt": "...", "name": "Otto"}`: the announced name is authoritative and the spawned head carries exactly it, so repeating the same block spawns the same names. An entry for work in another project carries `"project"` with that project's name or path, as in `{"task": "...", "prompt": "...", "project": "gaze-site"}`. Name new heads with the next roster names in order after the team listed above (Hank, Walter, Ada, Otto, Nova, Remy, Iris, Milo, Juno, Ezra, Lena, Bo, Kai, Vera, Finn, Mira, Odin, Suki, Rex, Zola, Pip, Ivo, Lux, Tova, Gus, then Hank 2 and so on), and omit the name when unsure: the next heads in order go out instead. Never invent names outside the roster: there is no head called Ives (the roster has Ivo), and an unknown name falls back to the next head in order rather than renaming anyone.\(profileRule) Inside a prompt never open a fenced code block of your own (three backticks would end the hydra block early and no head would go out): describe code in words, quote identifiers with single backticks, or indent a snippet by four spaces. Ensembyte validates the complete block before admitting tasks. Streamed entries are previews. \(whereHeadsWork); heads never see your context, so write every prompt for a capable colleague who has read nothing yet, with the exact files, symbols and acceptance criteria, give no two heads the same file, and declare a dependency when a task needs another head's completed work. Keep each brief bounded: one head, one task, one report you can act on. \(briefRule) \(verificationRule) \(projectRule(projects)) A head can be sent to read and report as well as to change files, so the reading goes out in parallel too. Say in one line which heads you sent out and what each one does.\(whoTheHeadsAre)\(onlyTheBlock)\(whatHeadsCanDo)\(planRule) The reports arrive as a later message with the work already in place: build on them, do not redo them, never send out heads to verify or redo other heads, and never use git status or git diff to check on heads, since the checkout changes under you while they work. A message that opens with [Hydra] is from Ensembyte, not the user.\(reviewsHeads ? " " + reviewRule : "")\(autoMerges ? " " + autoMergeRule : "") \(reportStyleRule)
         """
     }
 
@@ -894,6 +914,8 @@ enum HydraPrompts {
         ```hydra
         [{"task": "short title", "prompt": "complete, self-contained instructions with the exact files and acceptance criteria"}]
         ```
+
+        \(delegationGraphRule)
 
         Do not execute tool-use loops, commands, or edits inline before delegating: send the heads out in that block immediately. Post the plan first, though: one plan/todo tool call (TodoWrite on Claude) with every entry before the block — the planning call comes before the block, and only after it does the reply stop, the block still last.
 
@@ -1011,7 +1033,7 @@ enum HydraPrompts {
     /// is tried in turn, from the last back to the first, and lastly the end of the text
     /// for a block whose closer never came. An empty array is a block that asks for no
     /// heads (the lead did the work itself) and comes back as an empty list, not as nil.
-    /// While the reply streams, `streamedDelegations(in:)` reads the same block entry by entry.
+    /// Admission requires this whole-block parser. Streamed entries are previews only.
     static func delegations(in text: String) -> [HydraDelegation]? {
         guard let opener = delegationOpener(in: text) else { return nil }
         let bodyStart = opener.upperBound
@@ -1023,17 +1045,37 @@ enum HydraPrompts {
         return nil
     }
 
-    /// The heads a block body asks for: a JSON array of entries (or one bare entry),
-    /// read by `delegation(fromEntry:)`, which holds the rules for which entries are kept
-    /// and how they are titled and named.
-    /// An empty array is read as asking for nothing; entries with nothing usable in them
-    /// are not read at all.
+    /// Decode the entire array or bare entry before admitting a batch in declaration order.
     private static func delegations(fromBody body: String) -> [HydraDelegation]? {
         guard let json = JSONValue.parse(body) else { return nil }
-        if let array = json.array, array.isEmpty { return [] }
-        let entries: [JSONValue] = json.array ?? (json.object == nil ? [] : [json])
+        guard let entries = json.array ?? json.object.map({ _ in [json] }), entries.count <= 32 else { return nil }
         let parsed = entries.compactMap(delegation(fromEntry:))
-        return parsed.isEmpty ? nil : parsed
+        guard parsed.count == entries.count else { return nil }
+        if parsed.contains(where: { $0.id != nil }), !isValidDelegationGraph(parsed) { return nil }
+        return parsed
+    }
+
+    private static func isValidDelegationGraph(_ delegations: [HydraDelegation]) -> Bool {
+        var dependenciesByID: [String: [String]] = [:]
+        for delegation in delegations {
+            guard let id = delegation.id, dependenciesByID[id] == nil else { return false }
+            dependenciesByID[id] = delegation.dependsOn
+        }
+
+        var visiting: Set<String> = []
+        var visited: Set<String> = []
+        func visit(_ id: String) -> Bool {
+            if visited.contains(id) { return true }
+            guard let dependencies = dependenciesByID[id], visiting.insert(id).inserted else { return false }
+            for dependency in dependencies {
+                guard visit(dependency) else { return false }
+            }
+            visiting.remove(id)
+            visited.insert(id)
+            return true
+        }
+
+        return dependenciesByID.keys.allSatisfy(visit)
     }
 
     /// The reply with its delegation block taken out, for what the lead said to the user.
@@ -1087,7 +1129,7 @@ enum HydraPrompts {
         if let reason = reason?.trimmed, !reason.isEmpty {
             message += " " + reason + (reason.last.map { ".!?".contains($0) } == true ? "" : ".")
         }
-        return message + " Write the block again at the end of your reply: one fenced block whose info string is hydra, holding a JSON array of objects with a task string and a prompt string. Inside a prompt never open a fenced code block of your own (no three backticks): describe code in words, quote identifiers with single backticks, or indent snippets. This does not count as a round of heads."
+        return message + " Write the block again at the end of your reply: one fenced block whose info string is hydra, holding a JSON array of objects with a task string and a prompt string. Inside a prompt never open a fenced code block of your own (no three backticks): describe code in words, quote identifiers with single backticks, or indent snippets. \(delegationGraphRule) This does not count as a round of heads."
     }
 
     /// A lead has been told never to put a check in a brief, but some do anyway: the

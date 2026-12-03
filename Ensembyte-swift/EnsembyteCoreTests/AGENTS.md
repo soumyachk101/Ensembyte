@@ -8,6 +8,9 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - GitHubCredentialPolicyTests.swift tests bundle policy, credential helper selection, cache expiry, and error redaction with local fixtures.
 - GitSafetyTests.swift checks leased pushes, checkout preservation, and forge merge identity with local fixtures.
 - HydraCookbookTests.swift tests recipe structure, availability, and effort selection.
+- HydraRuntimeGraphTests.swift tests attempt ownership, retries, cancellation, and clean landing before dependent dispatch.
+- HydraTaskSchedulerTests.swift tests deterministic readiness, capacity, and state transitions at one, four, and eight head slots.
+- HydraTaskSchedulingTests.swift checks legacy delegation, task identity, dependency references, and whole-block graph rejection.
 - ISO8601Tests.swift tests timestamp parsing, rejection, and round trips.
 - JSONValueTests.swift tests JSON parsing, conversion, and display.
 - MCPProxyPolicyTests.swift checks session-scoped route authorization, revocation, expiry, and credential redirects.

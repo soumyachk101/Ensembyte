@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses app settings, provider routes, thread runtimes, and Git worktrees.
+ * [OUTPUT]: Plans head providers and starts, stops, reports, and lands Hydra heads.
+ * [POS]: Connects the lead's thread to its heads and owns their checkout preparation.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 import Foundation
 
@@ -15,6 +21,26 @@ private struct HydraPatch: Sendable {
     var files: [HydraLanding.File]
     var droppedBuildOutputFiles: Int
     var after: String
+}
+
+private enum HydraCopyError: LocalizedError {
+    case missingProject
+    case invalidCheckout(String)
+    case missingCommit(String)
+    case creationFailed(path: String, reason: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .missingProject:
+            "Select an existing project for the head."
+        case .invalidCheckout(let path):
+            "Open an accessible Git checkout at \(path) or select another project."
+        case .missingCommit(let path):
+            "Create an initial commit in \(path) before retrying."
+        case .creationFailed(let path, let reason):
+            "Git could not prepare the worktree at \(path). Check the worktrees directory and Git error before retrying. \(reason)"
+        }
+    }
 }
 
 /// One capture of a checkout's working tree, shared by the heads sent out together.
@@ -278,6 +304,7 @@ extension AppModel {
                 $0.hydraIgnoresPermissions = false
             }
             settings.hydraDefaultEnabled = false
+            existingRuntime(for: id)?.cancelWaitingHydraWork()
             return
         }
         let pair = settings.hydraPair(for: thread.provider, model: thread.model)
@@ -408,7 +435,7 @@ extension AppModel {
     /// sidebar project by name or by path (the path itself or one inside it), or any
     /// folder on this Mac inside a git repository, which joins the sidebar. Nil when the
     /// name matches nothing.
-    func hydraProject(named reference: String?, for lead: ChatThread) -> Project? {
+    func hydraProject(named reference: String?, for lead: ChatThread, allowsRegistration: Bool = true) -> Project? {
         guard let reference, !reference.trimmed.isEmpty else { return project(lead.projectID) }
         let expanded = (reference as NSString).expandingTildeInPath
         if let named = projects.first(where: { $0.name.caseInsensitiveCompare(expanded) == .orderedSame }) { return named }
@@ -418,7 +445,7 @@ extension AppModel {
                 || ($0.path as NSString).standardizingPath == standard
         }
         if let best = inside.max(by: { $0.path.count < $1.path.count }) { return best }
-        guard expanded.hasPrefix("/") else { return nil }
+        guard allowsRegistration, expanded.hasPrefix("/") else { return nil }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue else { return nil }
         var dir = (expanded as NSString).standardizingPath
@@ -490,8 +517,24 @@ extension AppModel {
         guard previous != on else { return }
         withAnimation(.spring(response: 0.38, dampingFraction: 0.78)) {
             updateThread(threadID) { $0.singleAgentMode = on }
-            if on { runtime(for: threadID).isHydraPanelHidden = false }
+            if on {
+                let lead = runtime(for: threadID)
+                lead.isHydraPanelHidden = false
+                lead.cancelWaitingHydraWork()
+            }
         }
+    }
+
+    /// The same provider route insertion uses, resolved before a caller reserves capacity.
+    func plannedHydraHeadProvider(from parentID: UUID, profile: String?) -> ProviderKind? {
+        guard let parent = thread(parentID) else { return nil }
+        return hydraHeadRoute(from: parent, profile: profile).provider
+    }
+
+    private func hydraHeadRoute(from parent: ChatThread, profile: String?) -> (launch: HydraLaunch?, profile: HydraHeadProfile?, provider: ProviderKind) {
+        let launch = hydraLaunch(for: parent)
+        let routed = profile.flatMap { launch?.profile(named: $0) }
+        return (launch, routed, routed?.provider ?? launch?.headsProvider ?? parent.provider)
     }
 
     @discardableResult
@@ -504,6 +547,8 @@ extension AppModel {
         preferredIndex: Int? = nil,
         project: String? = nil,
         profile: String? = nil,
+        expectedProvider: ProviderKind? = nil,
+        graphTaskID: String? = nil,
         brief: @escaping @Sendable (HydraPersona, HydraPrompts.Workplace) -> String
     ) -> ChatThread? {
         guard !isSingleAgentMode(for: parentID) else {
@@ -519,8 +564,14 @@ extension AppModel {
             runtime(for: parentID).appendHydraNote("This app is in a capture run, so no heads go out: the work stays in this thread.")
             return nil
         }
-        guard let head = insertHydraHead(from: parentID, task: task, origin: origin, batchID: batchID, preferredIndex: preferredIndex, project: project, profile: profile) else { return nil }
-        Task { await startEnsembyteHead(head.id, attachments: attachments, brief: brief) }
+        guard let head = insertHydraHead(
+            from: parentID, task: task, origin: origin, batchID: batchID, preferredIndex: preferredIndex,
+            project: project, profile: profile, expectedProvider: expectedProvider,
+            graphTaskID: graphTaskID
+        ) else { return nil }
+        Task {
+            await startEnsembyteHead(head.id, attachments: attachments, brief: brief)
+        }
         return head
     }
 
@@ -529,11 +580,28 @@ extension AppModel {
         task: String,
         origin: HydraHeadInfo.Origin,
         batchID: UUID?,
-        preferredIndex: Int? = nil,
-        project: String? = nil,
-        profile: String? = nil
+        preferredIndex: Int?,
+        project: String?,
+        profile: String?,
+        expectedProvider: ProviderKind?,
+        graphTaskID: String?
     ) -> ChatThread? {
+        let requiresIsolatedWorktree = graphTaskID != nil
         guard let parent = thread(parentID) else { return nil }
+        let (launch, routed, headsProvider) = hydraHeadRoute(from: parent, profile: profile)
+        if requiresIsolatedWorktree, launch == nil {
+            runtime(for: parentID).appendHydraNote("Hydra: this chat no longer allows Hydra heads. Check its Hydra and permission settings before retrying.")
+            return nil
+        }
+        if let expectedProvider, expectedProvider != headsProvider {
+            runtime(for: parentID).appendHydraNote("Hydra: the head's provider changed from \(expectedProvider.displayName) to \(headsProvider.displayName). Resolve the provider route before retrying.")
+            return nil
+        }
+        let resolved = hydraProject(named: project, for: parent, allowsRegistration: !requiresIsolatedWorktree)
+        if requiresIsolatedWorktree, let reference = project, !reference.trimmed.isEmpty, resolved == nil {
+            runtime(for: parentID).appendHydraNote("Hydra: no project named \(reference) is authorized in the sidebar. Open the project before retrying.")
+            return nil
+        }
         // A lead with no heads left starts the roster over. The count would otherwise
         // climb for the life of the chat, and a lead that has sent out twenty-five heads
         // over a morning would name its next one "Hank 2" with one head in the panel.
@@ -564,13 +632,7 @@ extension AppModel {
         while taken.contains(fallback) { fallback += 1 }
         let index = pinned ?? fallback
         updateThread(parentID) { $0.hydraSpawnCount = max((pinned == nil ? index : sequential) + 1, parent.hydraSpawnCount + 1) }
-        let launch = hydraLaunch(for: parent)
-        // A delegation routed to one of the pair's head profiles runs on that profile's
-        // model, effort and provider instead of the pair's shared worker fields; an
-        // unknown profile name falls back to the shared fields, like an unrouted one.
-        let routed = profile.flatMap { launch?.profile(named: $0) }
         let persona = HydraRoster.persona(at: index)
-        let resolved = hydraProject(named: project, for: parent)
         let target = resolved ?? self.project(parent.projectID)
         let sameProject = target?.id == parent.projectID
         if let reference = project, !reference.trimmed.isEmpty, resolved == nil {
@@ -581,19 +643,14 @@ extension AppModel {
         // A head goes out on the pair's heads' provider, which may not be the lead's: there
         // it runs the pair's model or that provider's default, and the lead's model and
         // effort mean nothing to it.
-        let headsProvider = routed?.provider ?? launch?.headsProvider ?? parent.provider
         let elsewhere = headsProvider != parent.provider
         var head = ChatThread(
             projectID: target?.id ?? parent.projectID,
             provider: headsProvider,
             model: routed?.model ?? launch?.workerModel ?? (elsewhere ? providers.defaultModel(for: headsProvider)?.id : parent.model),
             effort: routed?.effort ?? launch?.workerEffort ?? (elsewhere ? nil : parent.effort),
-            // A Ensembyte-run head works in its own copy under a brief that forbids git and
-            // build-output work, and its landing is a patch the lead reviews: nobody sits
-            // at its chat to answer a permission prompt, so it runs with full access. Left
-            // on the lead's supervised mode, a head stalled on its first gated tool until
-            // the watchdog stopped it.
-            runtimeMode: .fullAccess,
+            // ChatThread resolves the inherited mode to one the head's provider supports.
+            runtimeMode: requiresIsolatedWorktree ? parent.runtimeMode : .fullAccess,
             fastMode: false
         )
         // A Ensembyte-run head runs at the pair's heads' speed, when its model has that tier:
@@ -607,8 +664,10 @@ extension AppModel {
         // In thread mode a head is a nested thread, never a panel member: the panel
         // surfaces stay out of the lead's chat entirely.
         head.isInPanel = !isThreadMode(for: parentID)
-        head.worktreePath = sameProject ? parent.worktreePath : nil
-        head.branch = sameProject ? parent.branch : nil
+        if sameProject, !requiresIsolatedWorktree {
+            head.worktreePath = parent.worktreePath
+            head.branch = parent.branch
+        }
         if task.isEmpty {
             head.title = persona.name
         } else if !sameProject, let target {
@@ -623,6 +682,7 @@ extension AppModel {
         info.tracksProviderHistory = true
         info.profile = routed?.name
         info.batchID = batchID
+        info.graphTaskID = graphTaskID
         info.canStop = true
         head.hydra = info
         insertThread(head)
@@ -637,29 +697,76 @@ extension AppModel {
         return head
     }
 
-    /// Gives a Ensembyte-run head its copy of the checkout, then its brief.
-    private func startEnsembyteHead(_ id: UUID, attachments: [Attachment], brief: @Sendable (HydraPersona, HydraPrompts.Workplace) -> String) async {
-        guard let head = thread(id), let info = head.hydra, let parentID = head.parentThreadID, let lead = thread(parentID),
-              let checkout = hydraCheckout(of: head, lead: lead) else { return }
+    /// Prepares the checkout before sending the head its brief.
+    private func startEnsembyteHead(
+        _ id: UUID,
+        attachments: [Attachment],
+        brief: @Sendable (HydraPersona, HydraPrompts.Workplace) -> String
+    ) async {
+        guard let head = thread(id), let info = head.hydra, info.status == .running else { return }
+        let requiresIsolatedWorktree = info.graphTaskID != nil
+        let isolationDisabled = "Isolated worktrees are disabled. Select Own copy in Hydra settings before retrying."
+        if requiresIsolatedWorktree, !settings.hydraIsolateHeads {
+            finishHydraHead(id, status: .failed, summary: isolationDisabled)
+            return
+        }
+        guard let parentID = head.parentThreadID, let lead = thread(parentID),
+              let checkout = hydraCheckout(of: head, lead: lead) else {
+            if requiresIsolatedWorktree {
+                finishHydraHead(id, status: .failed, summary: "The head has no project checkout. Select an existing project before retrying.")
+            }
+            return
+        }
         // A head on another provider than its lead, with no model chosen for it, runs that
         // provider's default: the catalogue it comes from may not have loaded yet.
         if head.provider != lead.provider, head.model == nil {
             await providers.loadCatalog(head.provider)
-            if let model = providers.defaultModel(for: head.provider)?.id {
+            if thread(id)?.hydra?.status == .running, let model = providers.defaultModel(for: head.provider)?.id {
                 updateThread(id) { $0.model = model }
             }
         }
-        var workplace = HydraPrompts.Workplace.shared(path: checkout)
-        if settings.hydraIsolateHeads, let copy = await makeHydraCopy(for: head, of: checkout) {
-            updateThread(id) {
-                $0.worktreePath = copy.path
-                $0.branch = nil
-            }
-            updateHydraHead(id) { $0.baseTree = copy.tree }
-            workplace = .ownCopy(path: copy.path)
-        }
-        // Stopped while its copy was being made: it never starts.
         guard thread(id)?.hydra?.status == .running else { return }
+        var workplace = HydraPrompts.Workplace.shared(path: checkout)
+        do {
+            try checkHydraPreparation(id)
+            if settings.hydraIsolateHeads {
+                let copy = try await makeHydraCopy(for: head, of: checkout, requiresIsolatedWorktree: requiresIsolatedWorktree)
+                guard thread(id) != nil else {
+                    try? await Git(checkout).removeWorktree(at: copy.path)
+                    return
+                }
+                // A stop during Git creation still leaves the copy attached for normal cleanup.
+                updateThread(id) {
+                    $0.worktreePath = copy.path
+                    $0.branch = nil
+                }
+                updateHydraHead(id) { $0.baseTree = copy.tree }
+                workplace = .ownCopy(path: copy.path)
+            }
+            try checkHydraPreparation(id)
+        } catch is CancellationError {
+            finishHydraHead(id, status: .interrupted, summary: "The head was stopped before its brief was sent.")
+            return
+        } catch {
+            guard thread(id)?.hydra?.status == .running else { return }
+            if requiresIsolatedWorktree {
+                finishHydraHead(id, status: .failed, summary: "The head could not start in an isolated worktree. \(error.localizedDescription)", retryPreparation: true)
+                return
+            }
+        }
+        if requiresIsolatedWorktree, !settings.hydraIsolateHeads {
+            finishHydraHead(id, status: .failed, summary: isolationDisabled)
+            return
+        }
+        if requiresIsolatedWorktree {
+            guard let batchID = info.batchID, let currentLead = thread(parentID), hydraIsOn(currentLead),
+                  !currentLead.isArchived, !isSingleAgentMode(for: parentID),
+                  currentLead.runtimeMode == lead.runtimeMode,
+                  existingRuntime(for: parentID)?.startOwnedHydraAttempt(headID: id, batchID: batchID) == true else {
+                finishHydraHead(id, status: .interrupted, summary: "The task is no longer owned by an active graph.")
+                return
+            }
+        }
         let headRuntime = runtime(for: id)
         // The brief goes out now, so the head's execution begins now: whatever it waited
         // for before this (a slot, a queue, a copy of the checkout) is not its work. An
@@ -673,32 +780,45 @@ extension AppModel {
         headRuntime.sendHydraBrief(headBrief, attachments: attachments)
     }
 
-    /// A worktree for `head` holding the checkout exactly as it is, uncommitted and
-    /// untracked work included: a tree of the working files, committed on top of HEAD
-    /// where no branch will ever see it, and checked out detached. Nil where the project
-    /// cannot be copied (no git, no commits yet) or git refuses; the head then works in
-    /// the checkout itself.
-    private func makeHydraCopy(for head: ChatThread, of checkout: String) async -> (path: String, tree: String)? {
-        guard let info = head.hydra, let project = project(head.projectID) else { return nil }
+    private func checkHydraPreparation(_ id: UUID) throws {
+        try Task.checkCancellation()
+        guard thread(id)?.hydra?.status == .running else { throw CancellationError() }
+    }
+
+    /// Creates a detached worktree from the checkout's current tree, including local edits.
+    private func makeHydraCopy(
+        for head: ChatThread,
+        of checkout: String,
+        requiresIsolatedWorktree: Bool
+    ) async throws -> (path: String, tree: String) {
+        guard let info = head.hydra, let project = project(head.projectID) else { throw HydraCopyError.missingProject }
         // A head's work landing in the checkout right now finishes first, so the copy
         // starts from the checkout whole rather than half-way through a patch.
         if let parentID = head.parentThreadID { await existingRuntime(for: parentID)?.hydraLanding?.value }
+        try checkHydraPreparation(head.id)
         let git = Git(checkout)
-        guard await git.isRepository(), await git.hasCommits() else { return nil }
+        guard await git.isRepository() else { throw HydraCopyError.invalidCheckout(checkout) }
+        guard await git.hasCommits() else { throw HydraCopyError.missingCommit(checkout) }
+        try checkHydraPreparation(head.id)
         let folder = project.name.replacingOccurrences(of: " ", with: "-").lowercased()
         let name = info.persona.name.replacingOccurrences(of: " ", with: "-").lowercased()
-        let suffix = String(head.id.uuidString.lowercased().prefix(8))
-        let path = Storage.worktreesDirectory.appendingPathComponent("\(folder)-\(name)-\(suffix)").path
+        let identity = head.id.uuidString.lowercased()
+        let directory = requiresIsolatedWorktree ? "hydra-\(identity)" : "\(folder)-\(name)-\(identity.prefix(8))"
+        let url = Storage.worktreesDirectory.appendingPathComponent(directory, isDirectory: true)
         do {
-            // The heads of one delegation block start within milliseconds of each other
-            // and want the same checkout, so they share one capture of it (see
-            // `HydraTreeCache`); only the worktree itself is made per head.
+            // Heads share a capture of the same checkout, but each worktree is created separately.
             let capture = try await HydraTreeCache.capture(of: checkout, with: git)
-            try await git.addDetachedWorktree(at: path, commit: capture.commit)
-            return (path, capture.tree)
+            try checkHydraPreparation(head.id)
+            if requiresIsolatedWorktree {
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            }
+            try await git.addDetachedWorktree(at: url.path, commit: capture.commit)
+            return (url.path, capture.tree)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
-            try? FileManager.default.removeItem(atPath: path)
-            return nil
+            try checkHydraPreparation(head.id)
+            throw HydraCopyError.creationFailed(path: url.path, reason: error.localizedDescription)
         }
     }
 
@@ -714,7 +834,10 @@ extension AppModel {
 
     /// A head is done: its status and report land on it, and its lead hears about it. The
     /// report is relayed by the lead's runtime, which waits for the rest of a batch.
-    func finishHydraHead(_ id: UUID, status: TurnStatus, summary: String?, landing: HydraLanding? = nil) {
+    func finishHydraHead(
+        _ id: UUID, status: TurnStatus, summary: String?, landing: HydraLanding? = nil,
+        retryPreparation: Bool = false
+    ) {
         guard let head = thread(id), let info = head.hydra, !info.isFinished else { return }
         // A head the watchdog stopped tells its lead why, ahead of whatever it had said.
         var summary = summary
@@ -768,13 +891,17 @@ extension AppModel {
         guard let parentID = head.parentThreadID, let finished = thread(id)?.hydra else { return }
         let leadRuntime = runtime(for: parentID)
         let copyPath = info.hasOwnCopy ? head.worktreePath : nil
-        leadRuntime.hydraHeadFinished(head.id, info: finished, status: outcome, summary: summary, landing: landing, copyPath: copyPath)
+        leadRuntime.hydraHeadFinished(
+            head.id, info: finished, status: outcome, summary: summary, landing: landing,
+            copyPath: copyPath, retryPreparation: retryPreparation
+        )
         // The copy goes back only once the lead has the report, and only from a head that
         // finished: a head that was stopped or that failed hands its report the path to
         // its copy, where its half-done work is, and that folder has to still be there
         // when the lead reads it. Those copies go when the heads are cleared by hand, or
         // when the head is steered on for another turn.
-        if settings.hydraAutoClearFinished, outcome == .completed {
+        if settings.hydraAutoClearFinished, outcome == .completed,
+           info.graphTaskID == nil || (landing?.error == nil && landing?.patchPath == nil && landing?.conflicts.isEmpty == true) {
             releaseHydraCopy(of: id)
         }
     }
@@ -830,7 +957,7 @@ extension AppModel {
         // Classified on the turn's error, never on the prose it left behind: a head that
         // did say something before it fell over is past the door, and partial output is
         // no launch failure.
-        if status == .failed, Self.isLaunchFailure(error ?? ""), let headRuntime,
+        if info.graphTaskID == nil, status == .failed, Self.isLaunchFailure(error ?? ""), let headRuntime,
            headRuntime.entries.contains(where: { $0.kind == .tool }) == false,
            hydraHeadRetries[head.id, default: 0] < 2,
            let brief = headRuntime.entries.first(where: { $0.kind == .user }).flatMap({ entry -> String? in
@@ -868,7 +995,10 @@ extension AppModel {
             guard !Task.isCancelled, existingRuntime(for: head.id)?.isRunning != true else { return }
             // The head reported; a report arriving on an already-finished head (the user
             // steered it on from the panel) goes to the lead as a fresh one.
-            if thread(head.id)?.hydra?.isFinished == true { updateHydraHead(head.id) { $0.status = .running } }
+            if thread(head.id)?.hydra?.isFinished == true {
+                guard info.graphTaskID == nil else { return }
+                updateHydraHead(head.id) { $0.status = .running }
+            }
             finishHydraHead(head.id, status: status, summary: report, landing: landing)
             if let headRuntime, let historySession {
                 headRuntime.archiveCodexHeadHistory(completion: historySession)
@@ -996,7 +1126,14 @@ extension AppModel {
     private func applyHydraHead(_ id: UUID, landing: HydraLanding, patch: HydraPatch) async -> HydraLanding {
         var landing = landing
         guard let head = thread(id), let info = head.hydra,
-              let parentID = head.parentThreadID, let lead = thread(parentID), let checkout = hydraCheckout(of: head, lead: lead) else { return landing }
+              let parentID = head.parentThreadID, let lead = thread(parentID), let checkout = hydraCheckout(of: head, lead: lead) else {
+            landing.error = "The checkout for this head is unavailable."
+            return landing
+        }
+        if info.graphTaskID != nil, info.status != .running {
+            landing.error = "This graph head was stopped before landing its work."
+            return landing
+        }
         // The application begins here, after the queue in front of it has cleared (the
         // caller waits for the previous landing first), and ends when this returns, however
         // it goes. A landing that never got this far keeps neither stamp, so an unreadable
@@ -1011,6 +1148,10 @@ extension AppModel {
             landing.patchPath = keepHydraPatch(patch.text, of: info, headID: head.id)
             landing.error = "a rebase or merge is underway in the checkout, or its git state cannot be read"
             noteHydraLanding(landing, of: info, to: parentID)
+            return landing
+        }
+        if info.graphTaskID != nil, thread(id)?.hydra?.status != .running {
+            landing.error = "This graph head was stopped before landing its work."
             return landing
         }
         do {
@@ -1090,6 +1231,7 @@ extension AppModel {
 
     /// Stops every head of a lead's still at work.
     func stopAllHydraHeads(of parentID: UUID) {
+        existingRuntime(for: parentID)?.cancelWaitingHydraWork()
         for head in hydraHeads(of: parentID) where head.hydra?.status == .running {
             stopHydraHead(head.id)
         }
