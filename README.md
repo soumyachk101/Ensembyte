@@ -43,10 +43,10 @@ To deliver uncompromising native speed, memory efficiency, and platform-perfect 
 
 | | **Ensembyte for macOS** | **Ensembyte Desktop** |
 |---|---|---|
-| **Platform** | **macOS** (Apple silicon & Intel, macOS 14+) | **Windows & Linux** (x86_64, ARM64) |
+| **Platform** | **macOS** (Apple silicon, macOS 26+) | **Windows & Linux** (x86_64, ARM64) |
 | **Stack** | Swift 6 / SwiftUI + Liquid Glass | Rust 2024 / GPUI (GPU-accelerated) |
 | **Source** | [`Ensembyte-swift/`](Ensembyte-swift/) | [`Ensembyte-rust/`](Ensembyte-rust/) |
-| **Packages** | Signed & Notarized `.dmg` (arm64 & x86_64) | `.exe` / `.zip`, `.tar.gz` |
+| **Packages** | `.dmg` (arm64) | `.exe` / `.zip`, `.tar.gz` |
 | **Multi-Agent** | Hydra: Lead + parallel worktree heads | Dedicated local + synced sessions |
 | **Design** | 26 tinted-glass themes, Liquid Glass | Minimalist dark/light, immediate-mode GPU |
 | **Sync** | Local-first, hidden git checkpoints | Local-first, optional Loro CRDT sync |
@@ -169,7 +169,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full technical specification.
 
 ### Ensembyte for macOS
 
-Official **signed and notarized** `.dmg` packages are available at:
+The Apple silicon `.dmg` is available from the releases page. Check the release notes for its signing status.
 👉 **[Ensembyte Releases](https://github.com/soumyachk101/Ensembyte/releases)**
 
 1. Download **`Ensembyte.dmg`**
@@ -210,8 +210,10 @@ Download the appropriate package for your platform from:
 cd Ensembyte-swift
 xcodebuild -project Ensembyte.xcodeproj \
   -scheme Ensembyte \
-  -configuration Debug build
+  -configuration Debug CODE_SIGNING_ALLOWED=NO build
 ```
+
+From the Swift worktree, run [the native test suite](Ensembyte-swift/README.md#native-tests-and-ci).
 
 ### Ensembyte Desktop (Windows / Linux)
 

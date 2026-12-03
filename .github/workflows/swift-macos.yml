@@ -1,8 +1,5 @@
 name: macOS App (Swift)
 
-# Ensembyte-swift builds exclusively for macOS (Apple silicon / macOS 26+).
-# Builds and tests the native Swift 6 / SwiftUI application and packages the disk image.
-
 on:
   push:
     branches: [main]
@@ -16,50 +13,65 @@ on:
       - '.github/workflows/swift-macos.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: swift-macos-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-macos:
-    name: Build macOS App
-    runs-on: macos-15
-    timeout-minutes: 45
+    name: Build and test macOS App
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: Ensembyte-swift
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      PYTHONDONTWRITEBYTECODE: '1'
 
     steps:
       - name: Checkout code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
 
-      - name: Select Xcode 16
+      - name: Verify native toolchain
         run: |
-          XCODE_APP=$(find /Applications -maxdepth 1 -name "Xcode_16*.app" | sort -V | tail -n 1)
-          if [ -n "$XCODE_APP" ]; then
-            sudo xcode-select -s "$XCODE_APP"
-          fi
+          test -d "$DEVELOPER_DIR"
           xcodebuild -version
+          swift --version
+          xcrun --sdk macosx --show-sdk-version
 
-      - name: Resolve Swift Package Dependencies
+      - name: Check Swift fixture formatting
         run: |
-          cd Ensembyte-swift
-          xcodebuild -resolvePackageDependencies \
-            -project Ensembyte.xcodeproj \
-            -scheme Ensembyte
+          swift format lint --strict \
+            EnsembyteCoreTests/TestFixtures.swift EnsembyteCoreTests/TestFixtureIntegrationTests.swift
 
-      - name: Build Ensembyte macOS (Debug)
+      - name: Run build helper tests
         run: |
-          cd Ensembyte-swift
-          xcodebuild \
-            -project Ensembyte.xcodeproj \
-            -scheme Ensembyte \
-            -configuration Debug \
-            -skipPackagePluginValidation \
-            -skipMacroValidation \
-            MACOSX_DEPLOYMENT_TARGET=15.0 \
-            OTHER_SWIFT_FLAGS="-DCOMPILER_PRE_MACOS26" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build
+          python3 -m unittest discover -s scripts -p 'test_prepare_swift_xctestrun.py'
+          python3 -m unittest discover -s scripts -p 'test_check_swift_credentials.py'
 
-      - name: Verify build artifacts
-        run: |
-          echo "macOS build completed successfully."
+      - name: Build and test with local fixtures
+        run: scripts/test_swift.sh "$RUNNER_TEMP/ensembyte-swift"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: swift-xctest-results
+          path: ${{ runner.temp }}/ensembyte-swift/Test.xcresult
+          if-no-files-found: ignore
+          retention-days: 7
+
+  dependency-review:
+    name: Review dependency changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Review dependency changes
+        uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48

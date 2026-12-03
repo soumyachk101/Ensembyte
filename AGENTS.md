@@ -50,8 +50,11 @@ above.
 - `Ensembyte/App` (entry, model, runtime, windows, captures, and every
   feature view) reaches into everything.
 
-There is no test target and no test scripts; the build is the check
-(`xcodebuild -project Ensembyte.xcodeproj -scheme Ensembyte -configuration Debug build`).
+The shared `EnsembyteCoreTests` scheme runs XCTest on Apple silicon with macOS
+and the macOS SDK 26 or later. From the Swift worktree run
+`cd Ensembyte-swift && scripts/test_swift.sh` for an unsigned build, credential
+scans, and XCTest in an isolated app host. Use an empty result directory for
+each run. See the [Swift verification instructions](Ensembyte-swift/README.md#native-tests-and-ci).
 
 ### Rust app
 
