@@ -208,7 +208,7 @@ final class CommandCodeSession: ProviderSession {
                 self.handle(message)
             }
             let status = await process.waitForExit()
-            self?.didClose(status: status, process: process)
+            self?.didClose(status: status, process: process, turnID: input.clientTurnID)
         }
     }
 
@@ -439,8 +439,9 @@ final class CommandCodeSession: ProviderSession {
         }
     }
 
-    private func didClose(status: Int32, process: StdioProcess) {
+    private func didClose(status: Int32, process: StdioProcess, turnID: UUID?) {
         guard self.process === process else { return }
+        let identity = turnID.map(ProviderTurnCompletion.client)
         self.process = nil
         turnActive = false
         currentMessageID = nil
@@ -451,21 +452,21 @@ final class CommandCodeSession: ProviderSession {
         guard !stopped else { return }
 
         if interruptRequested || status == 130 {
-            onEvent?(.turnCompleted(status: .interrupted, error: nil))
+            onEvent?(.turnCompleted(status: .interrupted, error: nil, identity: identity))
             return
         }
         if let runResult {
             switch runResult.subtype {
             case "success":
                 if runResult.stopReason == "max_turns" { noteTurnCap() }
-                onEvent?(.turnCompleted(status: .completed, error: nil))
+                onEvent?(.turnCompleted(status: .completed, error: nil, identity: identity))
             case "max_turns":
                 noteTurnCap()
-                onEvent?(.turnCompleted(status: .completed, error: nil))
+                onEvent?(.turnCompleted(status: .completed, error: nil, identity: identity))
             default:
                 let error = runResult.error ?? runError ?? TextCleanup.lastLines(process.errorTail) ?? "Command Code stopped before finishing."
                 if Self.isRateLimit(error) { onEvent?(.usageLimit(resetsAt: nil)) }
-                onEvent?(.turnCompleted(status: .failed, error: Self.friendlyError(error)))
+                onEvent?(.turnCompleted(status: .failed, error: Self.friendlyError(error), identity: identity))
             }
             return
         }
@@ -473,27 +474,27 @@ final class CommandCodeSession: ProviderSession {
         let tail = TextCleanup.lastLines(process.errorTail)
         switch status {
         case 0:
-            onEvent?(.turnCompleted(status: .completed, error: nil))
+            onEvent?(.turnCompleted(status: .completed, error: nil, identity: identity))
         case 3:
-            onEvent?(.turnCompleted(status: .failed, error: "Command Code is not signed in. Run `cmd login` in Terminal, or add a Studio API key in Settings → Providers → Command Code."))
+            onEvent?(.turnCompleted(status: .failed, error: "Command Code is not signed in. Run `cmd login` in Terminal, or add a Studio API key in Settings → Providers → Command Code.", identity: identity))
         case 4:
-            onEvent?(.turnCompleted(status: .failed, error: tail ?? "Command Code was denied permission."))
+            onEvent?(.turnCompleted(status: .failed, error: tail ?? "Command Code was denied permission.", identity: identity))
         case 5:
             onEvent?(.usageLimit(resetsAt: nil))
-            onEvent?(.turnCompleted(status: .failed, error: tail ?? "Command Code is rate limited. Wait for the window to reset, or buy on-demand credits, which are never throttled."))
+            onEvent?(.turnCompleted(status: .failed, error: tail ?? "Command Code is rate limited. Wait for the window to reset, or buy on-demand credits, which are never throttled.", identity: identity))
         case 6:
-            onEvent?(.turnCompleted(status: .failed, error: "Could not reach Command Code. Check the connection and try again."))
+            onEvent?(.turnCompleted(status: .failed, error: "Could not reach Command Code. Check the connection and try again.", identity: identity))
         case 7:
-            onEvent?(.turnCompleted(status: .failed, error: tail ?? "Command Code's API returned a server error. Try again in a moment."))
+            onEvent?(.turnCompleted(status: .failed, error: tail ?? "Command Code's API returned a server error. Try again in a moment.", identity: identity))
         case 8:
             noteTurnCap()
-            onEvent?(.turnCompleted(status: .completed, error: nil))
+            onEvent?(.turnCompleted(status: .completed, error: nil, identity: identity))
         case 9:
-            onEvent?(.turnCompleted(status: .failed, error: "The model produced no response."))
+            onEvent?(.turnCompleted(status: .failed, error: "The model produced no response.", identity: identity))
         case 10:
-            onEvent?(.turnCompleted(status: .failed, error: "Command Code is out of credits. Top up at commandcode.ai/billing, or wait for the monthly credits to reset."))
+            onEvent?(.turnCompleted(status: .failed, error: "Command Code is out of credits. Top up at commandcode.ai/billing, or wait for the monthly credits to reset.", identity: identity))
         default:
-            onEvent?(.turnCompleted(status: .failed, error: runError ?? tail ?? "Command Code exited with code \(status)."))
+            onEvent?(.turnCompleted(status: .failed, error: runError ?? tail ?? "Command Code exited with code \(status).", identity: identity))
         }
     }
 

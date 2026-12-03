@@ -35,6 +35,7 @@ final class CodexSession: ProviderSession {
     private let configuration: SessionConfiguration
     private var connection: JSONRPCConnection?
     private var threadID: String?
+    private var settledTurns = ProviderEventWindow()
     private var turnID: String?
     private var completionFallback: Task<Void, Never>?
     private var finalErrors: [String: String] = [:]
@@ -194,7 +195,10 @@ final class CodexSession: ProviderSession {
             ]
         }
         let result = try await Self.deadlineRequest(connection, "turn/start", .object(params), seconds: 90, mutating: true)
-        if let id = result["turn"]?["id"]?.string { turnID = id }
+        if let id = result["turn"]?["id"]?.string, turnID == nil, !settledTurns.contains(id) {
+            turnID = id
+            onEvent?(.turnStarted(providerTurnID: id))
+        }
     }
 
     func interrupt() async {
@@ -777,6 +781,7 @@ final class CodexSession: ProviderSession {
             let id = params["turn"]?["id"]?.string
             switch target {
             case .lead:
+                guard let id, turnID == nil, !settledTurns.contains(id) else { return }
                 completionFallback?.cancel()
                 completionFallback = nil
                 lastAgentMessage = nil
@@ -919,7 +924,7 @@ final class CodexSession: ProviderSession {
     private func finishTurn(id: String, status: TurnStatus, error: String?, target: Target) {
         switch target {
         case .lead:
-            guard turnID == id else { return }
+            guard turnID == id, settledTurns.insert(id) else { return }
             completionFallback?.cancel()
             completionFallback = nil
             turnID = nil
@@ -927,7 +932,7 @@ final class CodexSession: ProviderSession {
             if status == .failed, let error, UsageLimitSignal.matches(error) {
                 onEvent?(.usageLimit(resetsAt: UsageLimitSignal.resetTime(in: error)))
             }
-            onEvent?(.turnCompleted(status: status, error: error))
+            onEvent?(.turnCompleted(status: status, error: error, identity: .provider(id)))
         case .head(let head):
             guard headTurns[head] == id else { return }
             headTurns[head] = nil

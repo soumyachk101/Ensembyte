@@ -44,6 +44,7 @@ final class ClaudeSession: ProviderSession {
     private var agentsByTask: [String: String] = [:]
     private var tasksByAgent: [String: String] = [:]
     private var backgroundTasks: [(id: String, description: String)] = []
+    private var settledResults = ProviderEventWindow()
     private var turnActive = false
     private var interruptRequested = false
     private var isStopping = false
@@ -612,6 +613,8 @@ final class ClaudeSession: ProviderSession {
             if !errors.isEmpty { launchError = errors }
             return
         }
+        guard turnActive else { return }
+        if let id = message["uuid"]?.string, !settledResults.insert(id) { return }
         turnActive = false
         if let usage = Self.contextUsage(message) {
             onEvent?(.usage(usage))
