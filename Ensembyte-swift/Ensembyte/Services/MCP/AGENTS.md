@@ -14,7 +14,7 @@
 - MCPProxyPolicy.swift checks leases, request types, and HTTPS redirects.
 - MCPSessionAccess.swift ties a capability and private launch files to one client.
 - MCPSessionOverrides.swift supplies provider-specific startup inputs.
-- MCPStore.swift registers enabled routes and starts connection probes.
+- MCPStore.swift registers enabled routes and starts probes when the app enables services.
 - MCPWire.swift implements shared MCP request and response framing.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

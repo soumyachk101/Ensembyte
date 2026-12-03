@@ -1,6 +1,6 @@
 #!/bin/bash
 # [INPUT]: Requires Xcode, the EnsembyteCoreTests scheme, and the credential scanner.
-# [OUTPUT]: Builds the Swift test host and records the source revision, toolchain, and isolated XCTest results.
+# [OUTPUT]: Builds the Swift test host and records isolated XCTest or native benchmark results.
 # [POS]: Native verification entry point for local worktrees and CI.
 # [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -18,6 +18,13 @@ if (( ${macos_version%%.*} < 26 || ${sdk_version%%.*} < 26 )); then
 fi
 
 cd "$(dirname "$0")/.."
+benchmark_flag=""
+case "${1:-}" in
+    --storage-benchmark|--native-benchmark)
+        benchmark_flag="$1"
+        shift
+        ;;
+esac
 result_root="${1:-$(mktemp -d "${TMPDIR:-/tmp}/ensembyte-swift.XXXXXX")}"
 mkdir -p "$result_root"
 result_root="$(cd "$result_root" && pwd)"
@@ -61,6 +68,18 @@ if [[ "${#test_plans[@]}" -ne 1 ]]; then
     exit 1
 fi
 plan="$products/EnsembyteCoreTests-Isolated.xctestrun"
-python3 scripts/prepare_swift_xctestrun.py "${test_plans[0]}" "$plan" "$result_root/TestHome" --git-executable "$fixture_git"
-xcodebuild -xctestrun "$plan" -destination "$destination" -parallel-testing-enabled NO \
-    -resultBundlePath "$result_root/Test.xcresult" test-without-building
+set -- "${test_plans[0]}" "$plan" "$result_root/TestHome" --git-executable "$fixture_git"
+if [[ -n "$benchmark_flag" ]]; then
+    set -- "$@" "$benchmark_flag"
+fi
+python3 scripts/prepare_swift_xctestrun.py "$@"
+
+set -- -xctestrun "$plan" -destination "$destination" -parallel-testing-enabled NO \
+    -resultBundlePath "$result_root/Test.xcresult"
+if [[ -n "$benchmark_flag" ]]; then
+    set -- "$@" -only-testing:EnsembyteCoreTests/NativeStorageBenchmarkTests
+fi
+if [[ "$benchmark_flag" == "--native-benchmark" ]]; then
+    set -- "$@" -only-testing:EnsembyteCoreTests/NativeRuntimeBenchmarkTests
+fi
+xcodebuild "$@" test-without-building

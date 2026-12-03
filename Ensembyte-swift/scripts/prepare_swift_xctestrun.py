@@ -11,7 +11,8 @@ import plistlib
 from pathlib import Path
 
 
-def prepare(source: Path, output: Path, home: Path, git_executable=None) -> None:
+def prepare(source: Path, output: Path, home: Path, git_executable=None, *,
+            storage_benchmark=False, native_benchmark=False) -> None:
     with source.open("rb") as stream:
         plan = plistlib.load(stream)
     if not isinstance(plan, dict):
@@ -39,6 +40,10 @@ def prepare(source: Path, output: Path, home: Path, git_executable=None) -> None
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
         "ENSEMBYTE_UNIT_TEST_HOST": "1",
     }
+    if storage_benchmark or native_benchmark:
+        environment["ENSEMBYTE_NATIVE_STORAGE_BENCHMARK"] = "1"
+    if native_benchmark:
+        environment["ENSEMBYTE_NATIVE_BENCHMARK"] = "1"
     if git_executable is not None:
         if not git_executable.is_absolute() or not git_executable.is_file() or not os.access(git_executable, os.X_OK):
             raise ValueError("the fixture Git executable must be an absolute executable file")
@@ -60,8 +65,12 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("home", type=Path)
     parser.add_argument("--git-executable", type=Path)
+    benchmarks = parser.add_mutually_exclusive_group()
+    benchmarks.add_argument("--storage-benchmark", action="store_true")
+    benchmarks.add_argument("--native-benchmark", action="store_true")
     args = parser.parse_args()
     try:
-        prepare(args.source, args.output, args.home, args.git_executable)
+        prepare(args.source, args.output, args.home, args.git_executable,
+                storage_benchmark=args.storage_benchmark, native_benchmark=args.native_benchmark)
     except (OSError, ValueError, TypeError, KeyError, plistlib.InvalidFileException) as error:
         parser.exit(1, f"Cannot prepare Swift tests: {error}\n")
