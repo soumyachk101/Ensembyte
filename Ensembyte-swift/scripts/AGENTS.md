@@ -4,7 +4,7 @@
 - bridge_server.mjs bridges the Swift app to browser automation.
 - build_changelog.py generates the website changelog from release notes.
 - build_project_symbol_catalogue.py generates the app’s project-symbol catalogue.
-- check_swift_credentials.py scans Swift source and built app bundles with redacted diagnostics.
+- check_swift_credentials.py scans Swift source, its Git index, and app bundles with redacted diagnostics.
 - deploy_site.sh deploys the project site.
 - hydra_heads.py runs the Hydra head workflow.
 - og-home.html defines the homepage social preview.
@@ -20,10 +20,12 @@
 - sanitize_website_images.py sanitizes website images.
 - sign_swift_release.py signs the final arm64 DMG manifest on the offline signing machine.
 - sync_dev_data.sh copies data into the development app storage.
-- test_check_swift_credentials.py exercises the scanner and packaging gate with synthetic credentials.
-- test_prepare_swift_xctestrun.py tests plist plan isolation with synthetic Xcode plans.
+- test_check_swift_credentials.py exercises the scanner, linked-worktree index, and packaging gate.
+- test_prepare_swift_xctestrun.py tests plist plan isolation and fixture Git selection.
 - test_sign_swift_release.py verifies exact manifest bytes and CLI failure paths with ephemeral Ed25519 keys.
-- test_swift.sh runs the unsigned arm64 Swift build, credential scans, and hosted tests.
+- test_swift.sh records revision evidence and runs the unsigned arm64 build, credential scans, and isolated XCTest.
+- test_trust_swiftterm_plugin.py tests approval of the reviewed SwiftTerm source and revision.
+- trust_swiftterm_plugin.py supplies the SwiftTerm plugin approval for disposable CI profiles.
 - tour_captures.py produces app tour media.
 - website_captures.py produces website media.
 
