@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses authorized IDE file reads, revision-checked writes, and persisted buffers.
+ * [OUTPUT]: Tracks open files, disk changes, and user-confirmed saves for the selected workspace.
+ * [POS]: The application coordinator for IDE editor buffer state.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 import Observation
 
@@ -49,14 +55,16 @@ final class IDEEditorStore {
 
     /// Loads `path` into a buffer and selects it. An already open file just
     /// re-selects; a file that cannot be read (binary or not text) is not opened.
-    func open(_ path: String) {
+    func open(_ path: String, workspace: String) {
+        guard belongsToWorkspace(path, workspace: workspace) else { return }
         if openFiles.contains(where: { $0.path == path }) {
             selectedPath = path
             persistState()
             return
         }
-        guard let text = IDEFileIO.readText(at: path) else { return }
-        let snapshot = IDEFileIO.snapshot(of: path)
+        guard let opened = IDEFileIO.open(path, workspace: workspace) else { return }
+        let text = opened.text
+        let snapshot = opened.snapshot
         openFiles.append(OpenFile(
             path: path,
             text: text,
@@ -68,6 +76,10 @@ final class IDEEditorStore {
         persistState()
     }
 
+    func belongsToWorkspace(_ path: String, workspace: String) -> Bool {
+        (try? WorkspaceFileAccess(root: workspace).authorize(path, operation: .read)) != nil
+    }
+
     /// The view's selection, without touching any buffer.
     func select(_ path: String?) {
         selectedPath = path
@@ -77,16 +89,25 @@ final class IDEEditorStore {
     /// Writes the buffer's text to disk. Returns nil on success, or a short
     /// failure string the view can show; a failed write leaves the buffer dirty.
     @discardableResult
-    func save(_ path: String) -> String? {
+    func save(_ path: String, workspace: String) -> String? {
         guard let index = openFiles.firstIndex(where: { $0.path == path }) else {
             return "The file is no longer open."
         }
-        do {
-            try IDEFileIO.write(text: openFiles[index].text, to: path)
-        } catch {
-            return "Could not save \((path as NSString).lastPathComponent): \(error.localizedDescription)"
+        guard let current = IDEFileIO.open(path, workspace: workspace) else {
+            return "The selected workspace no longer grants access to this file."
         }
-        let snapshot = IDEFileIO.snapshot(of: path)
+        guard current.snapshot == openFiles[index].savedSnapshot else {
+            openFiles[index].diskSnapshot = current.snapshot
+            openFiles[index].hasDiskChange = true
+            persistState()
+            return "The file changed on disk. Reload it or choose Keep mine before saving."
+        }
+        do {
+            try IDEFileIO.write(text: openFiles[index].text, to: path, workspace: workspace, expecting: current.revision)
+        } catch {
+            return error.localizedDescription
+        }
+        let snapshot = IDEFileIO.open(path, workspace: workspace)?.snapshot
         openFiles[index].editedText = openFiles[index].text
         openFiles[index].savedSnapshot = snapshot
         openFiles[index].diskSnapshot = snapshot
@@ -95,25 +116,25 @@ final class IDEEditorStore {
         return nil
     }
 
-    /// Re-reads `path` from disk into its buffer: the user's edits go, and the
-    /// buffer's dirty and drift flags are cleared.
-    func reload(_ path: String) {
-        guard let index = openFiles.firstIndex(where: { $0.path == path }) else { return }
-        let snapshot = IDEFileIO.snapshot(of: path)
-        if let text = IDEFileIO.readText(at: path) {
-            openFiles[index].text = text
-        }
-        openFiles[index].editedText = openFiles[index].text
-        openFiles[index].savedSnapshot = snapshot
-        openFiles[index].diskSnapshot = snapshot
+    /// An inaccessible file leaves the unsaved buffer intact.
+    func reload(_ path: String, workspace: String) {
+        guard let index = openFiles.firstIndex(where: { $0.path == path }),
+              let opened = IDEFileIO.open(path, workspace: workspace) else { return }
+        openFiles[index].text = opened.text
+        openFiles[index].editedText = opened.text
+        openFiles[index].savedSnapshot = opened.snapshot
+        openFiles[index].diskSnapshot = opened.snapshot
         openFiles[index].hasDiskChange = false
         persistState()
     }
 
     /// Dismisses the drift banner without touching the buffer's text: the
     /// edits stay, and the buffer shows as dirty against the newer disk state.
-    func keepMine(_ path: String) {
-        guard let index = openFiles.firstIndex(where: { $0.path == path }) else { return }
+    func keepMine(_ path: String, workspace: String) {
+        guard let index = openFiles.firstIndex(where: { $0.path == path }),
+              let opened = IDEFileIO.open(path, workspace: workspace),
+              opened.snapshot == openFiles[index].diskSnapshot else { return }
+        openFiles[index].savedSnapshot = opened.snapshot
         openFiles[index].hasDiskChange = false
         persistState()
     }
@@ -122,24 +143,22 @@ final class IDEEditorStore {
     /// buffer the user is editing is flagged for the banner; a clean buffer
     /// silently takes the new text, so an agent's write lands without
     /// bothering it.
-    func checkDiskDrift() {
+    func checkDiskDrift(workspace: String) {
         for index in openFiles.indices {
             let path = openFiles[index].path
-            guard let fresh = IDEFileIO.snapshot(of: path),
-                  fresh != openFiles[index].diskSnapshot else { continue }
+            guard let opened = IDEFileIO.open(path, workspace: workspace),
+                  opened.snapshot != openFiles[index].diskSnapshot else { continue }
+            let fresh = opened.snapshot
             if openFiles[index].text != openFiles[index].editedText {
                 openFiles[index].diskSnapshot = fresh
                 openFiles[index].hasDiskChange = true
-            } else if let text = IDEFileIO.readText(at: path) {
-                openFiles[index].text = text
-                openFiles[index].editedText = text
+            } else {
+                openFiles[index].text = opened.text
+                openFiles[index].editedText = opened.text
                 // The buffer matches the new disk state again, so its saved
                 // mark follows it and it reads as not dirty.
                 openFiles[index].savedSnapshot = fresh
                 openFiles[index].diskSnapshot = fresh
-            } else {
-                openFiles[index].diskSnapshot = fresh
-                openFiles[index].hasDiskChange = true
             }
         }
         persistState()

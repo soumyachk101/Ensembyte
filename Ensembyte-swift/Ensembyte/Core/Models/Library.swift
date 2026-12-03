@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses Foundation and the provider, interaction, and Hydra value models.
+ * [OUTPUT]: Defines projects, conversation metadata, and the library snapshot.
+ * [POS]: Supplies persisted library data to Storage and project state to App.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// The mark a project wears in the activity list's icon style: an emoji, or the name of an
@@ -308,12 +314,33 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
 struct Library: Codable, Sendable {
     var projects: [Project] = []
     var threads: [ChatThread] = []
+    private(set) var hasDamagedRecords = false
+
+    private enum CodingKeys: String, CodingKey {
+        case projects
+        case threads
+    }
 
     init() {}
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        projects = container.value(.projects, default: [Lenient<Project>]()).compactMap(\.value)
-        threads = container.value(.threads, default: [Lenient<ChatThread>]()).compactMap(\.value)
+        guard container.contains(.projects) || container.contains(.threads) else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath,
+                debugDescription: "A library must contain a project or conversation collection."
+            ))
+        }
+        let projectRecords = container.contains(.projects)
+            ? try container.decode([Lenient<Project>].self, forKey: .projects)
+            : []
+        let threadRecords = container.contains(.threads)
+            ? try container.decode([Lenient<ChatThread>].self, forKey: .threads)
+            : []
+        var projectIDs = Set<UUID>()
+        var threadIDs = Set<UUID>()
+        projects = projectRecords.compactMap(\.value).filter { projectIDs.insert($0.id).inserted }
+        threads = threadRecords.compactMap(\.value).filter { threadIDs.insert($0.id).inserted }
+        hasDamagedRecords = projects.count != projectRecords.count || threads.count != threadRecords.count
     }
 }
