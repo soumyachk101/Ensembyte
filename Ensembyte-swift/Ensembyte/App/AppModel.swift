@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses the local library, provider services, settings, and application state.
+ * [INPUT]: Uses the local library, provider services, settings, and Hydra landing ownership.
  * [OUTPUT]: Coordinates projects, threads, startup, recovery, and persistence.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -1069,6 +1069,7 @@ final class AppModel {
     }
 
     func archive(_ id: UUID) {
+        guard !hasGraphLanding(in: [id] + helpers(of: id).map(\.id)) else { return }
         // The helpers under a thread go with it, and come back with it.
         for helper in helpers(of: id) { archive(helper.id) }
         if selectedThreadID == id { selectNeighbor(of: id) }
@@ -1250,6 +1251,7 @@ final class AppModel {
 
     func delete(_ id: UUID, removeWorktree: Bool = false) {
         guard let thread = thread(id) else { return }
+        guard !hasGraphLanding(in: [id] + children(of: id).map(\.id)) else { return }
         // A helper still in its panel goes with the thread it belongs to.
         for helper in children(of: id) { delete(helper.id) }
         if selectedThreadID == id { selectNeighbor(of: id) }
@@ -1313,6 +1315,10 @@ final class AppModel {
         withAnimation(Chrome.panelSlide) { deleteFinishedThreads() }
     }
 
+    private func hasGraphLanding(in ids: [UUID]) -> Bool {
+        ids.contains { existingRuntime(for: $0)?.hydraGraphHeadLifecycle.isLanding == true }
+    }
+
     private func deleteThreads(_ doomed: [ChatThread]) {
         guard !doomed.isEmpty else { return }
         // Helpers still in a deleted thread's panel go with it.
@@ -1321,6 +1327,7 @@ final class AppModel {
             guard let parent = helper.parentThreadID else { return false }
             return doomedIDs.contains(parent) && !doomedIDs.contains(helper.id)
         }
+        guard !hasGraphLanding(in: removed.map(\.id)) else { return }
         // A head deleted mid-job reports to its lead as stopped, as a single delete does.
         for head in removed where head.hydra?.isFinished == false {
             finishHydraHead(head.id, status: .interrupted, summary: nil)

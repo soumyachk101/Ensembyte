@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses app settings, provider routes, thread runtimes, and Git worktrees.
- * [OUTPUT]: Plans head providers and starts, stops, reports, and lands Hydra heads.
+ * [OUTPUT]: Plans head providers and owns preparation, terminal reporting, and landing for Hydra heads.
  * [POS]: Connects the lead's thread to its heads and owns their checkout preparation.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -805,19 +805,25 @@ extension AppModel {
         let identity = head.id.uuidString.lowercased()
         let directory = requiresIsolatedWorktree ? "hydra-\(identity)" : "\(folder)-\(name)-\(identity.prefix(8))"
         let url = Storage.worktreesDirectory.appendingPathComponent(directory, isDirectory: true)
+        var createdReservation = false
         do {
             // Heads share a capture of the same checkout, but each worktree is created separately.
             let capture = try await HydraTreeCache.capture(of: checkout, with: git)
             try checkHydraPreparation(head.id)
             if requiresIsolatedWorktree {
                 try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+                createdReservation = true
             }
             try await git.addDetachedWorktree(at: url.path, commit: capture.commit)
             return (url.path, capture.tree)
-        } catch is CancellationError {
-            throw CancellationError()
         } catch {
-            try checkHydraPreparation(head.id)
+            if createdReservation {
+                HydraGraphHeadLifecycle.discardEmptyWorktreeReservation(at: url)
+            }
+            if error is CancellationError { throw CancellationError() }
+            if !createdReservation || !FileManager.default.fileExists(atPath: url.path) {
+                try checkHydraPreparation(head.id)
+            }
             throw HydraCopyError.creationFailed(path: url.path, reason: error.localizedDescription)
         }
     }
@@ -856,6 +862,7 @@ extension AppModel {
             $0.status = outcome
             $0.summary = summary ?? $0.summary
             $0.finishedAt = .now
+            if info.graphTaskID != nil { $0.canStop = false }
             if let landing { $0.landing = landing }
             if let live {
                 // The clock that actually stopped the head wins: its reason lands on
@@ -869,6 +876,7 @@ extension AppModel {
                 live.hydraLastStopReason = nil
             }
         }
+        if info.graphTaskID != nil { live?.hydraGraphHeadLifecycle.settle() }
         // Opt-in: a finished head leaves the panel on its own, for the sidebar under its
         // lead, instead of waiting for "Clear finished heads". Running heads stay put. It
         // goes once its panel has played the head's finish (see `HydraPanel.finishHold`),
@@ -901,19 +909,20 @@ extension AppModel {
         // when the lead reads it. Those copies go when the heads are cleared by hand, or
         // when the head is steered on for another turn.
         if settings.hydraAutoClearFinished, outcome == .completed,
-           info.graphTaskID == nil || (landing?.error == nil && landing?.patchPath == nil && landing?.conflicts.isEmpty == true) {
+           info.graphTaskID == nil || landing?.settledCleanly == true {
             releaseHydraCopy(of: id)
         }
     }
 
     /// A Ensembyte-run head's turn ended: its last reply is its report, and the work in its
     /// copy lands in the lead's checkout before the lead hears of it.
-    func hydraHeadTurnFinished(_ head: ChatThread, status: TurnStatus) {
+    func hydraHeadTurnFinished(_ head: ChatThread, status reportStatus: TurnStatus) {
         guard let info = head.hydra, info.kind == .ensembyte else { return }
         // The turn is over, whatever it did: the time its execution took is readable now,
         // apart from the wait in front of the landing that follows.
         updateHydraHead(head.id) { $0.executionFinishedAt = .now }
         let headRuntime = existingRuntime(for: head.id)
+        let status = headRuntime?.hydraGraphHeadLifecycle.workOutcome(reportStatus: reportStatus) ?? reportStatus
         // The turn that just closed. A failure is read against it alone, so an error an
         // earlier turn left behind can never be reported as this one's cause.
         let turnID = headRuntime?.turns.last(where: { $0.completedAt != nil })?.id
@@ -999,8 +1008,12 @@ extension AppModel {
                 guard info.graphTaskID == nil else { return }
                 updateHydraHead(head.id) { $0.status = .running }
             }
-            finishHydraHead(head.id, status: status, summary: report, landing: landing)
-            if let headRuntime, let historySession {
+            let failedLanding = info.graphTaskID != nil && status == .completed && landing?.settledCleanly != true
+            let outcome: TurnStatus = failedLanding ? .failed : status
+            let summary = !failedLanding ? report : ["The graph head did not land cleanly.", report]
+                .filter { !$0.isEmpty }.joined(separator: "\n\n")
+            finishHydraHead(head.id, status: outcome, summary: summary, landing: landing)
+            if outcome == .completed, let headRuntime, let historySession {
                 headRuntime.archiveCodexHeadHistory(completion: historySession)
             }
         }
@@ -1036,8 +1049,16 @@ extension AppModel {
     /// is editing this very turn waits for the lead to come to rest first (see
     /// `waitForSettledCheckout`); the others do not wait for it.
     private func landHydraHead(_ id: UUID) async -> HydraLanding {
-        guard let parentID = thread(id)?.parentThreadID else { return HydraLanding() }
         var landing = HydraLanding()
+        guard let head = thread(id), let parentID = head.parentThreadID else {
+            landing.error = "The lead for this head is unavailable."
+            return landing
+        }
+        if head.hydra?.graphTaskID != nil,
+           head.hydra?.hasOwnCopy != true || head.worktreePath.map({ FileManager.default.fileExists(atPath: $0) }) != true {
+            landing.error = "The head's owned worktree is unavailable."
+            return landing
+        }
         let prepared: HydraPatch
         do {
             guard let made = try await prepareHydraPatch(id) else { return landing }
@@ -1150,9 +1171,13 @@ extension AppModel {
             noteHydraLanding(landing, of: info, to: parentID)
             return landing
         }
-        if info.graphTaskID != nil, thread(id)?.hydra?.status != .running {
-            landing.error = "This graph head was stopped before landing its work."
-            return landing
+        if info.graphTaskID != nil {
+            guard thread(id)?.hydra?.status == .running,
+                  existingRuntime(for: id)?.hydraGraphHeadLifecycle.beginLanding() == true else {
+                landing.error = "This graph head was stopped before landing its work."
+                return landing
+            }
+            updateHydraHead(id) { $0.canStop = false }
         }
         do {
             landing.conflicts = try await checkoutGit.apply(patch.text)
@@ -1216,6 +1241,12 @@ extension AppModel {
     /// long gone with the session it ran in, and is only marked stopped.
     func stopHydraHead(_ id: UUID) {
         guard let head = thread(id), let info = head.hydra, !info.isFinished else { return }
+        guard existingRuntime(for: id)?.hydraGraphHeadLifecycle.canStop != false else {
+            if let parentID = head.parentThreadID {
+                existingRuntime(for: parentID)?.appendHydraNote("\(info.persona.name) is applying its patch. The result will be recorded when Git finishes.")
+            }
+            return
+        }
         switch info.kind {
         case .ensembyte:
             if let headRuntime = existingRuntime(for: id), headRuntime.isRunning {
@@ -1275,7 +1306,8 @@ extension AppModel {
               let project = project(head.projectID) else { return }
         // A head back at work keeps its copy: `git worktree remove --force` on the folder
         // its tools are writing into would take the work with it.
-        guard existingRuntime(for: id)?.isRunning != true else { return }
+        let runtime = existingRuntime(for: id)
+        guard runtime?.isRunning != true, runtime?.hydraGraphHeadLifecycle.canStop != false else { return }
         // Work that never landed lives only in the copy, and the head's report points the
         // lead at it. It is kept as a patch before the folder goes.
         let unlanded = info.status != .completed || info.landing == nil

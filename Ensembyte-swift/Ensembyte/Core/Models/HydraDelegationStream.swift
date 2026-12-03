@@ -1,16 +1,14 @@
 /**
  * [INPUT]: Uses Foundation, JSONValue, TextCleanup, and HydraDelegation.
- * [OUTPUT]: Decodes individual delegation entries and exposes incremental previews.
- * [POS]: Supplies the entry decoder to HydraPrompts and previews to reply consumers.
+ * [OUTPUT]: Decodes delegation entries and exposes incremental legacy dispatch.
+ * [POS]: Shares the fence distinction with whole-block graph admission in HydraPrompts.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 
 import Foundation
 
 extension HydraPrompts {
-    /// Previews of closed entries in declaration order. `isComplete` marks the boundary
-    /// observed by the scanner. Neither the previews nor that boundary authorize spawning.
-    /// Admission requires `HydraPrompts.delegations(in:)` on the full reply.
+    /// Closed legacy entries in declaration order. Graph entries require whole-block validation.
     struct StreamedDelegations: Hashable, Sendable {
         var delegations: [HydraDelegation] = []
         var isComplete = false
@@ -19,8 +17,8 @@ extension HydraPrompts {
     /// The delegation block of a reply as far as it has streamed: nil until its opening
     /// fence is there. See `streamedDelegations(inBody:)`.
     static func streamedDelegations(in text: String) -> StreamedDelegations? {
-        guard let opener = text.firstMatch(of: #/```[ \t]*(?:json:)?hydra(?:-(?:sent|leaving))?(?::json)?[ \t]*(?:json)?[ \t]*\r?\n/#.ignoresCase())?.range else { return nil }
-        return streamedDelegations(inBody: text[opener.upperBound...])
+        guard let opener = delegationOpener(in: text), !opener.isGraph else { return nil }
+        return streamedDelegations(inBody: text[opener.range.upperBound...])
     }
 
     /// The entries closed so far in a block body (what follows the opening fence), read
@@ -28,8 +26,7 @@ extension HydraPrompts {
     /// is ASCII, and a multi-byte character never holds an ASCII byte, so strings (with
     /// their escapes) and braces are tracked exactly, and a fence quoted inside a prompt is
     /// text like any other. Each closed object is decoded on its own for display.
-    /// Invalid entries are skipped in the preview, and dependency references are resolved
-    /// only during whole-block admission.
+    /// Skip invalid and graph entries in the legacy fence.
     static func streamedDelegations(inBody body: Substring) -> StreamedDelegations {
         var result = StreamedDelegations()
         let bytes = body.utf8
@@ -74,7 +71,7 @@ extension HydraPrompts {
                     depth -= 1
                     if depth == 0 {
                         // Braces are ASCII, so both ends sit on character boundaries.
-                        if let json = JSONValue.parse(String(body[entryStart...index])), let delegation = delegation(fromEntry: json) {
+                        if let json = JSONValue.parse(String(body[entryStart...index])), let delegation = legacyDelegation(fromEntry: json) {
                             result.delegations.append(delegation)
                         }
                         if !isArray {
@@ -114,6 +111,11 @@ extension HydraPrompts {
     }
 
     /// Decodes one entry with legacy aliases and validates its graph fields locally.
+    static func legacyDelegation(fromEntry value: JSONValue) -> HydraDelegation? {
+        guard let task = delegation(fromEntry: value), task.id == nil else { return nil }
+        return task
+    }
+
     static func delegation(fromEntry value: JSONValue) -> HydraDelegation? {
         guard let entry = value.object else { return nil }
         let taskCandidate = firstNonEmptyString(in: entry, keys: ["task", "title", "summary", "task_name"]) ?? ""
@@ -177,7 +179,8 @@ final class HydraDelegationStreamParser {
     let entryID: String
     private(set) var delegations: [HydraDelegation] = []
     private(set) var isComplete = false
-    private var opener = 0
+    private var backticks = 0
+    private var openingLine: [UInt8]?
     private var inBody = false
     private var shapeKnown = false
     private var isArray = false
@@ -201,36 +204,18 @@ final class HydraDelegationStreamParser {
     }
 
     private func readOpener(_ byte: UInt8) {
-        let lower = byte >= 65 && byte <= 90 ? byte + 32 : byte
-        switch opener {
-        case 0...2:
-            opener = byte == 96 ? opener + 1 : 0
-        case 3:
-            if byte == 32 || byte == 9 || byte == 96 { return }
-            if lower == 104 { opener = 4; return }
-            opener = 0
-        case 4...7:
-            let expected: UInt8 = switch opener { case 4: 121; case 5: 100; case 6: 114; default: 97 }
-            opener = lower == expected ? opener + 1 : (byte == 96 ? 1 : 0)
-        case 8:
-            if byte == 45 { opener = 9 } else { readOpenerEnd(byte) }
-        case 9...12:
-            let expected: UInt8 = switch opener { case 9: 115; case 10: 101; case 11: 110; default: 116 }
-            opener = lower == expected ? opener + 1 : (byte == 96 ? 1 : 0)
-        case 13, 14:
-            readOpenerEnd(byte)
-        case 15:
-            if byte == 10 { inBody = true } else { opener = byte == 96 ? 1 : 0 }
-        default: break
+        guard openingLine != nil else {
+            backticks = byte == 96 ? backticks + 1 : 0
+            if backticks == 3 { openingLine = [96, 96, 96] }
+            return
         }
-    }
-
-    private func readOpenerEnd(_ byte: UInt8) {
-        switch byte {
-        case 10: inBody = true
-        case 13: opener = 15
-        default: opener = 14
-        }
+        openingLine?.append(byte)
+        guard byte == 10, let line = openingLine else { return }
+        openingLine = nil
+        backticks = 0
+        guard let opener = HydraPrompts.delegationOpener(in: String(decoding: line, as: UTF8.self)) else { return }
+        isComplete = opener.isGraph
+        inBody = !opener.isGraph
     }
 
     private func readBody(_ byte: UInt8) {
@@ -255,7 +240,7 @@ final class HydraDelegationStreamParser {
                 depth -= 1
                 if depth == 0 {
                     if let json = JSONValue.parse(String(decoding: entry, as: UTF8.self)),
-                       let delegation = HydraPrompts.delegation(fromEntry: json) {
+                       let delegation = HydraPrompts.legacyDelegation(fromEntry: json) {
                         delegations.append(delegation)
                     }
                     entry.removeAll(keepingCapacity: true)

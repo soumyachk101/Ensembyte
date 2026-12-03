@@ -1,11 +1,46 @@
 /**
  * [INPUT]: Uses HydraTaskScheduler reservations and completed head records.
- * [OUTPUT]: Associates each live head with its own attempt and classifies its outcome.
+ * [OUTPUT]: Associates each live head with its own attempt and preserves its work outcome across reporting and landing.
  * [POS]: Bridges the scheduler in Core and the runtime's provider and worktree lifecycle.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 
 import Foundation
+import Darwin
+
+struct HydraGraphHeadLifecycle {
+    private var budgetInterrupted = false
+    private(set) var isLanding = false
+
+    var canStop: Bool { !isLanding }
+    var isReportingInterruptedWork: Bool { budgetInterrupted }
+
+    mutating func recordBudgetInterruption() {
+        budgetInterrupted = true
+    }
+
+    func workOutcome(reportStatus: TurnStatus) -> TurnStatus {
+        budgetInterrupted ? .interrupted : reportStatus
+    }
+
+    mutating func beginLanding() -> Bool {
+        guard canStop else { return false }
+        isLanding = true
+        return true
+    }
+
+    mutating func settle() {
+        budgetInterrupted = false
+        isLanding = false
+    }
+
+    /// Remove an abandoned reservation only when the filesystem confirms it is still empty.
+    static func discardEmptyWorktreeReservation(at directory: URL) {
+        _ = directory.withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.rmdir($0) }
+        }
+    }
+}
 
 struct HydraRuntimeGraph {
     var scheduler: HydraTaskScheduler
@@ -36,7 +71,7 @@ struct HydraRuntimeGraph {
         guard status != .running, let attempt = attempts.removeValue(forKey: head) else { return false }
         switch status {
         case .completed:
-            if let landing, landing.error == nil, landing.patchPath == nil, landing.conflicts.isEmpty,
+            if landing?.settledCleanly == true,
                scheduler.complete(attempt, with: .succeeded(measurements: measurements)) {
                 return true
             }

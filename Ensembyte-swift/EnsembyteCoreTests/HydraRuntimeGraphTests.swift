@@ -69,6 +69,50 @@ final class HydraRuntimeGraphTests: XCTestCase {
         XCTAssertEqual(graph.scheduler.state(of: "dependent"), .blocked(prerequisite: "prepare"))
     }
 
+    func testSuccessfulTimeoutReportCannotCompletePrerequisite() throws {
+        var lifecycle = HydraGraphHeadLifecycle()
+        var graph = try makeGraph()
+        let first = try XCTUnwrap(graph.scheduler.reserveReady(at: now).first)
+        let head = UUID()
+        graph.attach(head, to: first.attemptID)
+        XCTAssertTrue(graph.start(head))
+
+        lifecycle.recordBudgetInterruption()
+        let outcome = lifecycle.workOutcome(reportStatus: .completed)
+
+        XCTAssertEqual(outcome, .interrupted)
+        let status: HydraHeadInfo.Status = outcome == .interrupted ? .stopped : .completed
+        XCTAssertTrue(graph.finish(head, status: status, landing: HydraLanding(), measurements: nil, retryAt: nil))
+        XCTAssertEqual(graph.scheduler.state(of: "dependent"), .blocked(prerequisite: "prepare"))
+        XCTAssertTrue(graph.scheduler.reserveReady(at: now).isEmpty)
+    }
+
+    func testLandingKeepsStopUnavailableUntilTerminalSettlement() {
+        var lifecycle = HydraGraphHeadLifecycle()
+        XCTAssertTrue(lifecycle.canStop)
+        XCTAssertTrue(lifecycle.beginLanding())
+        XCTAssertFalse(lifecycle.canStop)
+        XCTAssertFalse(lifecycle.beginLanding())
+        lifecycle.settle()
+        XCTAssertTrue(lifecycle.canStop)
+    }
+
+    func testFailedPreparationOnlyRemovesEmptyOwnedDirectory() throws {
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let copy = workspace.directory.appending(path: "owned")
+        try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: false)
+        let file = copy.appending(path: "recover.txt")
+        try Data("preserve".utf8).write(to: file)
+
+        HydraGraphHeadLifecycle.discardEmptyWorktreeReservation(at: copy)
+        XCTAssertEqual(try Data(contentsOf: file), Data("preserve".utf8))
+
+        try FileManager.default.removeItem(at: file)
+        HydraGraphHeadLifecycle.discardEmptyWorktreeReservation(at: copy)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path))
+    }
+
     func testOneFourAndEightHeadSlotsKeepMockProviderWritesInTheirOwnedCopies() async throws {
         let workspace = try TemporaryTestWorkspace()
         defer { workspace.cleanUp() }

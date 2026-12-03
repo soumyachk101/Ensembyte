@@ -52,11 +52,39 @@ final class HydraTaskSchedulingTests: XCTestCase {
         XCTAssertTrue(delegations.isEmpty)
     }
 
+    func testLegacyRetainsValidEntriesAndIgnoresUnusableEntries() throws {
+        let text = reply(#"[null,{"task":"First"},{},{"task":"Second"}]"#)
+        let delegations = try XCTUnwrap(HydraPrompts.delegations(in: text))
+
+        XCTAssertEqual(delegations.map(\.task), ["First", "Second"])
+    }
+
+    func testGraphFenceCannotStreamHeadsEvenWhenAnEntryHasNoID() {
+        let stream = HydraDelegationStreamParser(turnID: UUID(), entryID: "graph-reply")
+        stream.ingest("```hydra-")
+        stream.ingest("graph\n[" + #"{"task":"Invalid graph entry"},"#)
+        stream.ingest("{\"id\":\"later\",\"task\":\"Later\"}]\n```")
+
+        XCTAssertTrue(stream.delegations.isEmpty)
+        XCTAssertNil(HydraPrompts.delegations(in: graphReply(
+            #"[{"task":"Invalid graph entry"},{"id":"later","task":"Later"}]"#
+        )))
+    }
+
+    func testLegacyFenceNeverAdmitsGraphEntries() throws {
+        let text = reply(#"[{"task":"First"},{"id":"graph","task":"Do not dispatch"}]"#)
+        let parser = HydraDelegationStreamParser(turnID: UUID(), entryID: "legacy-reply")
+        parser.ingest(text)
+
+        XCTAssertEqual(parser.delegations.map(\.task), ["First"])
+        XCTAssertEqual(try XCTUnwrap(HydraPrompts.delegations(in: text)).map(\.task), ["First"])
+    }
+
     func testExplicitTaskIDsStayDistinctAcrossParsesAndPositions() throws {
         let prepare = #"{"id":"prepare","task":"Read files"}"#
         let review = #"{"id":"review","task":"Read files"}"#
-        let first = try XCTUnwrap(HydraPrompts.delegations(in: reply("[\(prepare),\(review)]")))
-        let reversed = try XCTUnwrap(HydraPrompts.delegations(in: reply("[\(review),\(prepare)]")))
+        let first = try XCTUnwrap(HydraPrompts.delegations(in: graphReply("[\(prepare),\(review)]")))
+        let reversed = try XCTUnwrap(HydraPrompts.delegations(in: graphReply("[\(review),\(prepare)]")))
         let prepareTask = try XCTUnwrap(first.first)
         let reviewTask = try XCTUnwrap(first.last)
 
@@ -67,7 +95,7 @@ final class HydraTaskSchedulingTests: XCTestCase {
 
     func testForwardDependencyReferenceSurvivesParsing() throws {
         func graph(dependency: String) -> String {
-            reply("""
+            graphReply("""
                 [
                   {"id":"verify","task":"Verify files","dependsOn":["\(dependency)"]},
                   {"id":"prepare","task":"Read files"},
@@ -88,7 +116,7 @@ final class HydraTaskSchedulingTests: XCTestCase {
     }
 
     func testUnknownDependencyRejectsWholeBlock() {
-        XCTAssertNil(HydraPrompts.delegations(in: reply("""
+        XCTAssertNil(HydraPrompts.delegations(in: graphReply("""
             [
               {"id":"independent","task":"Read files"},
               {"id":"verify","task":"Verify files","dependsOn":["missing"]}
@@ -97,7 +125,7 @@ final class HydraTaskSchedulingTests: XCTestCase {
     }
 
     func testDuplicateTaskIDRejectsWholeBlock() {
-        XCTAssertNil(HydraPrompts.delegations(in: reply("""
+        XCTAssertNil(HydraPrompts.delegations(in: graphReply("""
             [
               {"id":"independent","task":"Read files"},
               {"id":"prepare","task":"Prepare files"},
@@ -107,7 +135,7 @@ final class HydraTaskSchedulingTests: XCTestCase {
     }
 
     func testSelfDependencyRejectsWholeBlock() {
-        XCTAssertNil(HydraPrompts.delegations(in: reply("""
+        XCTAssertNil(HydraPrompts.delegations(in: graphReply("""
             [
               {"id":"independent","task":"Read files"},
               {"id":"verify","task":"Verify files","dependsOn":["verify"]}
@@ -116,7 +144,7 @@ final class HydraTaskSchedulingTests: XCTestCase {
     }
 
     func testIndirectCycleRejectsWholeBlock() {
-        XCTAssertNil(HydraPrompts.delegations(in: reply("""
+        XCTAssertNil(HydraPrompts.delegations(in: graphReply("""
             [
               {"id":"independent","task":"Read files"},
               {"id":"a","task":"Stage A","dependsOn":["b"]},
@@ -128,5 +156,9 @@ final class HydraTaskSchedulingTests: XCTestCase {
 
     private func reply(_ body: String) -> String {
         "```hydra\n\(body)\n```"
+    }
+
+    private func graphReply(_ body: String) -> String {
+        "```hydra-graph\n\(body)\n```"
     }
 }

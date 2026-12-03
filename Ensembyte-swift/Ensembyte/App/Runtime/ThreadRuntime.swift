@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider sessions, lifecycle gates, Hydra graph reservations, and app storage and workspace services.
- * [OUTPUT]: Applies provider events to the timeline, admits complete Hydra graphs, and protects transcript originals.
+ * [OUTPUT]: Applies provider events to the timeline, streams legacy delegation, admits complete Hydra graphs, and protects transcript originals.
  * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -349,11 +349,14 @@ final class ThreadRuntime {
     /// ride on the lead's next turn. A message of the user's own starts the count over;
     /// a turn carrying head reports or a refusal notice continues the same request.
     @ObservationIgnored private var hydraBudget = HydraDelegationBudget()
+    @ObservationIgnored private var legacyDelegationStream: (turnID: UUID, entryID: String, batchID: UUID, sent: Int)?
+    @ObservationIgnored private var delegationParser: HydraDelegationStreamParser?
     /// A Ensembyte-run head's time for one turn (see `HydraBudget`): past it, the head is
     /// stopped and its next turn is its report.
     @ObservationIgnored private var headBudget: Task<Void, Never>?
     @ObservationIgnored private var headBudgetSpent = false
     @ObservationIgnored private var headReportsNext = false
+    @ObservationIgnored var hydraGraphHeadLifecycle = HydraGraphHeadLifecycle()
     /// The team's finished work is on its way to the remote (see `AppModel.autoMergeHydraWork`).
     var isHydraMerging = false
     /// This chat's finished work is waiting for another chat's merge to finish, and goes
@@ -949,11 +952,23 @@ final class ThreadRuntime {
 
     func sendHydraBrief(_ text: String, attachments: [Attachment]) {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty,
-              phase == .idle else { return }
+              phase == .idle else {
+            finishUnstartedGraphHead(hydraBrief: true, reason: "The head could not accept its brief.")
+            return
+        }
         draft = ComposerDraft()
         // The head's clock starts with its brief, so one that never answers counts as quiet.
         hydraLastEventAt = .now
         Task { await ensureLoaded(); await startTurn(text: text, attachments: attachments, hydraBrief: true) }
+    }
+
+    @discardableResult
+    private func finishUnstartedGraphHead(hydraBrief: Bool, hydraTimeoutReport: Bool = false, reason: String) -> Bool {
+        guard let head = thread?.hydra, head.graphTaskID != nil, head.status == .running,
+              hydraBrief || hydraTimeoutReport && hydraGraphHeadLifecycle.isReportingInterruptedWork else { return false }
+        let status = hydraGraphHeadLifecycle.workOutcome(reportStatus: .failed)
+        app?.finishHydraHead(threadID, status: status, summary: reason)
+        return true
     }
 
     // MARK: - Follow-up queue
@@ -1359,34 +1374,43 @@ final class ThreadRuntime {
     /// Starts a turn on `text`. `hydraHeads` marks the message as heads reporting back to
     /// their lead rather than the user's own words; `hydraBrief` marks it as the lead's
     /// brief to a head, shown as a pill rather than a plain bubble.
-    private func startTurn(text: String, attachments: [Attachment], hydraHeads: [Int]? = nil, hydraBrief: Bool = false) async {
+    private func startTurn(
+        text: String, attachments: [Attachment], hydraHeads: [Int]? = nil,
+        hydraBrief: Bool = false, hydraTimeoutReport: Bool = false
+    ) async {
         // A new turn must not race a provider-side archive. This wait occurs before
         // claiming the idle runtime, and the same session is restored before sending.
         await providerHistoryOperation?.value
         await ensureLoaded()
-        guard !historyWriteBlocked else { return }
+        guard !historyWriteBlocked else {
+            finishUnstartedGraphHead(hydraBrief: hydraBrief, hydraTimeoutReport: hydraTimeoutReport, reason: "The head's saved history is read-only.")
+            return
+        }
         guard phase == .idle, !isReverting else {
+            if finishUnstartedGraphHead(hydraBrief: hydraBrief, hydraTimeoutReport: hydraTimeoutReport, reason: "The head could not start its assigned turn.") { return }
             enqueueFollowUp(text: text, attachments: attachments)
             return
         }
-        guard let app, let initialThread = app.thread(threadID), let project = app.project(initialThread.projectID) else { return }
+        guard let app, let initialThread = app.thread(threadID), let project = app.project(initialThread.projectID) else {
+            finishUnstartedGraphHead(hydraBrief: hydraBrief, hydraTimeoutReport: hydraTimeoutReport, reason: "The head's project is unavailable.")
+            return
+        }
         if let head = initialThread.hydra, head.graphTaskID != nil {
             // The initiating task can be stopped while the runtime restores its history.
-            if hydraBrief, head.status != .running { return }
+            if hydraBrief || hydraTimeoutReport, head.status != .running { return }
             guard head.hasOwnCopy, initialThread.worktreePath != nil else {
-                if hydraBrief {
-                    app.finishHydraHead(threadID, status: .failed, summary: "The owned worktree is unavailable.")
-                } else {
+                if !finishUnstartedGraphHead(hydraBrief: hydraBrief, hydraTimeoutReport: hydraTimeoutReport, reason: "The owned worktree is unavailable.") {
                     appendHydraNote("This graph head needs its owned worktree. Start a new task to continue.")
                 }
                 return
             }
-            if !hydraBrief, head.status == .running, !headReportsNext {
+            if !hydraBrief, head.status == .running, !hydraTimeoutReport {
                 appendHydraNote("This graph head is still running. Send a follow-up once it has reported.")
                 return
             }
         }
         guard !initialThread.isArchived else {
+            if finishUnstartedGraphHead(hydraBrief: hydraBrief, hydraTimeoutReport: hydraTimeoutReport, reason: "The head was archived before its turn started.") { return }
             enqueueFollowUp(text: text, attachments: attachments)
             return
         }
@@ -1416,6 +1440,8 @@ final class ThreadRuntime {
         hydraCurrentTurnTouchedPaths = []
         // `hydraHeads == nil` marks a turn of the user's own: it starts the request's
         // delegation budget over. Turns carrying head reports or a refusal notice continue it.
+        if let stream = legacyDelegationStream { finishLegacyDelegationStream(for: stream.turnID) }
+        delegationParser = nil
         hydraBudget.beginTurn(userAuthored: hydraHeads == nil)
         // A finished head told more from the panel is at work again: its lead's team
         // counts it, and its next report goes out as a fresh one.
@@ -1423,6 +1449,10 @@ final class ThreadRuntime {
             app.updateHydraHead(threadID) {
                 $0.status = .running
                 $0.finishedAt = nil
+                if info.graphTaskID != nil {
+                    $0.canStop = true
+                    $0.batchID = nil
+                }
             }
         }
         if let info = initialThread.hydra, info.kind == .ensembyte {
@@ -3021,6 +3051,10 @@ final class ThreadRuntime {
             if status != .completed { dropDelegationBlock(for: turnID, status: status) }
             continues = drainFollowUps(after: status)
         }
+        if legacyDelegationStream?.turnID == turnID {
+            if status == .completed { finishLegacyDelegationStream(for: turnID) }
+            else { dropDelegationBlock(for: turnID, status: status) }
+        }
         // Reports that came in while this turn ran are heard whatever became of it. Only a
         // turn the user stopped is left alone, as their queued messages are: they are in
         // charge of the chat then, and the reports go out with their next word.
@@ -3034,10 +3068,14 @@ final class ThreadRuntime {
         if headBudgetSpent {
             headBudgetSpent = false
             if status == .interrupted, thread?.hydra?.kind == .ensembyte {
+                let isGraphHead = thread?.hydra?.graphTaskID != nil
+                if isGraphHead { hydraGraphHeadLifecycle.recordBudgetInterruption() }
                 headReportsNext = true
                 // This turn starts on its own (see autoStartedTurnToken).
                 autoStartedTurnToken &+= 1
-                Task { await ensureLoaded(); await startTurn(text: HydraBudget.finalNote, attachments: []) }
+                Task {
+                    await startTurn(text: HydraBudget.finalNote, attachments: [], hydraTimeoutReport: isGraphHead)
+                }
                 continues = true
             }
         }
@@ -3183,6 +3221,7 @@ final class ThreadRuntime {
     private func settleBatches() {
         for (batchID, batch) in hydraBatches where batch.pending.isEmpty
             && !hydraWaiting.contains(where: { $0.batchID == batchID })
+            && legacyDelegationStream?.batchID != batchID
             && !hydraGraphs.contains(where: { $0.id == batchID }) {
             hydraBatches[batchID] = nil
             hydraPendingReports += batch.reports.sorted { $0.headIndex < $1.headIndex }
@@ -3230,6 +3269,7 @@ final class ThreadRuntime {
 
     /// How many tasks one delegation block may send out. Well past what a lead writes in
     /// practice, and the pair's cap still decides how many run at a time.
+    private static let maxDelegatedTasks = 32
 
     /// What a reply's delegation block led to, for the end of the turn.
     private enum DelegationOutcome {
@@ -3244,13 +3284,20 @@ final class ThreadRuntime {
     /// A reply row of a turn that did not finish, holding a block: the block leaves it,
     /// and the timeline says the heads never went out.
     private func dropDelegationBlock(for turnID: UUID, status: TurnStatus) {
-        guard let entry = entries.last(where: { $0.turnID == turnID && $0.kind == .assistant && Self.holdsDelegationBlock($0) }),
+        let stream = takeLegacyDelegationStream(for: turnID)
+        guard let entry = stream.flatMap({ entryIndex[$0.entryID] })
+                ?? entries.last(where: { $0.turnID == turnID && $0.kind == .assistant && Self.holdsDelegationBlock($0) }),
               case .assistant(var message) = entry.item.content else { return }
         message.text = HydraPrompts.withoutDelegationBlock(message.text)
         if message.text.isEmpty { message.text = "Asked for heads." }
         entry.item.content = .assistant(message)
         saveRevision += 1
         scheduleSave()
+        if let stream {
+            settleBatches()
+            appendHydraNote("Hydra assigned \(stream.sent) head tasks before the turn \(status == .interrupted ? "was stopped" : "failed"). The rest of the block was dropped.")
+            return
+        }
         appendHydraNote("Hydra sent no heads: the turn \(status == .interrupted ? "was stopped" : "failed") before they could go out. Ask again to send them.")
         // The timeline note is for the UI; the lead hears it too, on its next turn.
         hydraBudget.noteDropped(HydraPrompts.interruptedBlockMessage(stopped: status == .interrupted))
@@ -3277,6 +3324,7 @@ final class ThreadRuntime {
         // writes a delegation block. The block leaves the reply and the lead hears the
         // work stays in the thread; `.none` so the caller starts no follow-up turn.
         if app.isSingleAgentMode(for: threadID) {
+            _ = takeLegacyDelegationStream(for: turnID)
             guard HydraPrompts.hasDelegationBlock(in: message.text) else { return .none }
             message.text = HydraPrompts.withoutDelegationBlock(message.text)
             if message.text.isEmpty { message.text = "No heads went out." }
@@ -3285,6 +3333,13 @@ final class ThreadRuntime {
             scheduleSave()
             appendHydraNote("No heads went out: this thread is in single-agent mode, so the lead does it itself.")
             return .none
+        }
+        if let stream = legacyDelegationStream, let streamedEntry = entryIndex[stream.entryID],
+           case .assistant(let streamedMessage) = streamedEntry.item.content {
+            scanLegacyDelegations(entryID: streamedEntry.id, turnID: turnID, text: streamedMessage.text)
+        }
+        if finishLegacyDelegationStream(for: turnID) {
+            return hydraBatches.isEmpty && hydraWaiting.isEmpty ? .none : .headsOut
         }
         guard let delegations = HydraPrompts.delegations(in: message.text) else {
             guard HydraPrompts.hasDelegationBlock(in: message.text) else { return .none }
@@ -3328,13 +3383,75 @@ final class ThreadRuntime {
                 hydraGraphs.append(graph)
             }
         } else {
-            hydraWaiting += delegations.map { (delegation: $0, batchID: batchID, queuedAt: queuedAt) }
+            let count = min(Self.maxDelegatedTasks, delegations.count)
+            hydraWaiting += delegations.prefix(count).map { (delegation: $0, batchID: batchID, queuedAt: queuedAt) }
+            noteLegacyDelegationsHeldBack(sent: count, total: delegations.count)
         }
         spawnWaitingHeads(launch: launch)
         holdSentDelegationBlock(entry.id)
         settleBatches()
         scheduleSave()
         return hydraBatches.isEmpty && hydraWaiting.isEmpty ? .none : .headsOut
+    }
+
+    private func scanLegacyDelegations(entryID: String, turnID: UUID, text: String, isDelta: Bool = false) {
+        guard let app, let thread, !thread.isArchived, let launch = app.hydraLaunch(for: thread),
+              !launch.solo, entryIndex[entryID]?.turnID == turnID else { return }
+        if let stream = legacyDelegationStream, stream.entryID != entryID || stream.turnID != turnID { return }
+
+        let parser: HydraDelegationStreamParser
+        if isDelta, let existing = delegationParser, existing.entryID == entryID, existing.turnID == turnID {
+            parser = existing
+        } else {
+            parser = HydraDelegationStreamParser(turnID: turnID, entryID: entryID)
+        }
+        parser.ingest(text)
+        delegationParser = parser
+
+        let sent = legacyDelegationStream?.sent ?? 0
+        let fresh = parser.delegations.dropFirst(sent).prefix(Self.maxDelegatedTasks - sent)
+        guard !fresh.isEmpty else { return }
+        let batchID: UUID
+        if let active = legacyDelegationStream {
+            batchID = active.batchID
+        } else {
+            guard hydraBudget.canDelegate else { return }
+            batchID = UUID()
+            hydraBatches[batchID] = HydraBatch(pending: [])
+            hydraBudget.chargeRound()
+        }
+        legacyDelegationStream = (turnID, entryID, batchID, sent + fresh.count)
+        let queuedAt = Date.now
+        hydraWaiting += fresh.map { (delegation: $0, batchID: batchID, queuedAt: queuedAt) }
+        spawnWaitingHeads(launch: launch)
+    }
+
+    private func takeLegacyDelegationStream(for turnID: UUID) -> (turnID: UUID, entryID: String, batchID: UUID, sent: Int)? {
+        if delegationParser?.turnID == turnID { delegationParser = nil }
+        guard let stream = legacyDelegationStream, stream.turnID == turnID else { return nil }
+        legacyDelegationStream = nil
+        return stream
+    }
+
+    @discardableResult
+    private func finishLegacyDelegationStream(for turnID: UUID) -> Bool {
+        guard let stream = takeLegacyDelegationStream(for: turnID) else { return false }
+        if let entry = entryIndex[stream.entryID], case .assistant(var message) = entry.item.content {
+            let total = HydraPrompts.streamedDelegations(in: message.text)?.delegations.count ?? stream.sent
+            noteLegacyDelegationsHeldBack(sent: stream.sent, total: total)
+            message.text = HydraPrompts.markingDelegationBlockSent(message.text)
+            entry.item.content = .assistant(message)
+            saveRevision += 1
+            holdSentDelegationBlock(entry.id)
+            scheduleSave()
+        }
+        settleBatches()
+        return true
+    }
+
+    private func noteLegacyDelegationsHeldBack(sent: Int, total: Int) {
+        guard total > sent else { return }
+        appendHydraNote("\(sent) of the \(total) tasks in this Hydra block were assigned. Ask again for the remaining tasks after the heads report.")
     }
 
     /// The delegation card keeps its place for `HydraPrompts.delegationSentHold` once the
@@ -3718,15 +3835,22 @@ final class ThreadRuntime {
         guard !deltas.isEmpty else { return }
         lastFlushAt = .now
         var heard = false
+        var streamedRows: [(id: String, delta: String)] = []
         for (id, delta) in deltas {
             // Appended in place (see `appendStreamed`): binding the payload out of the enum
             // copied the whole message on every flush.
             guard let entry = entryIndex[id], entry.item.content.appendStreamed(delta.text, kind: delta.kind) else { continue }
             saveRevision += 1
             if delta.kind != .plan { heard = true }
+            if delta.kind == .message, entry.kind == .assistant { streamedRows.append((id, delta.text)) }
         }
         // Once per flush, not per word: a head still talking is a head still at work.
         if heard { noteHydraHeadEvent() }
+        if let turnID = currentTurnID {
+            for row in streamedRows {
+                scanLegacyDelegations(entryID: row.id, turnID: turnID, text: row.delta, isDelta: true)
+            }
+        }
         if scheduleSave { self.scheduleSave() }
     }
 
@@ -3746,6 +3870,7 @@ final class ThreadRuntime {
         } else {
             entry.item.content = .assistant(message)
             saveRevision += 1
+            if let turnID = currentTurnID { scanLegacyDelegations(entryID: id, turnID: turnID, text: message.text) }
         }
         scheduleSave()
     }
