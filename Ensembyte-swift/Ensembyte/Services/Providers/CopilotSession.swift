@@ -44,7 +44,6 @@ final class CopilotSession: ProviderSession {
     /// The stop() teardown, tracked so the connection dying on its own (handleClose) or the
     /// session going away (deinit) can cancel them; neither may outlive the session.
     nonisolated(unsafe) private var shutdownTask: Task<Void, Never>?
-    nonisolated(unsafe) private var closeBackstopTask: Task<Void, Never>?
     private var sessionID: String?
     private var runtimeMode: RuntimeMode
     private var interactionMode: InteractionMode = .build
@@ -314,47 +313,26 @@ final class CopilotSession: ProviderSession {
         onEvent?(.requestResolved(id: requestID))
     }
 
+    func stopAndWait(timeout: TimeInterval) async {
+        let connection = connection
+        stop()
+        let forcedWait = min(0.5, max(0, timeout) / 2)
+        await connection?.waitForProcessExit(timeout: timeout - forcedWait)
+        await connection?.closeAndWait(timeout: forcedWait)
+    }
+
     func stop() {
         mcpAccess.close()
         isStopping = true
-        guard let connection, !connection.isClosed else { cancelShutdown(); return }
-        // A shutdown lets the CLI flush the session's event log; the close after it is the backstop.
-        shutdownTask = Task { [weak self] in
-            await self?.awaitShutdown(connection)
-            connection.close()
-        }
-        closeBackstopTask = Task { [weak self] in
-            _ = try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled else { return }
-            connection.close()
-            self?.cancelShutdown()
+        guard shutdownTask == nil, let connection else { return }
+        shutdownTask = Task {
+            await connection.closeGracefully(method: "runtime.shutdown", timeout: .seconds(1))
         }
     }
 
-    /// Asks the CLI to shut down, racing the reply against a two-second cap so a
-    /// wedged request can't hold up the close backstop.
-    private func awaitShutdown(_ connection: JSONRPCConnection) async {
-        let requestTask = Task { @MainActor in
-            _ = try? await connection.request("runtime.shutdown")
-        }
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { await requestTask.value }
-            group.addTask { try? await Task.sleep(for: .seconds(2)) }
-            // Whichever finishes first (the reply or the cap) ends the wait; the
-            // other is abandoned so a hanging request cannot outlive the session.
-            _ = await group.next()
-            group.cancelAll()
-        }
-        requestTask.cancel()
-    }
-
-    /// Cancels the stop() teardown, called when the connection dies on its own or the session
-    /// goes away so neither task strong-captures the connection outliving it.
     nonisolated private func cancelShutdown() {
         shutdownTask?.cancel()
-        closeBackstopTask?.cancel()
         shutdownTask = nil
-        closeBackstopTask = nil
     }
 
     deinit {
@@ -530,12 +508,16 @@ final class CopilotSession: ProviderSession {
         let connection = JSONRPCConnection(process: process, sendsVersion: true)
         configure(connection)
         try connection.start()
-        let pong = try await connection.request("ping", ["message": "ensembyte-code"])
-        guard pong["protocolVersion"]?.int != nil else {
+        do {
+            let pong = try await connection.request("ping", ["message": "ensembyte-code"])
+            guard pong["protocolVersion"]?.int != nil else {
+                throw ProviderError.failed("This `copilot` does not speak the SDK protocol. Update it with `copilot update`.")
+            }
+            return connection
+        } catch {
             connection.close()
-            throw ProviderError.failed("This `copilot` does not speak the SDK protocol. Update it with `copilot update`.")
+            throw error
         }
-        return connection
     }
 
     // MARK: - Notifications

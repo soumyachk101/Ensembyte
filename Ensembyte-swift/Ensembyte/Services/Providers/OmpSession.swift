@@ -393,6 +393,12 @@ final class OmpSession: ProviderSession {
         isRenaming = false
     }
 
+    func stopAndWait(timeout: TimeInterval) async {
+        let process = process
+        stop()
+        await process?.terminateAndWait(timeout: timeout)
+    }
+
     func stop() {
         mcpAccess.close()
         stopped = true

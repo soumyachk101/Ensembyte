@@ -12,6 +12,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - JSONValueTests.swift tests JSON parsing, conversion, and display.
 - MCPProxyPolicyTests.swift checks session-scoped route authorization, revocation, expiry, and credential redirects.
 - MCPOAuthTests.swift tests OAuth token refresh decisions.
+- ProviderProcessLifecycleTests.swift exercises RPC deadlines, framing, shared stream backpressure, and child shutdown.
 - ReleaseManifestTests.swift tests Ed25519 trust, release binding, file verification, download isolation, and redirect policy with synthetic data.
 - ReleaseRollbackTests.swift exercises install failure rollback and cleanup in a temporary directory.
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.

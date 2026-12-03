@@ -184,6 +184,12 @@ final class AntigravitySession: ProviderSession {
     func resolveApproval(_ requestID: String, optionID: String) {}
     func answerQuestion(_ requestID: String, answers: [String: [String]]) {}
 
+    func stopAndWait(timeout: TimeInterval) async {
+        let process = process
+        stop()
+        await process?.terminateAndWait(timeout: timeout)
+    }
+
     func stop() {
         mcpAccess.close()
         isStopping = true

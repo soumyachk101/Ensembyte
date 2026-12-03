@@ -258,6 +258,12 @@ final class CommandCodeSession: ProviderSession {
 
     func answerQuestion(_ requestID: String, answers: [String: [String]]) {}
 
+    func stopAndWait(timeout: TimeInterval) async {
+        let process = process
+        stop()
+        await process?.terminateAndWait(timeout: timeout)
+    }
+
     func stop() {
         mcpAccess.close()
         stopped = true
