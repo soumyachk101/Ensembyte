@@ -1,62 +1,85 @@
+/**
+ * [INPUT]: Uses WorkspaceFileAccess for authorization and Shell for bounded text matching.
+ * [OUTPUT]: Reads, writes, edits, lists, and searches workspace files on behalf of native providers.
+ * [POS]: File tool boundary for OpenAICompatibleSession. The session obtains external approvals.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 struct NativeFileTools: Sendable {
     let workingDirectory: String
+    private let access: WorkspaceFileAccess
 
     private static let readLimit = 1_000_000
+    private static let textLimit = 60_000
+    private static let listLimit = 300
+    private static let searchInputLimit = 4_000_000
+    private static let searchOutputLimit = 64_000
+    private static let searchResultLimit = 120
+    private static let searchPatternLimit = 1_024
     private static let mutations = Mutations()
+    private static let skippedDirectories: Set<String> = [".git", "node_modules", ".build", "build", "dist", "DerivedData", "Pods", "target", ".venv", "venv"]
 
     private actor Mutations {
         func run(_ operation: @Sendable () throws -> Void) rethrows {
             try operation()
         }
     }
-    private static let skippedDirectories: Set<String> = [".git", "node_modules", ".build", "build", "dist", "DerivedData", "Pods", "target", ".venv", "venv"]
 
-    /// The absolute URL a model-supplied path refers to, refused when it leaves the
-    /// project. Module-visible because `search_text` needs the same answer: it hands its
-    /// path to grep instead of to a method on this type.
-    func resolveURL(_ path: String) throws -> URL {
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw ProviderError.failed("A file path is required.") }
-        let root = URL(fileURLWithPath: workingDirectory).standardizedFileURL
-        let candidate: URL = trimmed.hasPrefix("/") || trimmed.hasPrefix("~")
-            ? URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath)
-            : root.appendingPathComponent(trimmed)
-        let standardized = candidate.standardizedFileURL
-        guard standardized.path == root.path || standardized.path.hasPrefix(root.path + "/") else {
-            throw ProviderError.failed("That path is outside the project. Stay inside \(workingDirectory).")
+    private struct SearchSource {
+        let relativePath: String
+        let firstLine: Int
+        let lineCount: Int
+    }
+
+    init(workingDirectory: String) {
+        self.workingDirectory = workingDirectory
+        access = WorkspaceFileAccess(root: workingDirectory)
+    }
+
+    func resolveURL(_ path: String, operation: WorkspaceFileAccess.Operation = .read) throws -> URL {
+        try access.authorize(path, operation: operation)
+    }
+
+    func prepareExternalGrant(_ path: String, operation: WorkspaceFileAccess.Operation) throws -> WorkspaceFileAccess.Grant {
+        try access.prepareExternalGrant(path, operation: operation)
+    }
+
+    func isReplacement(_ path: String) throws -> Bool {
+        do {
+            _ = try resolveURL(path)
+            return true
+        } catch WorkspaceFileAccess.Failure.missing {
+            return false
         }
-        return standardized
+    }
+
+    func searchOperation(_ path: String) throws -> WorkspaceFileAccess.Operation {
+        if path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .list }
+        do {
+            _ = try resolveURL(path, operation: .list)
+            return .list
+        } catch WorkspaceFileAccess.Failure.outsideWorkspace {
+            // An external search approval applies to one file only.
+            return .read
+        } catch WorkspaceFileAccess.Failure.restricted {
+            _ = try resolveURL(path, operation: .read)
+            return .read
+        }
     }
 
     func displayPath(_ path: String) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return workingDirectory }
-        if trimmed.hasPrefix(workingDirectory) { return ToolTitles.relativePath(trimmed, to: workingDirectory) }
+        if trimmed.isEmpty { return "." }
+        if trimmed.hasPrefix(workingDirectory + "/") { return String(trimmed.dropFirst(workingDirectory.count + 1)) }
+        if trimmed.hasPrefix("/") { return (trimmed as NSString).lastPathComponent }
         return trimmed
     }
 
-    @concurrent func readFile(_ path: String, startLine: Int? = nil, lineCount: Int? = nil) async throws -> String {
-        try Task.checkCancellation()
-        let url = try resolveURL(path)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw ProviderError.failed("No such file: \(displayPath(path)).")
-        }
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var data = Data()
-        while data.count <= Self.readLimit {
-            try Task.checkCancellation()
-            let count = min(65_536, Self.readLimit + 1 - data.count)
-            guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else { break }
-            data.append(chunk)
-        }
-        try Task.checkCancellation()
-        guard data.count <= Self.readLimit else {
-            let byteCount = try handle.seekToEnd()
-            throw ProviderError.failed("That file is too large to read (\(byteCount) bytes).")
-        }
+    @concurrent func readFile(
+        _ path: String, startLine: Int? = nil, lineCount: Int? = nil, grant: WorkspaceFileAccess.Grant? = nil
+    ) async throws -> String {
+        let data = try access.read(path, maxBytes: Self.readLimit, grant: grant)
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             throw ProviderError.failed("That file is not readable as text.")
         }
@@ -67,94 +90,135 @@ struct NativeFileTools: Sendable {
             let count = max(1, lineCount ?? 200)
             let last = first - 1 + min(count, lines.count - first + 1)
             let slice = lines[(first - 1)..<last].joined(separator: "\n")
-            return "(lines \(first)-\(last) of \(lines.count))\n" + slice
+            return "(lines \(first)-\(last) of \(lines.count))\n" + Self.boundedText(slice)
         }
-        // Bytes bound characters, so a file under the limit skips the grapheme count.
-        guard text.utf8.count > 60_000 else { return text }
-        let characterCount = text.count
-        if characterCount > 60_000 { return String(text.prefix(60_000)) + "\n…(truncated, \(characterCount) chars total; read the rest with start_line and line_count)" }
+        return Self.boundedText(text)
+    }
+
+    private static func boundedText(_ text: String) -> String {
+        guard text.utf8.count > textLimit else { return text }
+        let characters = text.count
+        if characters > textLimit {
+            return String(text.prefix(textLimit)) + "\n…(truncated, \(characters) chars total; read the rest with start_line and line_count)"
+        }
         return text
     }
 
-    @concurrent func writeFile(path: String, content: String) async throws {
+    @concurrent func writeFile(
+        path: String, content: String, grant: WorkspaceFileAccess.Grant? = nil, replaceExisting: Bool = true
+    ) async throws {
         try Task.checkCancellation()
+        guard content.utf8.count <= Self.readLimit else { throw WorkspaceFileAccess.Failure.tooLarge }
         try await Self.mutations.run {
             try Task.checkCancellation()
-            let url = try resolveURL(path)
-            guard let data = content.data(using: .utf8) else { throw ProviderError.failed("Could not encode that content.") }
-            try Task.checkCancellation()
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Task.checkCancellation()
-            try data.write(to: url, options: .atomic)
+            try access.write(path, data: Data(content.utf8), maxBytes: Self.readLimit, createParents: true,
+                             grant: grant, replaceExisting: replaceExisting)
         }
     }
 
-    @concurrent func editFile(path: String, old: String, new: String) async throws {
+    @concurrent func editFile(path: String, old: String, new: String, grant: WorkspaceFileAccess.Grant? = nil) async throws {
         try Task.checkCancellation()
         try await Self.mutations.run {
             try Task.checkCancellation()
             guard !old.isEmpty else { throw ProviderError.failed("old_string must not be empty. Read the file first, then edit an exact block.") }
-            let url = try resolveURL(path)
-            let current = try String(contentsOf: url, encoding: .utf8) as NSString
+            let snapshot = try access.readForEdit(path, maxBytes: Self.readLimit, grant: grant)
+            guard let text = String(data: snapshot.data, encoding: .utf8) else {
+                throw ProviderError.failed("That file is not readable as UTF-8 text.")
+            }
+            let current = text as NSString
             var remaining = NSRange(location: 0, length: current.length)
             var firstMatch = NSRange(location: NSNotFound, length: 0)
             var occurrences = 0
             while remaining.length > 0 {
                 try Task.checkCancellation()
-                let match = current.range(of: old, options: [], range: remaining)
+                let match = current.range(of: old, options: .literal, range: remaining)
                 guard match.location != NSNotFound else { break }
                 if occurrences == 0 { firstMatch = match }
                 occurrences += 1
                 remaining.location = NSMaxRange(match)
                 remaining.length = current.length - remaining.location
             }
-            try Task.checkCancellation()
             guard occurrences == 1 else {
-                if occurrences == 0 { throw ProviderError.failed("That exact text was not found in \(displayPath(path)). Read the file and copy it exactly.") }
-                throw ProviderError.failed("That text appears \(occurrences) times in \(displayPath(path)). Include more context so it matches once.")
+                if occurrences == 0 { throw ProviderError.failed("That exact text was not found. Read the file and copy it exactly.") }
+                throw ProviderError.failed("That text appears \(occurrences) times. Include more context so it matches once.")
             }
+            guard new.utf8.count <= Self.readLimit else { throw WorkspaceFileAccess.Failure.tooLarge }
             let replacement = current.replacingCharacters(in: firstMatch, with: new)
             try Task.checkCancellation()
-            try replacement.write(to: url, atomically: true, encoding: .utf8)
+            try access.write(path, data: Data(replacement.utf8), maxBytes: Self.readLimit,
+                             expecting: snapshot.revision, grant: grant)
         }
     }
 
-    @concurrent func listFiles(_ path: String, recursive: Bool) async throws -> String {
-        try Task.checkCancellation()
-        let base: URL = path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? URL(fileURLWithPath: workingDirectory)
-            : try resolveURL(path)
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: base.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            throw ProviderError.failed("No such directory: \(displayPath(path.isEmpty ? workingDirectory : path)).")
+    @concurrent func listFiles(_ path: String, recursive: Bool, grant: WorkspaceFileAccess.Grant? = nil) async throws -> String {
+        let items = try access.entries(path, recursive: recursive, limit: Self.listLimit + 1,
+                                       skipping: Self.skippedDirectories, includeHidden: !recursive,
+                                       includeDirectories: !recursive, grant: grant)
+        if items.isEmpty { return "(empty)" }
+        let listed = items.prefix(Self.listLimit).sorted { $0.relativePath < $1.relativePath }
+            .map { $0.relativePath + ($0.isDirectory ? "/" : "") }
+        let result = listed.joined(separator: "\n")
+        return items.count > Self.listLimit ? result + "\n…(truncated)" : result
+    }
+
+    /// Grep receives authorized text over stdin and never opens workspace paths.
+    @concurrent func searchText(
+        pattern: String, path: String, regex: Bool, operation: WorkspaceFileAccess.Operation,
+        grant: WorkspaceFileAccess.Grant? = nil
+    ) async throws -> String {
+        let pattern = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pattern.isEmpty, !pattern.contains("\0"), pattern.utf8.count <= Self.searchPatternLimit else {
+            throw ProviderError.failed("A bounded, nonempty search pattern is required.")
         }
-        var results: [String] = []
-        results.reserveCapacity(301)
-        if recursive {
-            guard let enumerator = FileManager.default.enumerator(at: base, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
-                return "(empty)"
-            }
-            while let url = enumerator.nextObject() as? URL {
-                try Task.checkCancellation()
-                if Self.skippedDirectories.contains(url.lastPathComponent) { enumerator.skipDescendants(); continue }
-                if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true { continue }
-                results.append(ToolTitles.relativePath(url.path, to: workingDirectory))
-                if results.count >= 300 { results.append("…(truncated)"); break }
-            }
+        let targets: [String]
+        if operation == .list {
+            targets = try access.entries(path, recursive: true, limit: Self.listLimit + 1,
+                                         skipping: Self.skippedDirectories, includeHidden: false,
+                                         includeDirectories: false).map(\.relativePath)
         } else {
-            let items = (try? FileManager.default.contentsOfDirectory(atPath: base.path)) ?? []
-            try Task.checkCancellation()
-            for item in items.sorted() {
-                try Task.checkCancellation()
-                guard !Self.skippedDirectories.contains(item), !item.hasPrefix(".DS_Store") else { continue }
-                var isDir: ObjCBool = false
-                let full = base.appendingPathComponent(item).path
-                FileManager.default.fileExists(atPath: full, isDirectory: &isDir)
-                results.append(ToolTitles.relativePath(full, to: workingDirectory) + (isDir.boolValue ? "/" : ""))
-                if results.count >= 300 { results.append("…(truncated)"); break }
-            }
+            targets = [path]
         }
-        try Task.checkCancellation()
-        return results.isEmpty ? "(empty)" : results.joined(separator: "\n")
+        var incomplete = targets.count > Self.listLimit
+        var input = Data()
+        var nextLine = 1
+        var sources: [SearchSource] = []
+        for target in targets.prefix(Self.listLimit) {
+            try Task.checkCancellation()
+            let budget = min(Self.readLimit, Self.searchInputLimit - input.count)
+            if budget == 0 { incomplete = true; break }
+            let data: Data
+            do {
+                data = try access.read(target, maxBytes: budget, grant: grant)
+            } catch is WorkspaceFileAccess.Failure where operation == .list {
+                incomplete = true
+                continue
+            }
+            guard !data.isEmpty, !data.contains(0) else { continue }
+            let needsTerminator = data.last != 0x0A
+            if needsTerminator, data.count == Self.searchInputLimit - input.count { incomplete = true; break }
+            let lineCount = data.reduce(0) { $1 == 0x0A ? $0 + 1 : $0 } + (needsTerminator ? 1 : 0)
+            sources.append(SearchSource(relativePath: displayPath(target), firstLine: nextLine, lineCount: lineCount))
+            nextLine += lineCount
+            input.append(data)
+            if needsTerminator { input.append(0x0A) }
+        }
+        if input.isEmpty { return incomplete ? "(no matches in the files searched; search was bounded)" : "(no matches)" }
+        let grep = URL(fileURLWithPath: "/usr/bin/grep")
+        let args = ["-n", "-I", regex ? "-E" : "-F", "--", pattern]
+        let result = try await Shell.run(grep, args, environment: ["LC_ALL": "C"], input: input,
+                                         timeout: 30, outputLimit: Self.searchOutputLimit)
+        guard result.status == 0 || result.status == 1 else { throw ProviderError.failed("Text search failed.") }
+        let lines = result.output.split(separator: "\n")
+        let matches = lines.prefix(Self.searchResultLimit).compactMap { line -> String? in
+            guard let separator = line.firstIndex(of: ":"), let number = Int(line[..<separator]),
+                  let source = sources.last(where: { $0.firstLine <= number }), number < source.firstLine + source.lineCount else {
+                return nil
+            }
+            let fileLine = number - source.firstLine + 1
+            return "\(source.relativePath):\(fileLine):\(line[line.index(after: separator)...])"
+        }
+        let heading = matches.isEmpty ? "(no matches)" : matches.joined(separator: "\n")
+        let clipped = incomplete || result.stdout.count >= Self.searchOutputLimit || lines.count > Self.searchResultLimit
+        return clipped ? heading + "\n…(search results limited)" : heading
     }
 }

@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses Core workspace authorization for directory listing and bounded text reads.
+ * [OUTPUT]: Supplies file nodes and UTF-8 previews for the selected workspace.
+ * [POS]: The IDE tree and preview I/O boundary.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// One entry of the IDE pane's file tree: a file or directory as it sits in a
@@ -33,56 +39,26 @@ enum IDEFileTree {
     /// The direct children of `directory`, directories first, then alphabetical
     /// case-insensitive, capped at `entryCap` entries. Nil when the directory
     /// cannot be listed.
-    static func children(of directory: String) -> [IDEFileNode]? {
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
+    static func children(of directory: String, workspace: String) -> [IDEFileNode]? {
+        guard let entries = try? WorkspaceFileAccess(root: workspace).entries(directory, limit: entryCap) else {
             return nil
         }
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory) else {
-            return nil
-        }
-        var result: [IDEFileNode] = []
-        for name in names {
-            guard !isIgnored(name), !name.hasPrefix(".") else { continue }
-            let path = (directory as NSString).appendingPathComponent(name)
-            var childIsDirectory: ObjCBool = false
-            let isDir = FileManager.default.fileExists(atPath: path, isDirectory: &childIsDirectory)
-                ? childIsDirectory.boolValue : false
-            result.append(IDEFileNode(
-                id: path,
-                name: name,
-                relativePath: name,
-                isDirectory: isDir
-            ))
-        }
-        result.sort { a, b in
+        return entries.compactMap { entry -> IDEFileNode? in
+            let name = (entry.relativePath as NSString).lastPathComponent
+            guard !isIgnored(name), !name.hasPrefix(".") else { return nil }
+            let path = (workspace as NSString).appendingPathComponent(entry.relativePath)
+            return IDEFileNode(id: path, name: name, relativePath: name, isDirectory: entry.isDirectory)
+        }.sorted { a, b in
             if a.isDirectory != b.isDirectory { return a.isDirectory }
             return a.name.compare(b.name, options: [.caseInsensitive]) == .orderedAscending
         }
-        return Array(result.prefix(entryCap))
     }
 
-    /// The file at `path` as strict UTF-8 text, or nil when it is not something the
-    /// pane can show: a directory, a binary, or more than `limit` bytes.
-    static func readText(at path: String, limit: Int = 512_000) -> String? {
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
-              !isDirectory.boolValue,
-              let attributes = try? FileManager.default.attributesOfItem(atPath: path),
-              let size = attributes[.size] as? Int,
-              0 <= size,
-              size <= limit else {
+    /// The file at path as strict UTF-8 within the selected workspace.
+    static func readText(at path: String, workspace: String, limit: Int = 512_000) -> String? {
+        guard let data = try? WorkspaceFileAccess(root: workspace).read(path, maxBytes: limit) else {
             return nil
         }
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
-            return nil
-        }
-        if data.prefix(8 * 1024).contains(0) {
-            return nil
-        }
-        // Strict: `String(data:encoding:)` answers nil when the bytes are not
-        // valid UTF-8, unlike `String(decoding:)`, which substitutes.
-        return String(data: data, encoding: .utf8)
+        return IDEFileIO.decodeText(data)
     }
 }

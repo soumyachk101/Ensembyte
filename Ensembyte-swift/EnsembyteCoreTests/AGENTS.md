@@ -14,6 +14,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ReorderLayoutTests.swift tests index changes during reordering.
 - StdioFramerTests.swift tests line and length-prefixed framing, limits, and reset.
 - ThreadContinuationTests.swift tests transcript selection, attachment retention, and continuation prompt limits.
+- WorkspaceFileBoundaryTests.swift tests native and IDE workspace access, redacted denials, and bounded file reads and edits.
 - ZaiResetConfirmTests.swift tests usage reset confirmation from allowance windows.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md
