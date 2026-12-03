@@ -26,6 +26,8 @@ import Foundation
 /// turns need a GitHub account with Copilot access.
 @MainActor
 final class CopilotSession: ProviderSession {
+    private let mcpAccess = MCPSessionAccess()
+
     var onEvent: ((ProviderEvent) -> Void)?
 
     private enum PendingRequest {
@@ -50,6 +52,7 @@ final class CopilotSession: ProviderSession {
     private var model: String?
     private var effort: String?
     private var pendingRequests: [String: PendingRequest] = [:]
+    private var settledEvents = ProviderEventWindow()
     private var turnActive = false
     private var turnError: String?
     private var interruptRequested = false
@@ -96,7 +99,8 @@ final class CopilotSession: ProviderSession {
         let connection = try await Self.connect(
             executable: executable,
             directory: configuration.workingDirectory,
-            environment: configuration.environment
+            environment: configuration.environment,
+            mcpAccess: mcpAccess
         ) { [weak self] connection in
             connection.onNotification = { self?.handleNotification($0, $1) }
             connection.onRequest = { self?.handleRequest($0, $1, $2) }
@@ -318,6 +322,7 @@ final class CopilotSession: ProviderSession {
     }
 
     func stop() {
+        mcpAccess.close()
         isStopping = true
         guard shutdownTask == nil, let connection else { return }
         shutdownTask = Task {
@@ -486,12 +491,13 @@ final class CopilotSession: ProviderSession {
         executable: URL,
         directory: URL,
         environment: [String: String],
+        mcpAccess: MCPSessionAccess? = nil,
         configure: (JSONRPCConnection) -> Void
     ) async throws -> JSONRPCConnection {
         var arguments = ["--headless", "--stdio", "--no-auto-update", "--log-level", "error"]
         // Connected servers from Settings are the only MCP servers the session sees;
         // the user's own are switched off for this session by name, their file untouched.
-        arguments += MCPSessionOverrides.copilotArguments()
+        if let mcpAccess { arguments += MCPSessionOverrides.copilotArguments(for: mcpAccess) }
         let process = StdioProcess(
             executable: executable,
             arguments: arguments,
@@ -644,6 +650,7 @@ final class CopilotSession: ProviderSession {
                 onEvent?(.notice(Notice(level: .warning, message: error)))
             }
         case "session.idle":
+            if let id = event["id"]?.string, !settledEvents.insert(id) { return }
             finishTurn(aborted: data["aborted"]?.bool == true)
         case "session.shutdown":
             if let reason = data["errorReason"]?.string, data["shutdownType"]?.string == "error" {

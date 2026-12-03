@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses enabled connection settings, Keychain values and the resolved server catalog.
+ * [OUTPUT]: Registers guarded remote routes and publishes in-memory launch definitions.
+ * [POS]: Owns MCP connection settings and creates short-lived credentials for probes.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 import Observation
 
@@ -284,8 +290,8 @@ final class MCPStore {
         let servers = enabledServers
         // The proxy's routes follow the enabled list: one per signed-in server.
         MCPProxy.shared.replaceAll(servers.compactMap { server in
-            guard let remote = server.oauthUpstream else { return nil }
-            return (serverID: server.id, upstream: remote, headers: [:], usesOAuth: true)
+            guard let remote = MCPSessionAccess.upstream(server) else { return nil }
+            return (serverID: server.id, upstream: remote, headers: server.headers, usesOAuth: server.oauthUpstream != nil)
         })
         MCPProviderConfig.writeAll(servers)
         MCPExternalSync.sync(servers)
@@ -313,13 +319,19 @@ final class MCPStore {
         // A server that signs in: the browser flow first (Ensembyte's own, with its
         // branded page), then its route on the proxy, and only then the probe, which
         // goes through that route like every provider will.
-        if let remote = resolved.oauthUpstream {
-            if !MCPOAuth.isSignedIn(serverID: entry.id) {
+        let access = MCPSessionAccess()
+        defer { access.close() }
+        if let remote = MCPSessionAccess.upstream(resolved) {
+            if resolved.oauthUpstream != nil, !MCPOAuth.isSignedIn(serverID: entry.id) {
                 try await MCPOAuth.signIn(serverID: entry.id, serverName: entry.name, url: remote)
             }
-            MCPProxy.shared.register(serverID: entry.id, upstream: remote, headers: [:], usesOAuth: true)
+            MCPProxy.shared.register(serverID: entry.id, upstream: remote, headers: resolved.headers,
+                                     usesOAuth: resolved.oauthUpstream != nil)
         }
-        return try await MCPProbe.probe(resolved)
+        guard let scoped = access.servers([resolved]).first else {
+            throw MCPProbeError.malformed("The server requires a valid HTTPS endpoint and an available session.")
+        }
+        return try await MCPProbe.probe(scoped)
     }
 
     private func startProbe(_ entry: MCPCatalogEntry) {

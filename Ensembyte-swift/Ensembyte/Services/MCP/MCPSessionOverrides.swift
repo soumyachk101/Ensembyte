@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses scoped MCP definitions and local provider settings.
+ * [OUTPUT]: Supplies Copilot config file arguments and OpenCode environment overrides.
+ * [POS]: Adapts launch inputs without putting secret values in arguments.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 enum MCPSessionOverrides {
@@ -11,15 +17,11 @@ enum MCPSessionOverrides {
         return servers.keys.sorted()
     }
 
-    static func copilotArguments() -> [String] {
-        guard let json = MCPProviderConfig.copilotConfigJSON() else { return [] }
-        var ids = Set<String>()
-        if let data = json.data(using: .utf8),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let servers = root["mcpServers"] as? [String: Any] {
-            ids = Set(servers.keys)
-        }
-        var arguments = ["--additional-mcp-config", json]
+    static func copilotArguments(for access: MCPSessionAccess) -> [String] {
+        let servers = MCPProviderConfig.servers(for: access)
+        guard let path = MCPProviderConfig.copilotConfigPath(for: access, servers: servers) else { return [] }
+        let ids = Set(servers.map(\.id))
+        var arguments = ["--additional-mcp-config", "@" + path]
         for name in copilotUserServerNames() where !ids.contains(name) {
             arguments += ["--disable-mcp-server", name]
         }
@@ -29,11 +31,10 @@ enum MCPSessionOverrides {
         return arguments
     }
 
-    static func opencodeEnvironment() -> [String: String] {
-        guard let data = try? Data(contentsOf: MCPPaths.claudeConfigURL),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let servers = root["mcpServers"] as? [String: Any], !servers.isEmpty
-        else { return [:] }
+    static func opencodeEnvironment(for access: MCPSessionAccess) -> [String: String] {
+        let config = MCPProviderConfig.claude(MCPProviderConfig.servers(for: access))
+        guard let root = try? JSONSerialization.jsonObject(with: config.data()) as? [String: Any],
+              let servers = root["mcpServers"] as? [String: Any], !servers.isEmpty else { return [:] }
         var mcp: [String: Any] = [:]
         for (id, value) in servers {
             guard let entry = value as? [String: Any] else { continue }
