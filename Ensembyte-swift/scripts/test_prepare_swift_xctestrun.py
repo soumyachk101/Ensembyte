@@ -1,0 +1,86 @@
+"""[INPUT]: Uses generated plist fixtures and the XCTest plan preparation CLI.
+[OUTPUT]: Tests isolation, supported plan layouts, and invalid input handling.
+[POS]: Verifies the native Swift test runner without launching the app.
+[PROTOCOL]: Update this header on change, then check AGENTS.md
+"""
+
+import plistlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+SCRIPT = Path(__file__).with_name("prepare_swift_xctestrun.py")
+
+
+class TestXCTestEnvironment(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.source = self.root / "CoreTests.xctestrun"
+        self.output = self.root / "CoreTests-Isolated.xctestrun"
+        self.home = self.root / "session home"
+
+    def prepare(self, plan):
+        self.source.write_bytes(plistlib.dumps(plan))
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.source), str(self.output), str(self.home)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def check_target(self, target):
+        env = target["EnvironmentVariables"]
+        self.assertEqual(env["HOME"], str(self.home))
+        self.assertEqual(env["CFFIXED_USER_HOME"], str(self.home))
+        self.assertEqual(env["ZDOTDIR"], str(self.home))
+        self.assertEqual(env["XDG_CONFIG_HOME"], str(self.home / ".config"))
+        self.assertEqual(env["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin")
+        self.assertEqual(env["ENSEMBYTE_UNIT_TEST_HOST"], "1")
+        self.assertEqual(env["FIXTURE"], "preserved")
+        self.assertEqual(target["TestHostPath"], "__TESTROOT__/Ensembyte Dev.app")
+
+    def fixture_target(self):
+        return {
+            "TestHostPath": "__TESTROOT__/Ensembyte Dev.app",
+            "EnvironmentVariables": {"FIXTURE": "preserved", "HOME": "/original"},
+        }
+
+    def test_isolates_legacy_plan(self):
+        before = {"__xctestrun_metadata__": {"FormatVersion": 1}, "EnsembyteCoreTests": self.fixture_target()}
+        self.assertEqual(self.prepare(before).returncode, 0)
+        self.check_target(plistlib.loads(self.output.read_bytes())["EnsembyteCoreTests"])
+        self.assertEqual(plistlib.loads(self.source.read_bytes()), before)
+        self.assertEqual(self.home.stat().st_mode & 0o777, 0o700)
+
+    def test_isolates_all_test_configurations(self):
+        before = {
+            "__xctestrun_metadata__": {"FormatVersion": 2},
+            "TestConfigurations": [
+                {"Name": name, "TestTargets": [self.fixture_target()]}
+                for name in ("Debug", "Regression")
+            ],
+        }
+        self.assertEqual(self.prepare(before).returncode, 0)
+        for config in plistlib.loads(self.output.read_bytes())["TestConfigurations"]:
+            self.check_target(config["TestTargets"][0])
+
+    def test_rejects_plans_without_test_targets(self):
+        result = self.prepare({"__xctestrun_metadata__": {"FormatVersion": 2}, "TestConfigurations": []})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+        self.assertIn("no test targets", result.stderr)
+
+    def test_preserves_existing_output(self):
+        self.output.write_bytes(b"previous test plan")
+        result = self.prepare({"EnsembyteCoreTests": self.fixture_target()})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.output.read_bytes(), b"previous test plan")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses provider configuration, permission events, Shell, and NativeFileTools.
+ * [OUTPUT]: Streams OpenAI-compatible sessions and dispatches approved native tools.
+ * [POS]: Owns provider tool approval. NativeFileTools enforces filesystem scope and redacts denials.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// One agent implementation for every OpenAI-compatible native provider
@@ -920,11 +926,13 @@ class OpenAICompatibleSession: ProviderSession {
             let path = args["path"]?.string ?? ""
             let call = ToolCall(kind: .read, title: fileTools.displayPath(path))
             onEvent?(.toolStarted(id: callID, call: call))
-            guard await approveIfNeeded(kind: .read, title: "Read \(fileTools.displayPath(path))", detail: path, toolItemID: nil) else {
-                return declined(callID)
-            }
             do {
-                let text = try await fileTools.readFile(path, startLine: args["start_line"]?.int, lineCount: args["line_count"]?.int)
+                guard let permission = try await approveFileTool(path: path, operation: .read, kind: .read,
+                                                                title: "Read \(fileTools.displayPath(path))") else {
+                    return declined(callID)
+                }
+                let text = try await fileTools.readFile(path, startLine: args["start_line"]?.int,
+                                                        lineCount: args["line_count"]?.int, grant: permission.grant)
                 guard !Task.isCancelled, !interrupted else { return "Stopped." }
                 onEvent?(.toolUpdated(id: callID, update: ToolUpdate(output: summary(text, limit: 4_000), status: .completed)))
                 return text
@@ -938,11 +946,13 @@ class OpenAICompatibleSession: ProviderSession {
             // Same shape as Claude's LS row: the folder is the subject.
             let call = ToolCall(kind: .search, title: path.isEmpty ? (workingDirectory as NSString).lastPathComponent : fileTools.displayPath(path))
             onEvent?(.toolStarted(id: callID, call: call))
-            guard await approveIfNeeded(kind: .search, title: call.title, detail: path, toolItemID: nil) else {
-                return declined(callID)
-            }
             do {
-                let text = try await fileTools.listFiles(path, recursive: args["recursive"]?.bool ?? false)
+                guard let permission = try await approveFileTool(path: path, operation: .list, kind: .search,
+                                                                title: call.title) else {
+                    return declined(callID)
+                }
+                let text = try await fileTools.listFiles(path, recursive: args["recursive"]?.bool ?? false,
+                                                         grant: permission.grant)
                 guard !Task.isCancelled, !interrupted else { return "Stopped." }
                 onEvent?(.toolUpdated(id: callID, update: ToolUpdate(output: summary(text, limit: 4_000), status: .completed)))
                 return text
@@ -956,24 +966,36 @@ class OpenAICompatibleSession: ProviderSession {
             let path = args["path"]?.string ?? ""
             let call = ToolCall(kind: .search, title: pattern.isEmpty ? "Search" : pattern, detail: path.isEmpty ? nil : fileTools.displayPath(path))
             onEvent?(.toolStarted(id: callID, call: call))
-            guard await approveIfNeeded(kind: .search, title: "Search for “\(pattern)”", detail: path.isEmpty ? nil : path, toolItemID: nil) else {
-                return declined(callID)
+            do {
+                let operation = try fileTools.searchOperation(path)
+                guard let permission = try await approveFileTool(path: path, operation: operation, kind: .search,
+                                                                title: "Search for “\(pattern)”") else {
+                    return declined(callID)
+                }
+                let text = try await fileTools.searchText(pattern: pattern, path: path, regex: args["regex"]?.bool ?? false,
+                                                           operation: operation, grant: permission.grant)
+                guard !Task.isCancelled, !interrupted else { return "Stopped." }
+                onEvent?(.toolUpdated(id: callID, update: ToolUpdate(output: summary(text, limit: 6_000), status: .completed)))
+                return text
+            } catch {
+                guard !Task.isCancelled, !interrupted else { return "Stopped." }
+                onEvent?(.toolUpdated(id: callID, update: ToolUpdate(output: error.localizedDescription, status: .failed)))
+                return "Error: \(error.localizedDescription)"
             }
-            let text = await searchText(pattern: pattern, path: path, regex: args["regex"]?.bool ?? false)
-            guard !Task.isCancelled, !interrupted else { return "Stopped." }
-            onEvent?(.toolUpdated(id: callID, update: ToolUpdate(output: summary(text, limit: 6_000), status: .completed)))
-            return text
         case "write_file":
             let path = args["path"]?.string ?? ""
             let content = args["content"]?.string ?? ""
             var call = ToolCall(kind: .edit, title: fileTools.displayPath(path))
             call.edits = [FileEdit(path: fileTools.displayPath(path), old: "", new: content)]
             onEvent?(.toolStarted(id: callID, call: call))
-            guard await approveIfNeeded(kind: .edit, title: "Write \(fileTools.displayPath(path))", detail: nil, toolItemID: nil) else {
-                return declined(callID)
-            }
             do {
-                try await fileTools.writeFile(path: path, content: content)
+                guard let permission = try await approveFileTool(path: path, operation: .write, kind: .edit,
+                                                                title: "Write \(fileTools.displayPath(path))",
+                                                                replacesFile: true) else {
+                    return declined(callID)
+                }
+                try await fileTools.writeFile(path: path, content: content, grant: permission.grant,
+                                              replaceExisting: permission.mayReplace)
                 onEvent?(.toolUpdated(id: callID, update: ToolUpdate(
                     output: "Wrote \(fileTools.displayPath(path)) (\(content.utf8.count) bytes).",
                     status: .completed,
@@ -993,11 +1015,13 @@ class OpenAICompatibleSession: ProviderSession {
             var call = ToolCall(kind: .edit, title: fileTools.displayPath(path))
             call.edits = [FileEdit(path: fileTools.displayPath(path), old: old, new: new)]
             onEvent?(.toolStarted(id: callID, call: call))
-            guard await approveIfNeeded(kind: .edit, title: "Edit \(fileTools.displayPath(path))", detail: nil, toolItemID: nil) else {
-                return declined(callID)
-            }
             do {
-                try await fileTools.editFile(path: path, old: old, new: new)
+                guard let permission = try await approveFileTool(path: path, operation: .write, kind: .edit,
+                                                                title: "Edit \(fileTools.displayPath(path))",
+                                                                removesText: new.isEmpty) else {
+                    return declined(callID)
+                }
+                try await fileTools.editFile(path: path, old: old, new: new, grant: permission.grant)
                 onEvent?(.toolUpdated(id: callID, update: ToolUpdate(
                     output: "Edited \(fileTools.displayPath(path)).",
                     status: .completed,
@@ -1083,24 +1107,48 @@ class OpenAICompatibleSession: ProviderSession {
         }
     }
 
-    private func approveIfNeeded(kind: ToolCall.Kind, title: String, detail: String?, toolItemID: String?) async -> Bool {
+    private struct FileApproval {
+        let grant: WorkspaceFileAccess.Grant?
+        let mayReplace: Bool
+    }
+
+    private func approveFileTool(
+        path: String, operation: WorkspaceFileAccess.Operation, kind: ToolCall.Kind, title: String,
+        replacesFile: Bool = false, removesText: Bool = false
+    ) async throws -> FileApproval? {
+        let grant: WorkspaceFileAccess.Grant?
+        do {
+            _ = try fileTools.resolveURL(path, operation: operation)
+            grant = nil
+        } catch WorkspaceFileAccess.Failure.outsideWorkspace {
+            grant = try fileTools.prepareExternalGrant(path, operation: operation)
+        }
+        let mayReplace = if replacesFile, grant == nil { try fileTools.isReplacement(path) } else { replacesFile }
+        let force = grant != nil || mayReplace || removesText
+        let reason = if grant != nil { "Allow outside workspace: \(title)" }
+            else if mayReplace { "Replace file: \(fileTools.displayPath(path))" }
+            else { title }
+        guard await approveIfNeeded(kind: kind, title: reason, detail: path.isEmpty ? nil : path,
+                                    toolItemID: nil, force: force) else { return nil }
+        return FileApproval(grant: grant, mayReplace: mayReplace)
+    }
+
+    private func approveIfNeeded(
+        kind: ToolCall.Kind, title: String, detail: String?, toolItemID: String?, force: Bool = false
+    ) async -> Bool {
         // A stopped turn declines whatever is still asking, before anything else.
         if interrupted { return false }
-        guard requiresApproval(kind: kind) else { return true }
+        guard force || requiresApproval(kind: kind) else { return true }
         let id = nextID("approval")
         let approvalKind: ApprovalRequest.Kind = switch kind {
         case .command: .command
         case .edit: .fileChange
         default: .tool
         }
-        let options: [ApprovalRequest.Option] = [
-            .init(id: "allow", title: "Approve", role: .approve),
-            .init(id: "always", title: "Approve for turn", role: .approveAlways),
-            .init(id: "decline", title: "Decline", role: .decline),
-        ]
-        await MainActor.run {
-            self.onEvent?(.approval(ApprovalRequest(id: id, kind: approvalKind, title: title, detail: detail, options: options, toolItemID: toolItemID)))
-        }
+        var options: [ApprovalRequest.Option] = [.init(id: "allow", title: "Approve", role: .approve)]
+        if !force { options.append(.init(id: "always", title: "Approve for turn", role: .approveAlways)) }
+        options.append(.init(id: "decline", title: "Decline", role: .decline))
+        let request = ApprovalRequest(id: id, kind: approvalKind, title: title, detail: detail, options: options, toolItemID: toolItemID)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 guard !Task.isCancelled, !interrupted else {
@@ -1108,6 +1156,7 @@ class OpenAICompatibleSession: ProviderSession {
                     return
                 }
                 pendingApprovals[id] = continuation
+                onEvent?(.approval(request))
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -1141,42 +1190,6 @@ class OpenAICompatibleSession: ProviderSession {
             messages[index] = .object(message)
             total -= content.utf8.count - condensed.utf8.count
         }
-    }
-
-    private func searchText(pattern: String, path: String, regex: Bool) async -> String {
-        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "Error: a search pattern is required." }
-        let directory = URL(fileURLWithPath: workingDirectory)
-        // Search is the one file tool that used to hand the model's path to the shell
-        // untouched, so an absolute path or a climb out of the root recursively grepped
-        // ~/.ssh and returned the matches into the transcript. It answers to the same
-        // guard as read, list, write and edit now.
-        let target: String
-        if path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            target = "."
-        } else {
-            do {
-                target = try fileTools.resolveURL(path).path
-            } catch {
-                return "Error: \(error.localizedDescription)"
-            }
-        }
-        let grep = URL(fileURLWithPath: "/usr/bin/grep")
-        var args = ["-R", "-n", "-I", "--exclude-dir=.git", "--exclude-dir=node_modules", "--exclude-dir=.build", "--exclude-dir=build"]
-        args.append(regex ? "-E" : "-F")
-        // Everything past `--` is an operand, so a pattern or a path that starts with a
-        // dash is searched for rather than parsed as a flag.
-        args.append("--")
-        args.append(trimmed)
-        args.append(target)
-        guard let result = try? await Shell.run(grep, args, in: directory, environment: LoginEnvironment.current, timeout: 30, outputLimit: 64_000) else {
-            return "Search failed."
-        }
-        let output = (result.output + result.errorOutput).trimmingCharacters(in: .whitespacesAndNewlines)
-        if output.isEmpty { return "(no matches)" }
-        let lines = output.split(separator: "\n")
-        let limited = lines.prefix(120).joined(separator: "\n")
-        return lines.count > 120 ? limited + "\n…(\(lines.count) matches, truncated)" : String(limited)
     }
 
     private func runCommand(_ command: String) async -> (output: String, exitCode: Int32) {

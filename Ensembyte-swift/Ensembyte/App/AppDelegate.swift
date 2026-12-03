@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses AppKit lifecycle events, the window manager, and app services.
+ * [OUTPUT]: Starts and stops interactive window, notification, and background services.
+ * [POS]: Keeps lifecycle side effects out of the isolated XCTest app host.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import UserNotifications
 
@@ -6,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     var model: AppModel?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !EnsembyteApp.isUnitTestHost else { return }
         // Nothing the app fetches is worth keeping on disk (API calls, the MCP proxy's
         // streams, link titles), and the shared cache wrote a SQLite commit for every
         // response: a third of the app's disk writes while a team ran. Memory only.
@@ -33,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !EnsembyteApp.isUnitTestHost else { return false }
         if !flag { WindowManager.shared.showMain() }
         return true
     }
@@ -53,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard !EnsembyteApp.isUnitTestHost else { return }
         model?.saveBeforeQuit()
         TokenLedger.shared.flushLiveSpend()
         // The MCP servers the hub started go with the app.

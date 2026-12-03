@@ -30,7 +30,7 @@ It connects directly to local coding agent CLIs (Claude Code, Codex, Cursor, Gro
 
 ## Installation
 
-Official signed and notarized `.dmg` packages for both **Apple Silicon** (`arm64`) and **Intel** (`x86_64`) are hosted at:
+The Apple silicon (`arm64`) `.dmg` is available from the releases page. Check the release notes for its signing status.
 👉 **[Ensembyte Releases](https://github.com/soumyachk101/Ensembyte/releases)**
 
 1. Download **`Ensembyte.dmg`** (or the architecture-specific image for your Mac).
@@ -58,52 +58,64 @@ Ensembyte/
 ## Building from Source
 
 ### Requirements
-- Mac with Apple Silicon (M1 / M2 / M3 / M4 or later)
-- macOS Sequoia (macOS 15) or later
-- Xcode 16+ with Swift 6 toolchain
-- [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 
-### Building in Xcode
-```bash
-# Generate the Xcode project from project.yml
-xcodegen generate
+- Apple silicon Mac with macOS 26 or later.
+- Xcode 26.6 or later with the macOS SDK 26 or later.
+- Python 3.9 or later for test isolation and credential checks.
 
-# Open the project
-open Ensembyte.xcodeproj
-```
-Select the **Ensembyte** scheme and press **⌘B** to build or **⌘R** to run.
+Open the checked-in `Ensembyte.xcodeproj` and select the **Ensembyte** scheme.
+From `Ensembyte-swift/`, use this command to build without a Developer ID certificate.
 
-### Command-Line Build
-```bash
-xcodebuild -project Ensembyte.xcodeproj -scheme Ensembyte -configuration Debug build
+```sh
+xcodebuild -project Ensembyte.xcodeproj -scheme Ensembyte -configuration Debug \
+  CODE_SIGNING_ALLOWED=NO build
 ```
 
----
+### Native tests and CI
+
+From `Ensembyte-swift/`, run the same verification entry point as CI.
+
+```sh
+scripts/test_swift.sh
+python3 -m unittest discover -s scripts -p 'test_prepare_swift_xctestrun.py'
+python3 -m unittest discover -s scripts -p 'test_check_swift_credentials.py'
+```
+
+The script prints its output directory and writes `Test.xcresult` there. Pass
+an empty directory as the first argument to choose the location. The
+`EnsembyteCoreTests` scheme builds an unsigned Debug host. The test runner
+uses a fresh home directory, skips interactive app startup, and runs with
+local fixtures. An Apple Developer account and provider credentials are
+unnecessary.
+
+Earlier Swift CI used Xcode 16 with a macOS 15 deployment override and
+stopped after building. Swift CI now selects Xcode 26.6 on the arm64 macOS
+26 runner, uses the project deployment target, and uploads XCTest results.
+The isolated GitHub runner trusts the single reviewed SwiftTerm plugin revision.
+Review a dependency update before changing that fingerprint. With a fresh local
+Xcode profile, approve the matching SwiftTerm plugin in Xcode before running tests.
+An incompatible host, a missing SDK, or a missing test result cannot count
+as a pass.
 
 ## Packaging the macOS DMG
 
-The release packaging pipeline builds a production archive, verifies code signatures, notarizes with Apple notarytool, and packages a styled DMG installer:
+From the Swift worktree, build and package the arm64 macOS app.
 
-```bash
-# Build and package the styled disk image
-scripts/release.sh
-
-# The script outputs:
-# build.noindex/Ensembyte-1.0.0.dmg
+```sh
+xcodebuild -project Ensembyte.xcodeproj -scheme Ensembyte -configuration Release \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath build.noindex/release \
+  CODE_SIGNING_ALLOWED=NO build
+scripts/package_dmg.sh --app build.noindex/release/Build/Products/Release/Ensembyte.app \
+  --output build.noindex/Ensembyte.dmg
 ```
 
-To publish the release to the official [Ensembyte](https://github.com/soumyachk101/Ensembyte) repository:
-```bash
-scripts/publish_release.sh
-```
-
----
+Use the [release workflow](../AGENTS.md#releases) for publication.
 
 ## Contributing
 
 1. Check open issues or start a discussion for substantial changes.
 2. Follow the four-layer architecture strictly.
-3. Verify that the app builds cleanly via `xcodebuild`.
+3. Run `scripts/test_swift.sh` from the Swift worktree.
 4. Open a pull request against `main`.
 
 See the umbrella [Contributing Guidelines](../CONTRIBUTING.md) and [Code of Conduct](../CODE_OF_CONDUCT.md).
