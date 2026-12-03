@@ -2,7 +2,6 @@
 > L2 | Parent: ../../AGENTS.md
 
 The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte app host. The synchronized EnsembyteCoreTests group registers Swift files with the test target.
-
 - CommitCreditTests.swift tests co-author hook composition and commit behavior in temporary Git repositories.
 - GitHubBotTokenCacheTests.swift tests installation ID isolation, token replacement, removal, and refresh windows.
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
@@ -12,12 +11,14 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ISO8601Tests.swift tests timestamp parsing, rejection, and round trips.
 - JSONValueTests.swift tests JSON parsing, conversion, and display.
 - MCPOAuthTests.swift tests OAuth token refresh decisions.
+- PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.
 - ReorderLayoutTests.swift tests index changes during reordering.
 - StdioFramerTests.swift tests line and length-prefixed framing, limits, and reset.
 - TestFixtureIntegrationTests.swift exercises the isolated app host, fake CLI framing, and expiry-aware HTTP requests.
 - TestFixtures.swift provides a temporary workspace, synthetic CLI, manual clock, and in-memory HTTP transport.
 - ThreadContinuationTests.swift tests transcript selection, attachment retention, and continuation prompt limits.
+- VersionedLibraryStoreTests.swift tests backup rotation, typed recovery, failed migration, integrity, and fail-closed attachment cleanup.
+- WorkspaceArchiveTests.swift checks portable archive validation, redaction, independent thread identities, and interrupted import recovery.
 - WorkspaceFileBoundaryTests.swift tests native and IDE workspace access, redacted denials, and bounded file reads and edits.
 - ZaiResetConfirmTests.swift tests usage reset confirmation from allowance windows.
-
 [PROTOCOL]: Update this header on change, then check AGENTS.md

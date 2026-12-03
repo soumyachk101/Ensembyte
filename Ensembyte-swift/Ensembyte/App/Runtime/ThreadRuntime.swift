@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses the app model, provider sessions, and storage for turns and transcript state.
+ * [OUTPUT]: Coordinates conversation operations and keeps damaged transcript originals protected.
+ * [POS]: Per-thread runtime and persistence facade.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import Foundation
 import SwiftUI
@@ -535,6 +541,7 @@ final class ThreadRuntime {
     @ObservationIgnored private var saveNoticeID: String?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var historyLoad: Task<Void, Never>?
+    private var historyWriteBlocked = false
     @ObservationIgnored private var persistenceEnabled = true
     @ObservationIgnored private var currentTurnID: UUID?
     /// The turn being closed (see `finishTurn`): its id is taken out of `currentTurnID`
@@ -658,8 +665,11 @@ final class ThreadRuntime {
                 decoded = (await Storage.readRecentDocument(threadID))?.document
             }
             guard !Task.isCancelled else { return }
+            let hadStoredHistory = FileManager.default.fileExists(atPath: Storage.threadURL(threadID).path)
+                || FileManager.default.fileExists(atPath: Storage.turnsURL(threadID).path)
             var keptAt: URL?
-            if decoded == nil { keptAt = await Storage.setAside(threadID, moving: true) }
+            if decoded == nil, hadStoredHistory { keptAt = await Storage.setAside(threadID) }
+            let custodyFailed = decoded == nil && hadStoredHistory && keptAt == nil
             let recent = decoded ?? ThreadDocument(threadID: threadID)
             if prefetched == nil { await self.install(recent, prepared: true) }
             let loaded = Set(recent.turns.map(\.id))
@@ -667,18 +677,26 @@ final class ThreadRuntime {
             if !remaining.isEmpty {
                 for attempt in 0..<3 where !Task.isCancelled {
                     if let older = (await Storage.readTurns(threadID, references: remaining))?.document {
-                        await self.finishLoad(older)
-                        return
+                        let recovered = Set(older.turns.map(\.id))
+                        if remaining.allSatisfy({ recovered.contains($0.id) }) {
+                            await self.finishLoad(older)
+                            return
+                        }
+                        if attempt == 2 {
+                            let backup = await Storage.setAside(threadID)
+                            await self.finishLoad(older, unreadable: backup, partly: true, custodyFailed: backup == nil)
+                            return
+                        }
                     }
                     if attempt < 2 { try? await Task.sleep(for: .seconds(2)) }
                 }
                 guard !Task.isCancelled else { return }
                 // The newer turns carry on; the next save prunes the turns its head no longer
                 // lists, so the whole thread is copied aside first.
-                keptAt = await Storage.setAside(threadID, moving: false)
-                await self.completeHistoryLoad(unreadable: keptAt, partly: true)
+                keptAt = await Storage.setAside(threadID)
+                await self.completeHistoryLoad(unreadable: keptAt, partly: true, custodyFailed: keptAt == nil)
             } else {
-                await self.completeHistoryLoad(unreadable: keptAt, partly: false)
+                await self.completeHistoryLoad(unreadable: keptAt, partly: false, custodyFailed: custodyFailed)
             }
         }
     }
@@ -794,18 +812,28 @@ final class ThreadRuntime {
         }
     }
 
-    private func finishLoad(_ document: ThreadDocument) {
+    private func finishLoad(
+        _ document: ThreadDocument, unreadable backup: URL? = nil, partly: Bool = false, custodyFailed: Bool = false
+    ) {
         guard isLoadingHistory else { return }
         install(document, prepared: true)
         // Head-only rows can sit between finished turns; restore their exact positions
         // after the older rows have gone through the same prepend/recovery path.
         entries.sort { (itemPositions[$0.id] ?? .greatestFiniteMagnitude) < (itemPositions[$1.id] ?? .greatestFiniteMagnitude) }
-        completeHistoryLoad()
+        completeHistoryLoad(unreadable: backup, partly: partly, custodyFailed: custodyFailed)
     }
 
-    private func completeHistoryLoad(unreadable keptAt: URL? = nil, partly: Bool = false) {
+    private func completeHistoryLoad(unreadable keptAt: URL? = nil, partly: Bool = false, custodyFailed: Bool = false) {
         isLoadingHistory = false
         historyLoad = nil
+        historyWriteBlocked = custodyFailed
+        if custodyFailed {
+            append(TimelineItem(turnID: nil, content: .notice(Notice(
+                level: .warning,
+                message: "Ensembyte could not make a recovery copy. This chat stays read-only to protect its saved history."
+            ))))
+            return
+        }
         if let keptAt {
             let what = partly ? "Older parts of this chat couldn't be read" : "This chat's history couldn't be read"
             append(TimelineItem(turnID: nil, content: .notice(Notice(level: .warning, message: "\(what). Ensembyte kept the files in \(keptAt.path)."))))
@@ -1345,6 +1373,8 @@ final class ThreadRuntime {
         // A new turn must not race a provider-side archive. This wait occurs before
         // claiming the idle runtime, and the same session is restored before sending.
         await providerHistoryOperation?.value
+        await ensureLoaded()
+        guard !historyWriteBlocked else { return }
         guard phase == .idle, !isReverting else {
             enqueueFollowUp(text: text, attachments: attachments)
             return
@@ -4242,7 +4272,7 @@ final class ThreadRuntime {
     // MARK: - Persistence
 
     func scheduleSave() {
-        guard persistenceEnabled else { return }
+        guard persistenceEnabled, !historyWriteBlocked else { return }
         guard phase != .idle else {
             saveTask?.cancel()
             saveTask = Task { [weak self] in
@@ -4276,7 +4306,7 @@ final class ThreadRuntime {
         saveTask?.cancel()
         saveTask = nil
         // A save before the history is installed would write an empty thread over the file.
-        guard persistenceEnabled, !isLoadingHistory, saveRetryTask == nil else { return }
+        guard persistenceEnabled, !isLoadingHistory, !historyWriteBlocked, saveRetryTask == nil else { return }
         // The periodic save fires every few seconds while a turn runs, even when the
         // turn's events changed nothing since the last write: skip the snapshot then.
         // `finishTurn` and friends still land on disk, as their mutations bump the
@@ -4325,7 +4355,7 @@ final class ThreadRuntime {
     /// The current document, or nil when the last save already holds it: quit writes
     /// only the threads that changed.
     func unsavedSnapshot() -> ThreadSave? {
-        guard !isLoadingHistory, saveRevision != lastSavedRevision else { return nil }
+        guard !isLoadingHistory, !historyWriteBlocked, saveRevision != lastSavedRevision else { return nil }
         return snapshotForSave()
     }
 
