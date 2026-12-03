@@ -1,4 +1,40 @@
+/**
+ * [INPUT]: Uses provider config-home conventions and CryptoKit hashing.
+ * [OUTPUT]: Defines account slots, their selection book, and opaque login principals.
+ * [POS]: Keeps provider login identity distinct from the account slot that owns the config home.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+import CryptoKit
 import Foundation
+
+/// A versioned comparison value derived from a provider's immutable user subject.
+struct ProviderAccountPrincipal: Codable, Hashable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    private let digest: Data
+
+    init?(provider: ProviderKind, subject: String) {
+        guard !subject.isEmpty,
+              subject.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else { return nil }
+        let input = "ensembyte.provider-principal.v1\u{0}\(provider.rawValue)\u{0}\(subject)"
+        digest = Data(SHA256.hash(data: Data(input.utf8)))
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let encoded = try container.decode(String.self)
+        guard let digest = Data(base64Encoded: encoded), digest.count == SHA256.Digest.byteCount else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid provider account principal.")
+        }
+        self.digest = digest
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(digest.base64EncodedString())
+    }
+
+    var description: String { "ProviderAccountPrincipal" }
+    var debugDescription: String { description }
+}
 
 /// One login of a provider CLI. Each account is a config home of its own, handed to the CLI
 /// through the variable it reads its home from (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,

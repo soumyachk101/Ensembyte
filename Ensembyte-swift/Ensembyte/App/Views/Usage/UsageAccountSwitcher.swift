@@ -1,10 +1,15 @@
+/**
+ * [INPUT]: Uses account rows and observations from the provider registry.
+ * [OUTPUT]: Renders account selection, freshness, reset times, and recent history.
+ * [POS]: Adds account controls to the native plan usage panel.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 
 /// The provider's accounts under its usage limits, for providers with more than one: a
 /// compact row each with its session and week use, the one in use marked. A click moves
-/// the provider to that account at once; a chat's live session restarts on it with its next
-/// message and picks the same conversation up. When the account in use is close to a limit
-/// and another has room, a one-click suggestion leads the list.
+/// the provider to that account for new sessions. When the account in use is close to a limit
+/// and another has room, a switch button leads the list.
 struct UsageAccountSwitcher: View {
     @Environment(AppModel.self) private var model
     let provider: ProviderKind
@@ -12,7 +17,7 @@ struct UsageAccountSwitcher: View {
     var body: some View {
         let registry = model.providers
         let accounts = registry.accounts.accounts(for: provider)
-        if accounts.count > 1 {
+        if accounts.count > 1 || accounts.contains(where: { registry.accountState($0.id).auth == .signedOut }) {
             let activeID = registry.accounts.activeAccount(for: provider)?.id
             VStack(alignment: .leading, spacing: 0) {
                 Divider().padding(.vertical, 14)
@@ -63,13 +68,34 @@ private struct UsageAccountRow: View {
     let isActive: Bool
 
     @State private var isHovered = false
+    @State private var showsDetails = false
 
     var body: some View {
         let state = model.providers.accountState(account.id)
-        // The in-use account shows the provider's own read, which every turn refreshes.
-        let limits = isActive ? (model.providers.planLimits[account.provider] ?? state.limits) : state.limits
         let signedOut = state.auth == .signedOut
         let canSwitch = !isActive && !signedOut
+        HStack(spacing: 6) {
+            switchButton(state, canSwitch: canSwitch)
+            Button {
+                showsDetails.toggle()
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Chrome.secondaryText)
+                    .frame(width: 24, height: 24)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .help("Account usage details")
+            .accessibilityLabel(Text("Usage details for \(account.title)"))
+            .popover(isPresented: $showsDetails, arrowEdge: .bottom) {
+                details(state)
+            }
+        }
+        .padding(.horizontal, -6)
+    }
+
+    private func switchButton(_ state: ProviderAccountState, canSwitch: Bool) -> some View {
         Button {
             guard canSwitch else { return }
             model.providers.useAccount(account)
@@ -96,11 +122,14 @@ private struct UsageAccountRow: View {
                         .fixedSize()
                 }
                 Spacer(minLength: 8)
-                if signedOut {
-                    Text(verbatim: "Signed out")
+                if state.auth == .signedOut, state.authObservedAt != nil {
+                    Text("Signed out")
+                        .foregroundStyle(Chrome.secondaryText)
+                } else if state.auth == .unknown, state.limits?.windows.isEmpty != false {
+                    Text("Unknown")
                         .foregroundStyle(Chrome.secondaryText)
                 } else {
-                    usage(limits)
+                    usage(state.limits)
                 }
             }
             .font(.system(.callout))
@@ -113,30 +142,83 @@ private struct UsageAccountRow: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, -6)
         .onHover { isHovered = $0 }
         .help(canSwitch ? "Use \(account.title) for \(account.provider.displayName)" : "")
     }
 
+    private func details(_ state: ProviderAccountState) -> some View {
+        let auth = state.authObservedAt == nil ? ProviderAccountSnapshot.Auth.unknown : .init(state.auth)
+        let windows = (state.limits?.windows ?? []).filter { $0.percent.isFinite }
+        return VStack(alignment: .leading, spacing: 7) {
+            Text(verbatim: account.title)
+                .font(.system(.callout, weight: .semibold))
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Text(verbatim: auth.rawValue)
+            Text("Auth checked \(observationTime(state.authObservedAt))")
+            Text("Usage read \(observationTime(state.usageObservedAt))")
+            if state.isWaitingForSignIn {
+                Text("Waiting for sign-in…")
+            } else if state.auth == .signedOut {
+                Button("Sign in") {
+                    Workspace.openTerminal(running: ProviderRegistry.loginCommand(for: account))
+                    model.providers.watchSignIn(account)
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+            }
+            if windows.isEmpty {
+                Text("Usage and reset unknown")
+            } else {
+                ForEach(windows) { window in
+                    Text("\(window.title) · \(percentText(window.percent))% · Reset \(observationTime(window.resetsAt))")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if !state.history.isEmpty {
+                Divider()
+                Text("Recent history")
+                    .font(.system(.caption, weight: .semibold))
+                ForEach(Array(state.history.suffix(4).reversed().enumerated()), id: \.offset) { _, snapshot in
+                    let values = snapshot.windows.prefix(2).map { "\($0.kind.rawValue) \(percentText($0.percent))%" }
+                    let summary = ([snapshot.auth.rawValue] + values).joined(separator: " · ")
+                    Text("\(observationTime(snapshot.observedAt)) · \(summary)")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .font(.system(.caption))
+        .foregroundStyle(Chrome.secondaryText)
+        .padding(12)
+        .frame(width: 258, alignment: .leading)
+    }
+
+    private func observationTime(_ date: Date?) -> String {
+        date?.formatted(.dateTime.month(.abbreviated).day().hour().minute()) ?? "unknown"
+    }
+
+    private func percentText(_ percent: Double) -> String {
+        percent.formatted(.number.precision(.fractionLength(0)))
+    }
+
     /// "S 42% · W 91%", a window near its limit in the warning colour.
     private func usage(_ limits: PlanLimits?) -> Text {
-        let windows = (limits?.windows ?? []).filter { !$0.id.contains("extra") }
+        let windows = (limits?.windows ?? []).filter { !$0.id.contains("extra") && $0.percent.isFinite }
         let session = windows.first { $0.title.hasPrefix("5-hour") }
         let week = windows.first { $0.title.hasPrefix("Weekly") }
         let picked: [(String, PlanLimits.Window)] = session != nil || week != nil
             ? [session.map { ("S", $0) }, week.map { ("W", $0) }].compactMap { $0 }
             : windows.prefix(2).map { ("", $0) }
-        guard !picked.isEmpty else { return Text(verbatim: "–").foregroundStyle(Chrome.secondaryText) }
+        guard !picked.isEmpty else { return Text("Unknown").foregroundStyle(Chrome.secondaryText) }
         var line = Text(verbatim: "")
         for (index, (label, window)) in picked.enumerated() {
             if index > 0 {
                 let separator = Text(verbatim: " · ").foregroundStyle(Chrome.secondaryText)
                 line = Text("\(line)\(separator)")
             }
-            let percent = Int(window.percent.rounded())
             let near = window.percent >= ProviderRegistry.nearLimitPercent
             let prefix = label.isEmpty ? "" : "\(label) "
-            let value = Text(verbatim: "\(prefix)\(percent)%")
+            let value = Text(verbatim: "\(prefix)\(percentText(window.percent))%")
                 .foregroundStyle(near ? Chrome.warning : Chrome.secondaryText)
             line = Text("\(line)\(value)")
         }

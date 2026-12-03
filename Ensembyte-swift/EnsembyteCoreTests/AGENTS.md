@@ -2,7 +2,12 @@
 > L2 | Parent: ../../AGENTS.md
 
 The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte app host. The synchronized EnsembyteCoreTests group registers Swift files with the test target.
+- AccountSessionOwnershipTests.swift checks account selection during session reuse and reset waits, new session ownership, and retired startup completion with local provider fixtures.
+- BoundProviderSessionTests.swift covers legacy account bindings, exact resume, and unavailable account behavior with synthetic providers.
 - CommitCreditTests.swift tests co-author hook composition and commit behavior in temporary Git repositories.
+- ContinuationCheckpointTests.swift checks checkpoint compatibility, claims, cancellation, and restart decisions.
+- ContinuationDiskClaimTests.swift verifies disk claims, stale-write rejection, and recovery of prior turn revisions.
+- ContinuationHandoffRecoveryTests.swift verifies durable approval, safe draft content, and restart decisions.
 - GitHubBotTokenCacheTests.swift tests installation ID isolation, token replacement, removal, and refresh windows.
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
 - GitHubCredentialPolicyTests.swift tests bundle policy, credential helper selection, cache expiry, and error redaction with local fixtures.
@@ -13,6 +18,8 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - MCPProxyPolicyTests.swift checks session-scoped route authorization, revocation, expiry, and credential redirects.
 - MCPOAuthTests.swift tests OAuth token refresh decisions.
 - ProviderProcessLifecycleTests.swift exercises RPC deadlines, framing, shared stream backpressure, and child shutdown.
+- ProviderAccountUsageTests.swift checks scoped usage observations, stale reads, and bounded account history.
+- ProviderAccountPrincipalTests.swift verifies authenticated principal comparison and account-home scoping.
 - ReleaseManifestTests.swift tests Ed25519 trust, release binding, file verification, download isolation, and redirect policy with synthetic data.
 - ReleaseRollbackTests.swift exercises install failure rollback and cleanup in a temporary directory.
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.

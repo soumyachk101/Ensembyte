@@ -1,0 +1,527 @@
+/**
+ * [INPUT]: Uses ThreadRuntime, AutoContinue, RuntimeSessionCoordinator, and local provider fixtures.
+ * [OUTPUT]: Exercises account selection, session reuse, a pending reset wait, and retired startup completion.
+ * [POS]: Covers the account and session boundaries between app runtime and provider startup.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+import Foundation
+import Observation
+import XCTest
+
+@testable import Ensembyte
+
+final class AccountSessionOwnershipTests: XCTestCase {
+    @MainActor
+    func testRunningSessionKeepsItsOwnerAfterAccountSelectionChanges() async throws {
+        let fixture = try AccountFixture()
+        defer { fixture.cleanUp() }
+
+        let runtime = try await fixture.makeRuntime()
+        let original = try await runtime.codexSessionForVoice()
+        fixture.persistSession(original, runtime: runtime)
+        let originalOwner = try await fixture.owner(of: original)
+        XCTAssertEqual(originalOwner, "fixture-a-31")
+        XCTAssertTrue(original.isRunning)
+        runtime.rehearseTurn("Fixture prompt")
+
+        fixture.selectReplacementAccount()
+        XCTAssertEqual(fixture.accountStore.activeAccount(for: .codex)?.id, fixture.replacementAccount.id)
+
+        let reused = try await runtime.codexSessionForVoice()
+        let owner = try await fixture.owner(of: reused)
+        XCTAssertTrue(reused === original)
+        XCTAssertEqual(owner, originalOwner)
+        XCTAssertEqual(fixture.app.thread(runtime.threadID)?.provider, .codex)
+        XCTAssertEqual(reused.voiceThreadID, "fixture-s-47")
+        XCTAssertEqual(fixture.app.thread(runtime.threadID)?.providerSessionID, "fixture-s-47")
+    }
+
+    @MainActor
+    func testWaitingSessionKeepsItsOwnerWhenProviderMustBeReopened() async throws {
+        let fixture = try AccountFixture()
+        defer { fixture.cleanUp() }
+
+        let runtime = try await fixture.makeRuntime()
+        let original = try await runtime.codexSessionForVoice()
+        fixture.persistSession(original, runtime: runtime)
+        let originalOwner = try await fixture.owner(of: original)
+        XCTAssertEqual(originalOwner, "fixture-a-31")
+        runtime.rehearseTurn("Fixture prompt")
+
+        let clock = TestClock()
+        // Keep the reset ahead of the scheduler's wall clock until it accepts an injected clock.
+        clock.advance(by: max(0, Date.now.timeIntervalSince(clock.now)))
+        let reset = clock.now.addingTimeInterval(600)
+        original.onEvent?(.usageLimit(resetsAt: reset))
+        runtime.rehearse(.turnCompleted(status: .failed, error: nil, identity: nil))
+        let scheduled = await fixture.eventually { fixture.app.autoContinue.resumesAt[runtime.threadID] != nil }
+        XCTAssertTrue(scheduled)
+        let resumeAt = try XCTUnwrap(fixture.app.autoContinue.resumesAt[runtime.threadID])
+        XCTAssertEqual(resumeAt.timeIntervalSince(reset), AutoContinue.margin, accuracy: 1)
+        let durable = await Storage.readContinuation(runtime.threadID)
+        XCTAssertEqual(durable?.waitDeadline, resumeAt)
+        XCTAssertEqual(durable?.accountID, fixture.app.thread(runtime.threadID)?.providerAccountID)
+        XCTAssertEqual(durable?.state, .waiting)
+
+        fixture.selectReplacementAccount()
+        XCTAssertEqual(fixture.accountStore.activeAccount(for: .codex)?.id, fixture.replacementAccount.id)
+        await original.stopAndWait(timeout: 2)
+
+        let reopened = try await runtime.codexSessionForVoice()
+        let owner = try await fixture.owner(of: reopened)
+        XCTAssertEqual(owner, originalOwner)
+        XCTAssertEqual(fixture.app.thread(runtime.threadID)?.provider, .codex)
+        XCTAssertEqual(reopened.voiceThreadID, "fixture-s-47")
+        XCTAssertEqual(fixture.app.autoContinue.resumesAt[runtime.threadID], resumeAt)
+        let cancelled = await fixture.app.autoContinue.cancelWait(runtime.threadID)
+        XCTAssertTrue(cancelled)
+        let restored = await Storage.readContinuation(runtime.threadID)
+        XCTAssertEqual(restored?.state, .cancelled)
+    }
+
+    @MainActor
+    func testRetiredStartupCompletionCannotUpdateReplacementSession() async throws {
+        let coordinator = RuntimeSessionCoordinator()
+        let original = StartupProvider(identity: "fixture-s-31", pauses: true)
+        coordinator.session = original
+        var completedTurns: [ProviderTurnCompletion] = []
+        let deliverCompletion: @MainActor (ProviderEvent) -> Void = { event in
+            guard case .turnCompleted(_, _, let identity?) = event else { return }
+            completedTurns.append(identity)
+        }
+        let obsoleteDelivery = coordinator.observe(deliverCompletion)
+        let startup = Task { try await coordinator.start(original) }
+        await original.waitForStart()
+        defer { original.finishStart() }
+
+        coordinator.release(stop: true)
+        let replacement = StartupProvider(identity: "fixture-s-82")
+        coordinator.session = replacement
+        let currentDelivery = coordinator.observe(deliverCompletion)
+        let replacementID = try await coordinator.start(replacement)
+        original.finishStart()
+
+        do {
+            _ = try await startup.value
+            XCTFail("A retired provider cannot publish its session ID.")
+        } catch is CancellationError {}
+        XCTAssertTrue(coordinator.session === replacement)
+        XCTAssertEqual(replacementID, "fixture-s-82")
+        XCTAssertTrue(replacement.isRunning)
+        XCTAssertFalse(coordinator.isStarting)
+
+        obsoleteDelivery(.turnCompleted(status: .failed, error: nil, identity: .provider("fixture-t-31")))
+        currentDelivery(.turnCompleted(status: .completed, error: nil, identity: .provider("fixture-t-82")))
+        XCTAssertEqual(completedTurns, [.provider("fixture-t-82")])
+    }
+
+    @MainActor
+    func testHandoffRequiresApprovalAndCreatesOneUnsentDraft() async throws {
+        let fixture = try AccountFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await fixture.makeRuntime()
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Unshared source transcript fixture")
+        await fixture.finishTurn(runtime)
+        let owner = try XCTUnwrap(runtime.continuationOwner)
+        let checkpoint = ContinuationCheckpoint(id: UUID(), sourceTurnID: try XCTUnwrap(runtime.turns.last?.id),
+            provider: owner.provider, accountID: owner.accountID, providerSessionID: owner.providerSessionID,
+            waitDeadline: nil, expiresAt: nil, principal: owner.principal)
+        let saved = await runtime.writeContinuation(checkpoint, replacing: nil)
+        XCTAssertTrue(saved)
+
+        let preview = await fixture.app.autoContinue.previewHandoff(runtime.threadID, checkpointID: checkpoint.id)
+        let handoff = try XCTUnwrap(preview)
+        XCTAssertEqual(runtime.continuationCheckpoint?.state, .waiting)
+        let first = await fixture.app.autoContinue.approveHandoff(handoff, to: fixture.replacementAccount.id,
+            objective: "Finish the fixture", remaining: "Review the pending change")
+        let created = try XCTUnwrap(first, DiskWriter.shared.lastWriteError(of: Storage.threadURL(runtime.threadID)) ?? "Source checkpoint or destination did not commit.")
+        XCTAssertNil(fixture.app.thread(created)?.providerSessionID)
+        XCTAssertEqual(fixture.app.thread(created)?.providerAccountID, fixture.replacementAccount.id)
+        let draft = fixture.app.runtime(for: created).draft.text
+        XCTAssertTrue(draft.contains("Finish the fixture"))
+        XCTAssertFalse(draft.contains("Unshared source transcript fixture"))
+        XCTAssertTrue(fixture.app.runtime(for: created).turns.isEmpty)
+        let repeated = await fixture.app.autoContinue.approveHandoff(handoff, to: fixture.replacementAccount.id,
+            objective: "Finish the fixture", remaining: "Review the pending change")
+        XCTAssertEqual(repeated, created)
+    }
+
+    @MainActor
+    func testRestoredClaimEntersRecoveryWithoutSchedulingAnotherSend() async throws {
+        let fixture = try AccountFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await fixture.makeRuntime()
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Source turn")
+        await fixture.finishTurn(runtime)
+        let owner = try XCTUnwrap(runtime.continuationOwner)
+        let clock = TestClock()
+        var checkpoint = ContinuationCheckpoint(id: UUID(), sourceTurnID: try XCTUnwrap(runtime.turns.last?.id),
+            provider: owner.provider, accountID: owner.accountID, providerSessionID: owner.providerSessionID,
+            waitDeadline: clock.now, expiresAt: nil, principal: owner.principal)
+        XCTAssertTrue(checkpoint.claim(continuationTurnID: UUID(), at: clock.now, expectedOwner: owner))
+        let saved = await runtime.writeContinuation(checkpoint, replacing: nil)
+        XCTAssertTrue(saved)
+
+        let scheduler = AutoContinue(app: fixture.app, now: { clock.now }, sleep: { _ in
+            XCTFail("A restored claim cannot start a new timer.")
+        })
+        let recovered = expectation(description: "Pending send requires review")
+        withObservationTracking {
+            _ = scheduler.outcomes[runtime.threadID]
+        } onChange: {
+            recovered.fulfill()
+        }
+        await scheduler.reconcile([runtime.threadID])
+        let result = await XCTWaiter.fulfillment(of: [recovered], timeout: 5)
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(scheduler.outcomes[runtime.threadID], .recoveryRequired)
+        XCTAssertEqual(runtime.turns.count, 1)
+    }
+
+    @MainActor
+    func testDueCheckpointSendsOnceToTheOriginalAccountAcrossReconciliation() async throws {
+        let fixture = try AccountFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await fixture.makeRuntime()
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Source turn")
+        await fixture.finishTurn(runtime)
+        let owner = try XCTUnwrap(runtime.continuationOwner)
+        let clock = TestClock()
+        let checkpoint = ContinuationCheckpoint(id: UUID(), sourceTurnID: try XCTUnwrap(runtime.turns.last?.id),
+            provider: owner.provider, accountID: owner.accountID, providerSessionID: owner.providerSessionID,
+            waitDeadline: clock.now.addingTimeInterval(60), expiresAt: clock.now.addingTimeInterval(600),
+            principal: owner.principal)
+        let saved = await runtime.writeContinuation(checkpoint, replacing: nil)
+        XCTAssertTrue(saved)
+        await session.stopAndWait(timeout: 2)
+
+        let scheduler = AutoContinue(app: fixture.app, now: { clock.now }, sleep: { _ in
+            fixture.selectReplacementAccount()
+            clock.advance(by: 60)
+        })
+        await scheduler.reconcile([runtime.threadID])
+        await scheduler.reconcile([runtime.threadID], afterWake: true)
+        let completed = await fixture.eventually {
+            runtime.continuationCheckpoint?.state == .completed && !runtime.isRunning
+        }
+        XCTAssertTrue(completed, DiskWriter.shared.lastWriteError(of: Storage.threadURL(runtime.threadID))
+            ?? "Turn finished as \(runtime.turns.last?.status.rawValue ?? "missing"); expected a completed checkpoint.")
+        await scheduler.reconcile([runtime.threadID], afterWake: true)
+        XCTAssertEqual(try fixture.sentTurns(forOriginal: true), 1)
+        XCTAssertEqual(try fixture.sentTurns(forOriginal: false), 0)
+        XCTAssertEqual(runtime.turns.count, 2)
+        let durable = await Storage.readContinuation(runtime.threadID)
+        XCTAssertEqual(durable?.state, .completed)
+    }
+
+    @MainActor
+    func testReplacingTheLoginInTheSameAccountSlotBlocksAutomaticSend() async throws {
+        let fixture = try AccountFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await fixture.makeRuntime()
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Source turn")
+        await fixture.finishTurn(runtime)
+        let owner = try XCTUnwrap(runtime.continuationOwner)
+        XCTAssertNotNil(owner.principal)
+        let clock = TestClock()
+        let checkpoint = ContinuationCheckpoint(id: UUID(), sourceTurnID: try XCTUnwrap(runtime.turns.last?.id),
+            provider: owner.provider, accountID: owner.accountID, providerSessionID: owner.providerSessionID,
+            waitDeadline: clock.now, expiresAt: clock.now.addingTimeInterval(600), principal: owner.principal)
+        let seeded = await runtime.writeContinuation(checkpoint, replacing: nil)
+        XCTAssertTrue(seeded)
+        try fixture.replaceOriginalPrincipal()
+        let scheduler = AutoContinue(app: fixture.app, now: { clock.now })
+        await scheduler.reconcile([runtime.threadID])
+        let blocked = await fixture.eventually { scheduler.outcomes[runtime.threadID] == .recoveryRequired }
+        XCTAssertTrue(blocked)
+        XCTAssertEqual(try fixture.sentTurns(forOriginal: true), 0)
+        XCTAssertEqual(runtime.continuationCheckpoint?.state, .waiting)
+    }
+
+    @MainActor
+    func testRestartRecoversTheApprovedHandoffAndPreservesAnExplicitDiscard() async throws {
+        let fixture = try AccountFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await fixture.makeRuntime()
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Private source transcript")
+        await fixture.finishTurn(runtime)
+        let owner = try XCTUnwrap(runtime.continuationOwner)
+        let pending = ContinuationCheckpoint(id: UUID(), sourceTurnID: try XCTUnwrap(runtime.turns.last?.id),
+            provider: owner.provider, accountID: owner.accountID, providerSessionID: owner.providerSessionID,
+            waitDeadline: nil, expiresAt: nil, principal: owner.principal)
+        let seeded = await runtime.writeContinuation(pending, replacing: nil)
+        XCTAssertTrue(seeded)
+        let preview = LimitHandoff(sourceThreadID: runtime.threadID, checkpointID: pending.id,
+            provider: owner.provider, sourceAccountID: owner.accountID, completedTools: 1, gitState: "Git status is unavailable.")
+        let intent = try XCTUnwrap(preview.intent(to: fixture.replacementAccount.id, destinationThreadID: UUID(),
+            objective: "Finish the fixture", remaining: "Review pending work", sourceProviderSessionID: owner.providerSessionID))
+        var approved = pending
+        XCTAssertEqual(approved.approveHandoff(intent, expectedOwner: owner), intent)
+        let sourceCommitted = await runtime.writeContinuation(approved, replacing: pending)
+        XCTAssertTrue(sourceCommitted)
+        XCTAssertNil(fixture.app.thread(intent.destinationThreadID))
+
+        let restored = AutoContinue(app: fixture.app)
+        await restored.reconcile([runtime.threadID])
+        let destination = fixture.app.runtime(for: intent.destinationThreadID)
+        await destination.ensureLoaded()
+        XCTAssertEqual(destination.draft.text, intent.draftText)
+        XCTAssertTrue(destination.turns.isEmpty)
+        let source = await Storage.readContinuation(runtime.threadID)
+        XCTAssertNil(source?.pendingHandoff)
+        XCTAssertEqual(source?.approvedHandoff, intent)
+        await destination.discardHandoffDraft()
+        await restored.reconcile([runtime.threadID], afterWake: true)
+        let document = await Storage.readDocument(intent.destinationThreadID)
+        XCTAssertNil(document?.document.handoffDraft)
+        XCTAssertTrue(destination.draft.isEmpty)
+    }
+
+    @MainActor
+    func testNewSessionStartsOnNewlySelectedAccount() async throws {
+        let fixture = try AccountFixture()
+        defer { fixture.cleanUp() }
+
+        let originalRuntime = try await fixture.makeRuntime()
+        let original = try await originalRuntime.codexSessionForVoice()
+        let originalOwner = try await fixture.owner(of: original)
+        XCTAssertEqual(originalOwner, "fixture-a-31")
+
+        fixture.selectReplacementAccount()
+        let newRuntime = try await fixture.makeRuntime()
+        let newSession = try await newRuntime.codexSessionForVoice()
+        let owner = try await fixture.owner(of: newSession)
+
+        XCTAssertEqual(owner, "fixture-a-82")
+        XCTAssertEqual(fixture.app.thread(newRuntime.threadID)?.provider, .codex)
+        XCTAssertEqual(newSession.voiceThreadID, "fixture-s-82")
+        XCTAssertNotEqual(newSession.voiceThreadID, original.voiceThreadID)
+        XCTAssertTrue(original.isRunning)
+    }
+
+    @MainActor
+    private final class AccountFixture {
+        private let workspace: TemporaryTestWorkspace
+        let app: AppModel
+        let accountStore: ProviderAccountStore
+        let replacementAccount: ProviderAccount
+        private let originalAccount: ProviderAccount
+        private let previousAccountID: UUID?
+        private let previousBinaryPath: String
+        private let previousAutoContinue: Bool
+        private let previousNotifications: Bool
+        private let previousProjectID: UUID?
+        private let project: Project
+
+        init() throws {
+            let files = FileManager.default
+            let environment = ProcessInfo.processInfo.environment
+            guard EnsembyteApp.isUnitTestHost, let home = environment["CFFIXED_USER_HOME"],
+                  environment["HOME"] == home,
+                  files.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
+                    == URL(fileURLWithPath: home).resolvingSymlinksInPath().path else {
+                throw XCTSkip("Account tests require the isolated Swift test home.")
+            }
+
+            let workspace = try TemporaryTestWorkspace()
+            if !files.fileExists(atPath: Storage.libraryURL.path) {
+                try LibraryStore(root: Storage.root).save(Library())
+            }
+            let app = AppModel()
+            let accounts = app.providers.accounts
+            let previousAccountID = accounts.activeAccount(for: .codex)?.id
+            var added: [ProviderAccount] = []
+            let executable: URL
+            do {
+                executable = try workspace.writeCLI(Self.cli)
+                let emptyHome = workspace.directory.appending(path: "empty-account-home").path
+                for id in ["31", "82"] {
+                    let account = try XCTUnwrap(accounts.addAccount(.codex, environment: ["CODEX_HOME": emptyHome]))
+                    added.append(account)
+                    let home = try XCTUnwrap(account.home)
+                    let marker = URL(fileURLWithPath: home).appending(path: ".fixture-owner")
+                    try Data("\(id)\n".utf8).write(to: marker)
+                }
+            } catch {
+                for account in added { accounts.remove(account.id) }
+                workspace.cleanUp()
+                throw error
+            }
+
+            self.workspace = workspace
+            self.app = app
+            accountStore = accounts
+            self.previousAccountID = previousAccountID
+            originalAccount = added[0]
+            replacementAccount = added[1]
+            previousBinaryPath = app.settings.binaryPath(for: .codex)
+            previousAutoContinue = app.settings.autoContinueAfterLimit
+            previousNotifications = app.settings.notifyWhenFinished
+            previousProjectID = app.settings.lastProjectID
+            project = app.addProject(at: workspace.directory)
+            app.settings.setBinaryPath(executable.path, for: .codex)
+            app.settings.autoContinueAfterLimit = true
+            app.settings.notifyWhenFinished = false
+            accounts.select(originalAccount.id)
+        }
+
+        func makeRuntime() async throws -> ThreadRuntime {
+            let thread = try XCTUnwrap(app.newThread(in: project, workspace: .local))
+            app.updateThread(thread.id) {
+                $0.provider = .codex
+                $0.model = "fixture-model"
+                $0.hydraEnabled = false
+            }
+            let runtime = app.runtime(for: thread.id)
+            await runtime.ensureLoaded()
+            return runtime
+        }
+
+        func persistSession(_ session: CodexSession, runtime: ThreadRuntime) {
+            app.updateThread(runtime.threadID) { $0.providerSessionID = session.voiceThreadID }
+        }
+
+        func finishTurn(_ runtime: ThreadRuntime) async {
+            runtime.rehearse(.turnCompleted(status: .failed, error: nil, identity: nil))
+            let finished = await eventually { !runtime.isRunning }
+            XCTAssertTrue(finished)
+        }
+
+        func eventually(_ condition: () -> Bool) async -> Bool {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while !condition(), ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            return condition()
+        }
+
+        func sentTurns(forOriginal: Bool) throws -> Int {
+            let home = try XCTUnwrap((forOriginal ? originalAccount : replacementAccount).home)
+            let path = URL(fileURLWithPath: home).appending(path: ".fixture-sends")
+            guard FileManager.default.fileExists(atPath: path.path) else { return 0 }
+            return try String(contentsOf: path, encoding: .utf8).split(whereSeparator: \.isNewline).count
+        }
+
+        func replaceOriginalPrincipal() throws {
+            let home = try XCTUnwrap(originalAccount.home)
+            let marker = URL(fileURLWithPath: home).appending(path: ".fixture-principal")
+            try Data("fixture-replaced-principal\n".utf8).write(to: marker)
+        }
+
+        func owner(of session: CodexSession) async throws -> String {
+            let response = try await session.voiceRequest("fixture/owner", seconds: 5)
+            return try XCTUnwrap(response["owner"]?.string)
+        }
+
+        func selectReplacementAccount() {
+            // Select through the store so the test changes the launch default without starting probes.
+            accountStore.select(replacementAccount.id)
+        }
+
+        func cleanUp() {
+            app.removeProject(project)
+            if let previousAccountID { accountStore.select(previousAccountID) }
+            accountStore.remove(originalAccount.id)
+            accountStore.remove(replacementAccount.id)
+            app.settings.setBinaryPath(previousBinaryPath, for: .codex)
+            app.settings.autoContinueAfterLimit = previousAutoContinue
+            app.settings.notifyWhenFinished = previousNotifications
+            app.settings.lastProjectID = previousProjectID
+            workspace.cleanUp()
+        }
+
+        private static let cli = #"""
+        #!/bin/sh
+        if [ "$1" = login ] && [ "$2" = status ]; then printf 'Logged in\n'; exit 0; fi
+        [ "$1" = app-server ] || exit 2
+        IFS= read -r account < "${CODEX_HOME:?}/.fixture-owner" || exit 3
+        while IFS= read -r request; do
+            completes=false
+            case "$request" in
+                *'"method":"initialize"'*) result='{}' ;;
+                *'"method":"initialized"'*) continue ;;
+                *'"method":"thread/start"'*)
+                    case "$account" in 31) result='{"thread":{"id":"fixture-s-47"}}' ;;
+                    *) result=$(printf '{"thread":{"id":"fixture-s-%s"}}' "$account") ;; esac ;;
+                *'"method":"thread/resume"'*)
+                    session=$(printf '%s\n' "$request" | /usr/bin/sed -nE 's/.*"threadId":"([[:alnum:]-]+)".*/\1/p')
+                    [ -n "$session" ] || exit 4
+                    result=$(printf '{"thread":{"id":"%s"}}' "$session") ;;
+                *'"method":"fixture/owner"'*)
+                    result=$(printf '{"owner":"fixture-a-%s"}' "$account") ;;
+                *'"method":"account/read"'*)
+                    subject=$(cat "$CODEX_HOME/.fixture-principal" 2>/dev/null) || subject="fixture-principal-$account"
+                    result=$(printf '{"account":{"type":"chatgpt"},"userId":"%s"}' "$subject") ;;
+                *'"method":"turn/start"'*)
+                    printf 'sent\n' >> "$CODEX_HOME/.fixture-sends"
+                    result='{"turn":{"id":"fixture-continued-turn"}}'
+                    completes=true ;;
+                *) exit 5 ;;
+            esac
+            request_id=$(printf '%s\n' "$request" | /usr/bin/sed -nE 's/.*"id":([[:digit:]]+)[,}].*/\1/p')
+            [ -n "$request_id" ] || exit 6
+            if [ "$completes" = true ]; then
+                printf '%s\n' '{"method":"turn/started","params":{"threadId":"fixture-s-47","turn":{"id":"fixture-continued-turn"}}}'
+            fi
+            printf '{"id":%s,"result":%s}\n' "$request_id" "$result"
+            if [ "$completes" = true ]; then
+                printf '%s\n' '{"method":"turn/completed","params":{"threadId":"fixture-s-47","turn":{"id":"fixture-continued-turn","status":"completed"}}}'
+            fi
+        done
+        """#
+    }
+
+    @MainActor
+    private final class StartupProvider: ProviderSession {
+        var onEvent: ((ProviderEvent) -> Void)?
+        private(set) var isRunning = false
+        private let identity: String
+        private let pauses: Bool
+        private var startup: CheckedContinuation<Void, Never>?
+        private var startupObserver: CheckedContinuation<Void, Never>?
+
+        init(identity: String, pauses: Bool = false) {
+            self.identity = identity
+            self.pauses = pauses
+        }
+
+        func start() async throws -> String {
+            isRunning = true
+            if pauses {
+                await withCheckedContinuation {
+                    startup = $0
+                    startupObserver?.resume()
+                    startupObserver = nil
+                }
+            }
+            return identity
+        }
+
+        func waitForStart() async {
+            if startup != nil { return }
+            await withCheckedContinuation { startupObserver = $0 }
+        }
+
+        func finishStart() {
+            startup?.resume()
+            startup = nil
+        }
+
+        func stop() { isRunning = false }
+        func send(_ input: TurnInput) async throws {}
+        func interrupt() async {}
+        func resolveApproval(_ requestID: String, optionID: String) {}
+        func answerQuestion(_ requestID: String, answers: [String: [String]]) {}
+        func compact() async throws {}
+    }
+}

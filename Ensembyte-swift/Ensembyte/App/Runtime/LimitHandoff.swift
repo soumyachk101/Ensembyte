@@ -1,78 +1,50 @@
+/**
+ * [INPUT]: Uses the source checkpoint identity, approved user text, and a read-only Git summary.
+ * [OUTPUT]: Builds a bounded draft and binds it to the approved destination in a handoff intent.
+ * [POS]: Converts the runtime handoff preview into the data Core can persist and restore.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
-/// The message a chat that stopped on its provider's usage limit hands to the new chat
-/// taking the work over: the request it was answering and what it had already done in
-/// that turn, so another model can finish it.
-enum LimitHandoff {
-    /// The hand-off text for the chat's last turn.
-    @MainActor
-    static func text(for runtime: ThreadRuntime, title: String) -> String {
-        let turnID = runtime.turns.last?.id
-        let turn = turnID.map { id in runtime.entries.filter { $0.turnID == id } } ?? runtime.entries
+struct LimitHandoff: Sendable {
+    let sourceThreadID: UUID
+    let checkpointID: UUID
+    let provider: ProviderKind
+    let sourceAccountID: UUID?
+    let completedTools: Int
+    let gitState: String
 
-        var request: String?
-        for entry in runtime.entries.reversed() {
-            if case .user(let message) = entry.item.content {
-                request = flatten(message.text)
-                break
-            }
-        }
-        let requestText = request ?? "(the request was not recorded)"
-
-        var lines: [String] = []
-        for entry in turn {
-            guard lines.count < 40 else { break }
-            switch entry.item.content {
-            case .assistant(let message):
-                let flat = flatten(message.text)
-                guard !flat.isEmpty else { continue }
-                if flat.count > 400 {
-                    lines.append("- It said: " + String(flat.prefix(400)) + "…")
-                } else {
-                    lines.append("- It said: " + flat)
-                }
-            case .tool(let call):
-                var line = "- It ran: " + call.title
-                if !call.edits.isEmpty {
-                    var seen: [String] = []
-                    for edit in call.edits where !seen.contains(edit.path) {
-                        seen.append(edit.path)
-                    }
-                    var suffix = seen.prefix(5).joined(separator: ", ")
-                    if seen.count > 5 { suffix += " and \(seen.count - 5) more" }
-                    line += " (changed \(suffix))"
-                }
-                lines.append(line)
-            default:
-                break
-            }
-        }
-
-        var paths: [String] = []
-        for entry in turn {
-            if case .tool(let call) = entry.item.content {
-                for edit in call.edits where !paths.contains(edit.path) {
-                    paths.append(edit.path)
-                    if paths.count == 20 { break }
-                }
-            }
-            if paths.count == 20 { break }
-        }
-
-        var blocks: [String] = []
-        blocks.append("Continue the work from the chat \"\(title)\". It stopped when its provider's usage limit was reached, and it will not continue there.")
-        blocks.append("The request it was answering:\n\n\(requestText)")
-        if !lines.isEmpty {
-            blocks.append("What it had already done in that turn:\n\n" + lines.joined(separator: "\n"))
-        }
-        if !paths.isEmpty {
-            blocks.append("Files it had changed:\n\n" + paths.map { "- " + $0 }.joined(separator: "\n"))
-        }
-        blocks.append("Take it over from here and finish it, asking me about anything unclear.")
-        return blocks.joined(separator: "\n\n")
+    func intent(to accountID: UUID, destinationThreadID: UUID, objective: String, remaining: String,
+                sourceProviderSessionID: String, accountHomePaths: [String] = []) -> ContinuationHandoffIntent? {
+        guard accountID != sourceAccountID,
+              !sourceProviderSessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return ContinuationHandoffIntent(sourceThreadID: sourceThreadID, sourceCheckpointID: checkpointID,
+            destinationThreadID: destinationThreadID, destinationAccountID: accountID, destinationProvider: provider,
+            draftText: draft(objective: objective, remaining: remaining,
+                             excluding: [sourceProviderSessionID] + accountHomePaths))
     }
 
-    private static func flatten(_ text: String) -> String {
-        text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+    func draft(objective: String, remaining: String, excluding secrets: [String] = []) -> String {
+        let cleanObjective = Self.safeText(objective, excluding: secrets)
+        let cleanRemaining = Self.safeText(remaining, excluding: secrets)
+        let cleanGitState = gitState.range(of: #"\AHEAD (?:[0-9a-f]{12}|unavailable), [0-9]{1,19} changed paths\.\z"#,
+                                            options: .regularExpression) != nil
+            ? gitState : "Git status is unavailable."
+        return """
+        Objective: \(cleanObjective)
+
+        Completed work: The source turn recorded \(max(0, completedTools)) completed tool operations.
+
+        Remaining work: \(cleanRemaining.isEmpty ? "Review the workspace and determine what remains." : cleanRemaining)
+
+        Source Git state: \(cleanGitState)
+        """
+    }
+
+    private static func safeText(_ value: String, excluding secrets: [String]) -> String {
+        let sanitized = ContinuationHandoffIntent.sanitized(value, excluding: secrets)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(String.UnicodeScalarView(sanitized.unicodeScalars.prefix(2_000)))
     }
 }

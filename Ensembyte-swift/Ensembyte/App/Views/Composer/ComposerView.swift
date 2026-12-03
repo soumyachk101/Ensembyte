@@ -171,6 +171,16 @@ struct ComposerView: View {
         // while the text grows upward; the attach button stays on the first line's. A
         // dictation in progress shows its status above the row.
         VStack(alignment: .leading, spacing: 8) {
+            if runtime.hasHandoffDraft {
+                Button("Discard recovered handoff") { Task { await runtime.discardHandoffDraft() } }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            if let thread, thread.provider.supportsAccounts, thread.providerAccountID == nil,
+               thread.providerSessionID != nil, !thread.isArchived,
+               model.providers.accounts.accounts(for: thread.provider).count > 1 {
+                LegacySessionAccountPicker(thread: thread)
+            }
             ComposerDictationStatus(dictation: dictation)
             HStack(alignment: .top, spacing: 4) {
                 AttachButton(

@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses Core message, provider, and continuation checkpoint values.
+ * [OUTPUT]: Defines transcript entries, turn records, and thread records with optional unsent handoff metadata.
+ * [POS]: Supplies the conversation schema to runtime, storage, and timeline views.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 import ImageIO
 
@@ -330,6 +336,7 @@ struct Notice: Codable, Hashable, Sendable {
 /// and the notice's row reads that chat's wait and outcome from it.
 struct LimitNotice: Codable, Hashable, Sendable {
     var threadID: UUID
+    var checkpointID: UUID? = nil
 }
 
 enum TurnStatus: String, Codable, Sendable {
@@ -429,6 +436,12 @@ struct ThreadTurnReference: Codable, Equatable, Sendable {
     var revision: UInt64
 }
 
+/**
+ * [INPUT]: Uses timeline records, forwarded context, continuation checkpoints, and approved handoff intents.
+ * [OUTPUT]: Persists the thread transcript, source continuation state, and destination draft metadata.
+ * [POS]: Combines the readable transcript with optional state for thread storage.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 struct ThreadDocument: Codable, Equatable, Sendable {
     var threadID: UUID
     /// Nil identifies the legacy, self-contained document format.
@@ -442,6 +455,8 @@ struct ThreadDocument: Codable, Equatable, Sendable {
     /// The forwarded chat this thread continues, when the user opened it with one. Nil for
     /// a thread that started here. Optional, so threads stored before it still decode.
     var continuation: ThreadContinuation? = nil
+    var continuationCheckpoint: ContinuationCheckpoint? = nil
+    var handoffDraft: ContinuationHandoffIntent? = nil
 
     init(threadID: UUID) {
         self.threadID = threadID
@@ -458,5 +473,13 @@ struct ThreadDocument: Codable, Equatable, Sendable {
         followUps = container.value(.followUps, default: [Lenient<FollowUpPrompt>]()).compactMap(\.value)
         hydraMerges = container.value(.hydraMerges, default: [Lenient<HydraMergeRecord>]()).compactMap(\.value)
         continuation = container.value(.continuation, default: nil)
+        let checkpoint: ContinuationCheckpoint? = container.value(.continuationCheckpoint, default: nil)
+        if let handoff = checkpoint?.approvedHandoff {
+            continuationCheckpoint = handoff.sourceThreadID == threadID ? checkpoint : nil
+        } else {
+            continuationCheckpoint = checkpoint
+        }
+        let storedDraft: ContinuationHandoffIntent? = container.value(.handoffDraft, default: nil)
+        handoffDraft = storedDraft?.destinationThreadID == threadID ? storedDraft : nil
     }
 }
