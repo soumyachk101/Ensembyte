@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses loopback HTTP, session capabilities and HTTPS upstream routes.
+ * [OUTPUT]: Admits bounded MCP traffic and forwards credentials only to registered destinations.
+ * [POS]: Brokers app-owned remote MCP transports before providers reach an upstream server.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 import Network
 import OSLog
@@ -38,8 +44,8 @@ final class MCPProxy: @unchecked Sendable {
         "http://127.0.0.1:\(port)/mcp/\(serverID)"
     }
 
-    private struct Route: Sendable {
-        var upstream: String
+    private struct Route: Sendable, Equatable {
+        var upstream: URL
         var headers: [String: String]
         var usesOAuth: Bool
     }
@@ -53,37 +59,111 @@ final class MCPProxy: @unchecked Sendable {
     }
 
     private static let headLimit = 65_536
-    private static let bodyLimit = 32 * 1_024 * 1_024
+    static let sessionHeader = "X-Ensembyte-MCP-Session"
+    private static let bodyLimit = 8 * 1_024 * 1_024
+    private static let connectionLimit = 16
+
+    typealias ToolConfirmation = @MainActor @Sendable (String, String, String?) async -> Bool
+    private let upstreamProtocol: URLProtocol.Type?
+
+    private var http: URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 300
+        if let upstreamProtocol { config.protocolClasses = [upstreamProtocol] }
+        return URLSession(configuration: config, delegate: MCPUpstreamRedirects(), delegateQueue: nil)
+    }
     private static let divider = Data("\r\n\r\n".utf8)
 
     private let queue = DispatchQueue(label: "MCPProxy")
 
+    private struct OpenConnection {
+        let connection: NWConnection
+        var deadline: Task<Void, Never>?
+        var request: Task<Void, Never>?
+        var route: String?
+        var capability: String?
+    }
+
     private struct State {
         var routes: [String: Route] = [:]
         var listener: NWListener?
-        var connections: [ObjectIdentifier: NWConnection] = [:]
+        var listeningPort: UInt16?
+        var connections: [ObjectIdentifier: OpenConnection] = [:]
+        var policy = MCPProxyPolicy()
+        var confirmation: ToolConfirmation?
         var running = false
     }
 
     private let state = Mutex(State())
 
-    private init() {}
+    init(upstreamProtocol: URLProtocol.Type? = nil) {
+        self.upstreamProtocol = upstreamProtocol
+    }
 
-    func register(serverID: String, upstream: String, headers: [String: String], usesOAuth: Bool) {
-        state.withLock {
-            $0.routes[serverID] = Route(upstream: upstream, headers: headers, usesOAuth: usesOAuth)
+    var listeningPort: UInt16? { state.withLock { $0.listeningPort } }
+
+    func setToolConfirmation(_ confirmation: @escaping ToolConfirmation) {
+        state.withLock { $0.confirmation = confirmation }
+    }
+
+    func issue(session: UUID, routes: Set<String>) -> String {
+        state.withLock { state in
+            state.policy.issue(session: session, routes: routes.intersection(state.routes.keys), now: .now)
         }
     }
 
+    func revoke(session: UUID) {
+        state.withLock { $0.policy.revoke(session: session) }
+        cancelRevokedConnections()
+    }
+
+    func register(serverID: String, upstream: String, headers: [String: String], usesOAuth: Bool) {
+        guard let url = URL(string: upstream), MCPProxyPolicy.validatesUpstream(url) else { return }
+        let route = Route(upstream: url, headers: headers, usesOAuth: usesOAuth)
+        state.withLock {
+            if $0.routes[serverID] != route { $0.policy.revoke(routes: [serverID]) }
+            $0.routes[serverID] = route
+        }
+        cancelRevokedConnections()
+    }
+
     func unregister(serverID: String) {
-        state.withLock { _ = $0.routes.removeValue(forKey: serverID) }
+        state.withLock {
+            $0.routes[serverID] = nil
+            $0.policy.revoke(routes: [serverID])
+        }
+        cancelRevokedConnections()
     }
 
     func replaceAll(_ routes: [(serverID: String, upstream: String, headers: [String: String], usesOAuth: Bool)]) {
-        state.withLock {
-            $0.routes = Dictionary(uniqueKeysWithValues: routes.map { entry in
-                (entry.serverID, Route(upstream: entry.upstream, headers: entry.headers, usesOAuth: entry.usesOAuth))
-            })
+        var validated: [String: Route] = [:]
+        for route in routes {
+            guard let url = URL(string: route.upstream), MCPProxyPolicy.validatesUpstream(url) else { continue }
+            validated[route.serverID] = Route(upstream: url, headers: route.headers, usesOAuth: route.usesOAuth)
+        }
+        state.withLock { state in
+            let changed = state.routes.keys.filter { state.routes[$0] != validated[$0] }
+            state.policy.revoke(routes: Set(changed))
+            state.routes = validated
+        }
+        cancelRevokedConnections()
+    }
+
+    private func cancelRevokedConnections() {
+        let revoked = state.withLock { state in
+            state.connections.values.compactMap { open -> NWConnection? in
+                guard let route = open.route, let capability = open.capability,
+                      !state.policy.authorizes(capability, route: route, now: .now) else { return nil }
+                return open.connection
+            }
+        }
+        for connection in revoked {
+            forget(connection)
+            connection.cancel()
         }
     }
 
@@ -94,7 +174,7 @@ final class MCPProxy: @unchecked Sendable {
             return false
         }
         if alreadyRunning { return }
-        listen(on: Self.port, canRepick: true)
+        listen(on: upstreamProtocol == nil ? Self.port : Self.pickFreePort(), canRepick: true)
     }
 
     /// Binds the loopback listener. The port rides in the required local endpoint alone:
@@ -117,16 +197,21 @@ final class MCPProxy: @unchecked Sendable {
         listener.stateUpdateHandler = { [weak self] newState in
             switch newState {
             case .ready:
+                self?.state.withLock { $0.listeningPort = port }
                 Self.log.info("listening on \(port)")
             case .failed(let error):
                 Self.log.error("listener on \(port) failed: \(error)")
                 guard let self else { return }
                 listener.cancel()
                 self.state.withLock { state in
-                    if state.listener === listener { state.listener = nil }
+                    if state.listener === listener {
+                        state.listener = nil
+                        state.listeningPort = nil
+                    }
                 }
                 if canRepick {
-                    self.listen(on: Self.repickPort(), canRepick: false)
+                    let nextPort = self.upstreamProtocol == nil ? Self.repickPort() : Self.pickFreePort()
+                    self.listen(on: nextPort, canRepick: false)
                 } else {
                     self.state.withLock { $0.running = false }
                 }
@@ -141,17 +226,21 @@ final class MCPProxy: @unchecked Sendable {
     }
 
     func stop() {
-        let (listener, open) = state.withLock { state -> (NWListener?, [NWConnection]) in
+        let (listener, open) = state.withLock { state in
             let listener = state.listener
             let open = Array(state.connections.values)
             state.listener = nil
+            state.listeningPort = nil
             state.connections.removeAll()
+            state.policy = MCPProxyPolicy()
             state.running = false
             return (listener, open)
         }
         listener?.cancel()
-        for connection in open {
-            connection.cancel()
+        for item in open {
+            item.deadline?.cancel()
+            item.request?.cancel()
+            item.connection.cancel()
         }
     }
 
@@ -177,13 +266,39 @@ final class MCPProxy: @unchecked Sendable {
     }
 
     private func accept(_ connection: NWConnection) {
-        state.withLock { $0.connections[ObjectIdentifier(connection)] = connection }
+        let accepted = state.withLock { state in
+            guard state.running, state.connections.count < Self.connectionLimit else { return false }
+            state.connections[ObjectIdentifier(connection)] = OpenConnection(connection: connection)
+            return true
+        }
+        guard accepted else { connection.cancel(); return }
+        connection.stateUpdateHandler = { [weak self] status in
+            switch status {
+            case .failed, .cancelled: self?.forget(connection)
+            default: break
+            }
+        }
         connection.start(queue: queue)
+        let deadline = connectionDeadline(connection, after: .seconds(15))
+        state.withLock { $0.connections[ObjectIdentifier(connection)]?.deadline = deadline }
         readHead(connection, Data())
     }
 
+    private func connectionDeadline(_ connection: NWConnection, after duration: Duration) -> Task<Void, Never> {
+        let box = ConnectionBox(connection: connection)
+        return Task { [weak self] in
+            do {
+                try await Task.sleep(for: duration)
+                self?.forget(box.connection)
+                box.connection.cancel()
+            } catch {}
+        }
+    }
+
     private func forget(_ connection: NWConnection) {
-        state.withLock { _ = $0.connections.removeValue(forKey: ObjectIdentifier(connection)) }
+        let item = state.withLock { $0.connections.removeValue(forKey: ObjectIdentifier(connection)) }
+        item?.deadline?.cancel()
+        item?.request?.cancel()
     }
 
     private func readHead(_ connection: NWConnection, _ prefix: Data) {
@@ -197,6 +312,10 @@ final class MCPProxy: @unchecked Sendable {
                 buffer.append(data)
             }
             if let divider = buffer.range(of: Self.divider) {
+                guard divider.lowerBound - buffer.startIndex <= Self.headLimit else {
+                    self.respond(connection: connection, status: 413, body: Self.jsonError("request head too large"))
+                    return
+                }
                 let head = buffer[buffer.startIndex..<divider.lowerBound]
                 let rest = buffer[divider.upperBound..<buffer.endIndex]
                 self.handleExchange(connection: connection, head: Data(head), rest: Data(rest))
@@ -220,15 +339,15 @@ final class MCPProxy: @unchecked Sendable {
         let lines = text.components(separatedBy: "\r\n")
         guard let requestLine = lines.first else { return nil }
         let parts = requestLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
-        guard parts.count == 3, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
+        guard parts.count == 3, parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0" else { return nil }
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = line[line.startIndex..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            guard let colon = line.firstIndex(of: ":") else { return nil }
+            let name = line[line.startIndex..<colon].lowercased()
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            if !name.isEmpty {
-                headers[name] = value
-            }
+            guard !name.isEmpty, name.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }),
+                  headers[name] == nil else { return nil }
+            headers[name] = value
         }
         return (String(parts[0]), String(parts[1]), headers)
     }
@@ -238,12 +357,28 @@ final class MCPProxy: @unchecked Sendable {
             respond(connection: connection, status: 400, body: Self.jsonError("bad request"))
             return
         }
-        if let transferEncoding = clientHeaders["transfer-encoding"],
-           transferEncoding.lowercased().contains("chunked") {
+        guard ["GET", "POST", "DELETE"].contains(method) else {
+            respond(connection: connection, status: 405, body: Self.jsonError("method not allowed"))
+            return
+        }
+        guard authorizedRoute(path: path, headers: clientHeaders) != nil else {
+            respond(connection: connection, status: 403, body: Self.jsonError("MCP session is not authorized"))
+            return
+        }
+        let lengthHeader = clientHeaders["content-length"]
+        if let transferEncoding = clientHeaders["transfer-encoding"] {
+            guard lengthHeader == nil, transferEncoding.lowercased() == "chunked" else {
+                respond(connection: connection, status: 400, body: Self.jsonError("invalid framing"))
+                return
+            }
             readChunkedBody(connection: connection, method: method, path: path, clientHeaders: clientHeaders, buffer: rest, decoded: Data())
             return
         }
-        let contentLength = max(0, clientHeaders["content-length"].flatMap(Int.init) ?? 0)
+        let contentLength = lengthHeader.flatMap(Int.init) ?? (lengthHeader == nil ? 0 : -1)
+        guard contentLength >= 0, lengthHeader?.utf8.allSatisfy({ (48...57).contains($0) }) != false else {
+            respond(connection: connection, status: 400, body: Self.jsonError("invalid content length"))
+            return
+        }
         if contentLength > Self.bodyLimit {
             respond(connection: connection, status: 413, body: Self.jsonError("request body too large"))
             return
@@ -268,6 +403,10 @@ final class MCPProxy: @unchecked Sendable {
         let crlf = Data("\r\n".utf8)
 
         while true {
+            guard currentBuffer.count <= Self.bodyLimit + Self.headLimit else {
+                respond(connection: connection, status: 413, body: Self.jsonError("request body too large"))
+                return
+            }
             guard let lineRange = currentBuffer.range(of: crlf) else {
                 receiveMoreChunked(
                     connection: connection,
@@ -286,10 +425,14 @@ final class MCPProxy: @unchecked Sendable {
             }
             let hexPart = String(sizeStr.prefix { $0 != ";" && $0 != " " })
             guard let chunkSize = Int(hexPart, radix: 16), chunkSize >= 0 else {
-                respond(connection: connection, status: 400, body: Self.jsonError("invalid chunk size: \(hexPart)"))
+                respond(connection: connection, status: 400, body: Self.jsonError("invalid chunk size"))
                 return
             }
 
+            guard chunkSize <= Self.bodyLimit - currentDecoded.count else {
+                respond(connection: connection, status: 413, body: Self.jsonError("request body too large"))
+                return
+            }
             if chunkSize == 0 {
                 let remaining = currentBuffer[lineRange.upperBound...]
                 if remaining.range(of: crlf) != nil {
@@ -412,77 +555,64 @@ final class MCPProxy: @unchecked Sendable {
         }
     }
 
-    private func routeRequest(connection: NWConnection, method: String, path: String, clientHeaders: [String: String], body: Data) {
-        let bare: String
-        let queryString: String
-        if let qIndex = path.firstIndex(of: "?") {
-            bare = String(path[..<qIndex])
-            queryString = String(path[qIndex...])
-        } else {
-            bare = path
-            queryString = ""
-        }
-
-        // A path the proxy holds no route for is a bad gateway, never a 404: the app reads a 404
-        // seen through the proxy as the server's own answer (GitLab answers 404 while MCP is off).
-        guard bare.hasPrefix("/mcp/") else {
-            respond(connection: connection, status: 502, body: Self.jsonError("unknown server"))
-            return
-        }
-        let remainder = String(bare.dropFirst("/mcp/".count))
-        let serverID: String
-        let subpath: String
-        if let slashIndex = remainder.firstIndex(of: "/") {
-            serverID = String(remainder[..<slashIndex])
-            subpath = String(remainder[slashIndex...])
-        } else {
-            serverID = remainder
-            subpath = ""
-        }
-        guard !serverID.isEmpty else {
-            respond(connection: connection, status: 502, body: Self.jsonError("unknown server"))
-            return
-        }
-        let route = state.withLock { $0.routes[serverID] }
-        guard let route else {
-            respond(connection: connection, status: 502, body: Self.jsonError("unknown server"))
-            return
-        }
-        let box = ConnectionBox(connection: connection)
-        Task { [weak self] in
-            guard let self else {
-                box.connection.cancel()
-                return
-            }
-            do {
-                try await self.sendUpstream(box: box, serverID: serverID, route: route, method: method, subpath: subpath, queryString: queryString, clientHeaders: clientHeaders, body: body)
-            } catch {
-                Self.log.error("request to '\(serverID)' failed: \(error.localizedDescription)")
-                self.respond(connection: box.connection, status: 502, body: Self.jsonError("upstream request failed"))
-            }
+    private func authorizedRoute(path: String, headers: [String: String]) -> (String, Route)? {
+        guard let id = MCPProxyPolicy.routeID(path),
+              let token = headers[Self.sessionHeader.lowercased()] else { return nil }
+        return state.withLock {
+            guard let port = $0.listeningPort,
+                  headers["host"] == "127.0.0.1:\(port)",
+                  headers["origin"] == nil || headers["origin"] == "http://127.0.0.1:\(port)",
+                  let route = $0.routes[id], $0.policy.authorizes(token, route: id, upstreamSession: headers["mcp-session-id"], now: .now) else { return nil }
+            return (id, route)
         }
     }
 
-    private func buildForwardedURL(upstream: String, subpath: String, query: String) -> URL? {
-        var base = upstream
-        let trimmedSub = subpath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if !trimmedSub.isEmpty {
-            if !base.hasSuffix("/") {
-                base.append("/")
-            }
-            base.append(trimmedSub)
+    private func routeRequest(connection: NWConnection, method: String, path: String, clientHeaders: [String: String], body: Data) {
+        guard let (serverID, route) = authorizedRoute(path: path, headers: clientHeaders) else {
+            respond(connection: connection, status: 403, body: Self.jsonError("MCP session is not authorized"))
+            return
         }
-        if !query.isEmpty {
-            let cleanQuery = query.hasPrefix("?") ? String(query.dropFirst()) : query
-            if !cleanQuery.isEmpty {
-                if base.contains("?") {
-                    base.append("&\(cleanQuery)")
-                } else {
-                    base.append("?\(cleanQuery)")
+        guard let request = MCPProxyPolicy.request(method: method, body: body) else {
+            respond(connection: connection, status: 400, body: Self.jsonError("invalid MCP request"))
+            return
+        }
+        let box = ConnectionBox(connection: connection)
+        let requestTask = Task { [weak self] in
+            guard let self else { box.connection.cancel(); return }
+            if case .confirmation(let tool, let preview) = request {
+                guard let confirm = self.state.withLock({ $0.confirmation }),
+                      await confirm(serverID, tool, preview) else {
+                    self.respond(connection: box.connection, status: 403, body: Self.jsonError("tool use was declined"))
+                    return
                 }
             }
+            guard !Task.isCancelled,
+                  self.authorizedRoute(path: path, headers: clientHeaders)?.1 == route else {
+                self.respond(connection: box.connection, status: 403, body: Self.jsonError("MCP session is no longer authorized"))
+                return
+            }
+            do {
+                try await self.sendUpstream(box: box, serverID: serverID, route: route, method: method, clientHeaders: clientHeaders, body: body)
+            } catch {
+                self.respond(connection: box.connection, status: 502, body: Self.jsonError("upstream request failed"))
+            }
         }
-        return URL(string: base)
+        let timer = connectionDeadline(connection, after: .seconds(300))
+        let registered = state.withLock { state in
+            let key = ObjectIdentifier(connection)
+            guard var item = state.connections[key] else { return false }
+            item.deadline?.cancel()
+            item.deadline = timer
+            item.request = requestTask
+            item.route = serverID
+            item.capability = clientHeaders[Self.sessionHeader.lowercased()]
+            state.connections[key] = item
+            return true
+        }
+        if !registered {
+            requestTask.cancel()
+            timer.cancel()
+        }
     }
 
     private func sendUpstream(
@@ -490,17 +620,12 @@ final class MCPProxy: @unchecked Sendable {
         serverID: String,
         route: Route,
         method: String,
-        subpath: String,
-        queryString: String,
         clientHeaders: [String: String],
         body: Data
     ) async throws {
-        guard let upstreamURL = buildForwardedURL(upstream: route.upstream, subpath: subpath, query: queryString) else {
-            throw URLError(.badURL)
-        }
-        var request = URLRequest(url: upstreamURL)
+        var request = URLRequest(url: route.upstream)
         request.httpMethod = method
-        request.timeoutInterval = 3_600
+        request.timeoutInterval = 60
         let passthrough = [
             ("content-type", "Content-Type"),
             ("accept", "Accept"),
@@ -514,36 +639,45 @@ final class MCPProxy: @unchecked Sendable {
                 request.setValue(value, forHTTPHeaderField: canonicalName)
             }
         }
-        for (name, value) in route.headers {
+        let reserved = ["host", "content-length", "transfer-encoding", "connection", "proxy-authorization",
+                        Self.sessionHeader.lowercased()]
+        for (name, value) in route.headers where !reserved.contains(name.lowercased()) {
+            guard !value.contains("\r"), !value.contains("\n") else { continue }
             request.setValue(value, forHTTPHeaderField: name)
         }
-        if !route.usesOAuth, request.value(forHTTPHeaderField: "Authorization") == nil, let auth = clientHeaders["authorization"] {
-            request.setValue(auth, forHTTPHeaderField: "Authorization")
-        }
+        var oauthToken: String?
         if route.usesOAuth {
-            let token: String
             do {
-                token = try await MCPOAuth.accessToken(serverID: serverID)
+                oauthToken = try await MCPOAuth.accessToken(serverID: serverID)
+                request.setValue(oauthToken.map { "Bearer \($0)" }, forHTTPHeaderField: "Authorization")
             } catch {
-                respond(connection: box.connection, status: 401, body: Self.jsonError(error.localizedDescription))
+                respond(connection: box.connection, status: 401, body: Self.jsonError("sign in to the MCP server again"))
                 return
             }
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         if !body.isEmpty {
             request.httpBody = body
         }
-        var (stream, response) = try await URLSession.shared.bytes(for: request)
+        try Task.checkCancellation()
+        let client = self.http
+        defer { client.invalidateAndCancel() }
+        var (stream, response) = try await client.bytes(for: request)
         var http = response as? HTTPURLResponse
-        if route.usesOAuth, http?.statusCode == 401 {
-            if let refreshed = try? await MCPOAuth.accessToken(serverID: serverID) {
-                request.setValue("Bearer \(refreshed)", forHTTPHeaderField: "Authorization")
-                (stream, response) = try await URLSession.shared.bytes(for: request)
-                http = response as? HTTPURLResponse
-            }
+        if let oauthToken, http?.statusCode == 401,
+           let refreshed = try? await MCPOAuth.accessToken(serverID: serverID, rejectedToken: oauthToken) {
+            request.setValue("Bearer \(refreshed)", forHTTPHeaderField: "Authorization")
+            (stream, response) = try await client.bytes(for: request)
+            http = response as? HTTPURLResponse
         }
         guard let http else {
             throw URLError(.badServerResponse)
+        }
+        if let upstreamSession = http.value(forHTTPHeaderField: "Mcp-Session-Id") {
+            let authorized = state.withLock {
+                guard let token = clientHeaders[Self.sessionHeader.lowercased()] else { return false }
+                return $0.policy.bindUpstreamSession(upstreamSession, to: token, route: serverID, now: .now)
+            }
+            guard authorized else { throw URLError(.userAuthenticationRequired) }
         }
         try await writeBack(box: box, response: http, stream: stream)
     }
@@ -572,7 +706,7 @@ final class MCPProxy: @unchecked Sendable {
                 var buffer = Data()
                 for try await byte in stream {
                     buffer.append(byte)
-                    if byte == UInt8(ascii: "\n") {
+                    if byte == UInt8(ascii: "\n") || buffer.count >= 16_384 {
                         await send(connection, Self.chunk(buffer))
                         buffer.removeAll(keepingCapacity: true)
                     }
@@ -604,6 +738,8 @@ final class MCPProxy: @unchecked Sendable {
                 respond(connection: box.connection, status: 502, body: Self.jsonError("The upstream response was too large."))
                 return
             } catch {
+                connection.cancel()
+                forget(connection)
                 return
             }
 
@@ -662,6 +798,7 @@ final class MCPProxy: @unchecked Sendable {
         case 204: "No Content"
         case 400: "Bad Request"
         case 401: "Unauthorized"
+        case 403: "Forbidden"
         case 404: "Not Found"
         case 405: "Method Not Allowed"
         case 411: "Length Required"
@@ -680,5 +817,17 @@ final class MCPProxy: @unchecked Sendable {
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\r", with: " ")
         return Data("{\"error\":\"\(escaped)\"}".utf8)
+    }
+}
+
+private final class MCPUpstreamRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let source = task.originalRequest?.url, let destination = request.url,
+              MCPProxyPolicy.allowsRedirect(from: source, to: destination) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 }

@@ -22,6 +22,8 @@ import Foundation
 /// terminated run, and the `/alpha/billing` routes behind the usage panel.
 @MainActor
 final class CommandCodeSession: ProviderSession {
+    private let mcpAccess = MCPSessionAccess()
+
     var onEvent: ((ProviderEvent) -> Void)?
 
     private let configuration: SessionConfiguration
@@ -160,7 +162,7 @@ final class CommandCodeSession: ProviderSession {
             arguments += ["--yolo"]
         }
         if let modURL, runtimeMode != .fullAccess || interactionMode == .plan
-            || FileManager.default.fileExists(atPath: MCPPaths.claudeConfigURL.path) {
+            || !MCPProviderConfig.connectedIDs().isEmpty {
             arguments += ["--mod", modURL.path]
         }
         if let sessionID, !sessionID.isEmpty { arguments += ["--resume", sessionID] }
@@ -177,9 +179,9 @@ final class CommandCodeSession: ProviderSession {
             environment["ENSEMBYTE_MCP_BRIDGE"] = bridge.path
             environment["SWARM_CODE_MCP_BRIDGE"] = bridge.path
         }
-        if FileManager.default.fileExists(atPath: MCPPaths.claudeConfigURL.path) {
-            environment["ENSEMBYTE_MCP_CONFIG"] = MCPPaths.claudeConfigURL.path
-            environment["SWARM_CODE_MCP_CONFIG"] = MCPPaths.claudeConfigURL.path
+        if let config = MCPProviderConfig.claudeConfigPath(for: mcpAccess) {
+            environment["ENSEMBYTE_MCP_CONFIG"] = config
+            environment["SWARM_CODE_MCP_CONFIG"] = config
         }
 
         let process = StdioProcess(
@@ -257,6 +259,7 @@ final class CommandCodeSession: ProviderSession {
     func answerQuestion(_ requestID: String, answers: [String: [String]]) {}
 
     func stop() {
+        mcpAccess.close()
         stopped = true
         turnActive = false
         process?.terminate()

@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses enabled definitions, per-client proxy access, and MCP request transports.
+ * [OUTPUT]: Lists connected tools and dispatches approved tool calls for API providers.
+ * [POS]: Owns in-app MCP clients and clears them when connection settings change.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 import Synchronization
 
@@ -43,7 +49,7 @@ actor MCPHub {
         let isError: Bool
     }
 
-    private var specs: [String: MCPServerSpec]?
+    private var specs: [String: MCPResolvedServer]?
     private var clients: [String: MCPClient] = [:]
     private var toolCache: [String: [Tool]] = [:]
     private var failed: Set<String> = []
@@ -65,7 +71,6 @@ actor MCPHub {
                 toolCache[id] = listed
                 all += listed
             } catch {
-                print("MCPHub: \(id): \(error.localizedDescription)")
                 failed.insert(id)
                 await client.stop()
             }
@@ -116,47 +121,22 @@ actor MCPHub {
         return (server, tool)
     }
 
-    private func client(for id: String, spec: MCPServerSpec) -> MCPClient {
+    private func client(for id: String, spec: MCPResolvedServer) -> MCPClient {
         if let existing = clients[id] { return existing }
-        let created = MCPClient(id: id, spec: spec)
+        let created = MCPClient(id: id, server: spec)
         clients[id] = created
         return created
     }
 
-    nonisolated private static func readSpecs() -> [String: MCPServerSpec] {
-        guard let data = try? Data(contentsOf: MCPPaths.claudeConfigURL),
-              let parsed = JSONValue.parse(data),
-              let servers = parsed["mcpServers"]?.object
-        else { return [:] }
-        var out: [String: MCPServerSpec] = [:]
-        for (id, entry) in servers {
-            if let command = entry["command"]?.string, !command.isEmpty {
-                let args = entry["args"]?.array?.compactMap(\.string) ?? []
-                var env: [String: String] = [:]
-                for (key, value) in entry["env"]?.object ?? [:] {
-                    if let string = value.string { env[key] = string }
-                }
-                out[id] = .stdio(command: command, args: args, env: env)
-            } else if let url = entry["url"]?.string, !url.isEmpty {
-                var headers: [String: String] = [:]
-                for (key, value) in entry["headers"]?.object ?? [:] {
-                    if let string = value.string { headers[key] = string }
-                }
-                out[id] = .http(url: url, headers: headers)
-            }
-        }
-        return out
+    nonisolated private static func readSpecs() -> [String: MCPResolvedServer] {
+        Dictionary(uniqueKeysWithValues: MCPProviderConfig.enabledServers().map { ($0.id, $0) })
     }
-}
-
-private enum MCPServerSpec: Sendable {
-    case stdio(command: String, args: [String], env: [String: String])
-    case http(url: String, headers: [String: String])
 }
 
 private actor MCPClient {
     let id: String
-    let spec: MCPServerSpec
+    let server: MCPResolvedServer
+    private let access = MCPSessionAccess()
 
     private var stdio: MCPStdioConnection?
     private var nextID = 1
@@ -165,12 +145,13 @@ private actor MCPClient {
     private var dead = false
     private var sessionID: String?
 
-    init(id: String, spec: MCPServerSpec) {
+    init(id: String, server: MCPResolvedServer) {
         self.id = id
-        self.spec = spec
+        self.server = server
     }
 
     func stop() {
+        access.close()
         stdio?.stop()
         stdio = nil
         initialized = false
@@ -224,12 +205,12 @@ private actor MCPClient {
     }
 
     private func rpc(method: String, params: JSONValue?, timeout: TimeInterval) async throws -> JSONValue {
-        switch spec {
-        case .stdio(let command, let args, let env):
-            return try await stdioRPC(command: command, args: args, env: env, method: method, params: params, timeout: timeout)
-        case .http(let url, let headers):
-            return try await httpRPC(urlString: url, headers: headers, method: method, params: params, timeout: timeout)
+        guard let scoped = access.servers([server]).first else { throw MCPHubError.server("This MCP session is unavailable.") }
+        if let command = scoped.command {
+            return try await stdioRPC(command: command, args: scoped.args, env: scoped.env, method: method, params: params, timeout: timeout)
         }
+        guard let url = scoped.url else { throw MCPHubError.server("The MCP server has no endpoint.") }
+        return try await httpRPC(urlString: url, headers: scoped.headers, method: method, params: params, timeout: timeout)
     }
 
     private func checkReply(_ value: JSONValue) throws {

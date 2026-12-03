@@ -1,6 +1,23 @@
+/**
+ * [INPUT]: Uses resolved servers and the session's scoped MCP access.
+ * [OUTPUT]: Serializes provider-specific definitions for launch, stdin or environment.
+ * [POS]: Retains enabled server definitions in memory and retires old generated files.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
+import Synchronization
 
 enum MCPProviderConfig {
+    private nonisolated static let enabled = Mutex<[MCPResolvedServer]>([])
+
+    nonisolated static func enabledServers() -> [MCPResolvedServer] {
+        enabled.withLock { $0 }
+    }
+
+    static func servers(for access: MCPSessionAccess) -> [MCPResolvedServer] {
+        access.servers(enabledServers())
+    }
+
     static func claude(_ servers: [MCPResolvedServer]) -> JSONValue {
         var entries: [String: JSONValue] = [:]
         for server in servers {
@@ -80,11 +97,8 @@ enum MCPProviderConfig {
         return .object(["mcpServers": .object(entries)])
     }
 
-    static func acpServers(allowsHTTP: Bool) -> JSONValue {
-        guard let data = try? Data(contentsOf: MCPPaths.claudeConfigURL),
-              let parsed = JSONValue.parse(data),
-              let object = parsed["mcpServers"]?.object, !object.isEmpty
-        else { return .array([]) }
+    static func acpServers(for access: MCPSessionAccess, allowsHTTP: Bool) -> JSONValue {
+        let object = claude(servers(for: access))["mcpServers"]?.object ?? [:]
         var servers: [JSONValue] = []
         for id in object.keys.sorted() {
             let entry = object[id] ?? .null
@@ -102,15 +116,18 @@ enum MCPProviderConfig {
                         "headers": .array(headerList),
                     ]))
                 } else {
-                    var args: [JSONValue] = [.string("-y"), .string("mcp-remote"), .string(url)]
-                    for key in headers.keys.sorted() {
-                        args += [.string("--header"), .string("\(key): \(headers[key]?.string ?? "")")]
+                    var args: [JSONValue] = [.string("-y"), .string("mcp-remote"), .string(url), .string("--silent")]
+                    var environment: [JSONValue] = []
+                    for (index, key) in headers.keys.sorted().enumerated() {
+                        let variable = "ENSEMBYTE_MCP_HEADER_\(index)"
+                        args += [.string("--header"), .string("\(key):${\(variable)}")]
+                        environment.append(.object(["name": .string(variable), "value": headers[key] ?? .null]))
                     }
                     servers.append(.object([
                         "name": .string(id),
                         "command": .string("npx"),
                         "args": .array(args),
-                        "env": .array([]),
+                        "env": .array(environment),
                     ]))
                 }
             } else {
@@ -154,16 +171,10 @@ enum MCPProviderConfig {
     }
 
     static func writeAll(_ servers: [MCPResolvedServer]) {
-        if servers.isEmpty {
-            for url in [MCPPaths.claudeConfigURL, MCPPaths.codexConfigURL, MCPPaths.copilotConfigURL, geminiSettingsURL] {
-                try? FileManager.default.removeItem(at: url)
-            }
-            return
+        enabled.withLock { $0 = servers }
+        for url in [MCPPaths.claudeConfigURL, MCPPaths.codexConfigURL, MCPPaths.copilotConfigURL, geminiSettingsURL] {
+            try? FileManager.default.removeItem(at: url)
         }
-        write(claude(servers), to: MCPPaths.claudeConfigURL)
-        write(codex(servers), to: MCPPaths.codexConfigURL)
-        write(copilot(servers), to: MCPPaths.copilotConfigURL)
-        write(gemini(servers), to: geminiSettingsURL)
     }
 
     // An entry here switches that server off for the session by name. Only the server's own name may be used,
@@ -204,11 +215,8 @@ enum MCPProviderConfig {
         return names.sorted()
     }
 
-    static func codexOverrides() -> JSONValue? {
-        guard let data = try? Data(contentsOf: MCPPaths.codexConfigURL),
-              let parsed = JSONValue.parse(data),
-              var object = parsed["mcp_servers"]?.object, !object.isEmpty
-        else { return nil }
+    static func codexOverrides(for access: MCPSessionAccess) -> JSONValue? {
+        guard var object = codex(servers(for: access))["mcp_servers"]?.object, !object.isEmpty else { return nil }
         // With servers connected in Settings they are the only ones the session sees, so the user's own Codex servers are switched off for this session by name.
         // (`enabled = false` is a config override, the file itself is never touched.)
         for name in codexUserServerNames() where object[name] == nil {
@@ -217,44 +225,26 @@ enum MCPProviderConfig {
         return .object(object)
     }
 
-    static func claudeConfigPath() -> String? {
-        guard serversPresent(in: MCPPaths.claudeConfigURL, key: "mcpServers") else { return nil }
-        return MCPPaths.claudeConfigURL.path
+    static func claudeConfigPath(for access: MCPSessionAccess) -> String? {
+        let servers = servers(for: access)
+        guard !servers.isEmpty else { return nil }
+        return try? access.config(claude(servers), name: "claude.json")
     }
 
-    static func copilotConfigJSON() -> String? {
-        guard let data = try? Data(contentsOf: MCPPaths.copilotConfigURL),
-              let parsed = JSONValue.parse(data),
-              let object = parsed["mcpServers"]?.object, !object.isEmpty
-        else { return nil }
-        return parsed.compactString
+    static func copilotConfigPath(for access: MCPSessionAccess, servers: [MCPResolvedServer]) -> String? {
+        guard !servers.isEmpty else { return nil }
+        return try? access.config(copilot(servers), name: "copilot.json")
     }
 
-    static func geminiSettingsPath() -> String? {
-        guard serversPresent(in: geminiSettingsURL, key: "mcpServers") else { return nil }
-        return geminiSettingsURL.path
+    static func geminiSettingsPath(for access: MCPSessionAccess) -> String? {
+        let servers = servers(for: access)
+        guard !servers.isEmpty else { return nil }
+        return try? access.config(gemini(servers), name: "gemini.json")
     }
 
     static func connectedIDs() -> [String] {
-        guard let data = try? Data(contentsOf: MCPPaths.claudeConfigURL),
-              let parsed = JSONValue.parse(data),
-              let object = parsed["mcpServers"]?.object, !object.isEmpty
-        else { return [] }
-        return object.keys.sorted()
+        enabledServers().map(\.id).sorted()
     }
 
     private static let geminiSettingsURL = MCPPaths.directory.appendingPathComponent("gemini-settings.json")
-
-    private static func write(_ value: JSONValue, to url: URL) {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? value.data(pretty: true).write(to: url, options: .atomic)
-    }
-
-    private static func serversPresent(in url: URL, key: String) -> Bool {
-        guard let data = try? Data(contentsOf: url),
-              let parsed = JSONValue.parse(data),
-              let object = parsed[key]?.object, !object.isEmpty
-        else { return false }
-        return true
-    }
 }

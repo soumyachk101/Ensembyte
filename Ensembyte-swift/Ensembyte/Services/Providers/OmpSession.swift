@@ -30,6 +30,8 @@ import Foundation
 /// so a head's report arrives with the `task` call's result.
 @MainActor
 final class OmpSession: ProviderSession {
+    private let mcpAccess = MCPSessionAccess()
+
     var onEvent: ((ProviderEvent) -> Void)?
 
     private let configuration: SessionConfiguration
@@ -206,9 +208,9 @@ final class OmpSession: ProviderSession {
         var arguments = ["--mode", "rpc-ui", "--approval-mode", "yolo", "--config", settings.path, "-e", extensionURL.path]
         var environment = configuration.environment
         environment["ENSEMBYTE_OMP_GATE"] = gateURL?.path
-        if FileManager.default.fileExists(atPath: MCPPaths.claudeConfigURL.path), let bridge = try? MCPBridge.installBridge() {
+        if let config = MCPProviderConfig.claudeConfigPath(for: mcpAccess), let bridge = try? MCPBridge.installBridge() {
             environment["ENSEMBYTE_MCP_BRIDGE"] = bridge.path
-            environment["ENSEMBYTE_MCP_CONFIG"] = MCPPaths.claudeConfigURL.path
+            environment["ENSEMBYTE_MCP_CONFIG"] = config
         }
         if let model, !model.isEmpty, model != "default", model.contains("/") {
             arguments += ["--model", model]
@@ -392,6 +394,7 @@ final class OmpSession: ProviderSession {
     }
 
     func stop() {
+        mcpAccess.close()
         stopped = true
         process?.terminate()
         process = nil

@@ -1,4 +1,10 @@
 /**
+ * [INPUT]: Uses AppKit application events, the window model, and MCP tool approval requests.
+ * [OUTPUT]: Coordinates launch, termination, notifications, and secure MCP confirmation.
+ * [POS]: Connects operating-system events and approval presentation to the app.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+/**
  * [INPUT]: Uses AppKit lifecycle events, the window manager, and app services.
  * [OUTPUT]: Starts and stops interactive window, notification, and background services.
  * [POS]: Keeps lifecycle side effects out of the isolated XCTest app host.
@@ -24,6 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             Task { await WebsiteCaptures.run(model: windows.model) }
             return
         }
+        MCPProxy.shared.setToolConfirmation { server, tool, preview in
+            await Self.confirmMCPTool(server: server, tool: tool, preview: preview)
+        }
         windows.showMain()
         windows.model.openThreadOnLaunch()
         windows.model.requestNotificationPermission()
@@ -36,6 +45,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if AppUpdater.shared.consumeRelaunchMarker() {
             UpdateInstallProgress.shared.armCelebration()
             windows.showSettings(page: .about)
+        }
+    }
+
+    private static func confirmMCPTool(server: String, tool: String, preview: String?) async -> Bool {
+        guard !Task.isCancelled, let window = NSApp.keyWindow, window.attachedSheet == nil else { return false }
+        let alert = NSAlert()
+        alert.messageText = "Allow this MCP tool?"
+        alert.informativeText = ["\(server) · \(tool)", preview].compactMap { $0 }.joined(separator: "\n\n")
+        alert.addButton(withTitle: "Allow Once").keyEquivalent = ""
+        alert.addButton(withTitle: "Decline").keyEquivalent = "\r"
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                alert.beginSheetModal(for: window) { response in
+                    continuation.resume(returning: response == .alertFirstButtonReturn)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                if window.attachedSheet === alert.window { window.endSheet(alert.window, returnCode: .cancel) }
+            }
         }
     }
 
@@ -65,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         model?.saveBeforeQuit()
         TokenLedger.shared.flushLiveSpend()
         // The MCP servers the hub started go with the app.
+        MCPProxy.shared.stop()
         MCPHub.terminateAll()
     }
 

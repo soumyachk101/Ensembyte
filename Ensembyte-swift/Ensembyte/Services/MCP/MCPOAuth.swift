@@ -181,7 +181,7 @@ enum MCPOAuth {
 
     // MARK: - Tokens
 
-    static func accessToken(serverID: String) async throws -> String {
+    static func accessToken(serverID: String, rejectedToken: String? = nil) async throws -> String {
         guard let stored = MCPKeychain.value(server: serverID, field: "oauth"),
               let json = JSONValue.parse(stored),
               let accessToken = json["access_token"]?.string,
@@ -190,6 +190,7 @@ enum MCPOAuth {
             throw MCPOAuthError.signedOut
         }
         let needsRefresh: Bool = {
+            if let rejectedToken { return rejectedToken == accessToken }
             switch Self.tokenDecision(stored: json) {
             case .noRefresh: return false
             case .refresh: return true
