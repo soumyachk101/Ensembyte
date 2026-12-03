@@ -460,7 +460,7 @@ xcodegen generate
 open Ensembyte.xcodeproj
 ```
 
-SwiftTerm, the only dependency, is fetched by Swift Package Manager. Xcode asks once to trust its build plugin. Build is the check; there is no test target.
+Swift Package Manager resolves SwiftTerm and its dependencies from the committed lockfile. The shared EnsembyteCoreTests scheme builds an unsigned test host. The native test runner isolates its home and skips interactive services. See the [Swift verification instructions](README.md#native-tests-and-ci).
 
 `scripts/package_dmg.sh` stages HiDPI window backdrop, window geometry, and the app icon into every release DMG. Load-bearing invariants: the volume name must be `Ensembyte`, the background must be `/.background.tiff`, the app must be `Ensembyte.app`, and the symlink must be `Applications`. Any mismatch silently breaks Finder window styling.
 

@@ -1,8 +1,22 @@
+/**
+ * [INPUT]: Uses AppDelegate, SwiftUI scenes, and the application runtime.
+ * [OUTPUT]: Starts the interactive app or the isolated XCTest host.
+ * [POS]: Application entry. The test host skips persistent state and background services.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 
 @main
 struct EnsembyteApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    nonisolated static var isUnitTestHost: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.environment["ENSEMBYTE_UNIT_TEST_HOST"] == "1"
+        #else
+        false
+        #endif
+    }
 
     init() {
         // Permanently disallow interactive Keychain UI prompts across the entire app process.
@@ -12,6 +26,7 @@ struct EnsembyteApp: App {
         DCInstallNotificationGuard()
         // Provider processes can exit while we write to them; report EPIPE instead of crashing.
         signal(SIGPIPE, SIG_IGN)
+        guard !Self.isUnitTestHost else { return }
         // Before anything reads settings or the library.
         WebsiteCaptures.prepare()
         LegacyMigration.run()
@@ -23,6 +38,10 @@ struct EnsembyteApp: App {
     var body: some Scene {
         // The windows themselves are AppKit windows owned by WindowManager. This scene only carries the menus.
         Settings { EmptyView() }
-            .commands { AppCommands(model: WindowManager.shared.model) }
+            .commands {
+                if !Self.isUnitTestHost {
+                    AppCommands(model: WindowManager.shared.model)
+                }
+            }
     }
 }
