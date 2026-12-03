@@ -20,6 +20,21 @@ private actor ACPLaunchGate {
     }
 }
 
+struct ACPPeerCapabilities {
+    static let supportedVersion = 1
+    let loadSession: Bool
+    let httpMCP: Bool
+
+    init(response: JSONValue) throws {
+        if let version = response["protocolVersion"], version != .int(Self.supportedVersion) {
+            throw ProviderError.failed("The agent reported an unsupported ACP protocol version.")
+        }
+        let capabilities = response["agentCapabilities"]
+        loadSession = capabilities?["loadSession"]?.bool == true
+        httpMCP = capabilities?["mcpCapabilities"]?["http"]?.bool == true
+    }
+}
+
 /// Drives Agent Client Protocol agents: Cursor, OpenCode, Grok and Devin.
 @MainActor
 final class ACPSession: ProviderSession {
@@ -31,8 +46,7 @@ final class ACPSession: ProviderSession {
     private var connection: JSONRPCConnection?
     private var sessionID: String?
     private var authMethods: [String] = []
-    private var canLoadSessions = false
-    private var supportsHTTPMCP = false
+    private var peerCapabilities: ACPPeerCapabilities?
     private var isReplaying = false
     private var isStopping = false
     private var runtimeMode: RuntimeMode
@@ -119,15 +133,21 @@ final class ACPSession: ProviderSession {
         connection.onRequest = { [weak self] id, method, params in self?.handleRequest(id, method, params) }
         connection.onClose = { [weak self] tail in self?.handleClose(tail) }
         self.connection = connection
+        var started = false
+        defer {
+            if !started {
+                connection.close()
+                self.connection = nil
+            }
+        }
         try connection.start()
 
         let initialized = try await connection.request("initialize", [
-            "protocolVersion": 1,
+            "protocolVersion": .int(ACPPeerCapabilities.supportedVersion),
             "clientCapabilities": clientCapabilities,
             "clientInfo": ["name": "ensembyte", "title": "Ensembyte", "version": .string(AppInfo.version)],
         ])
-        canLoadSessions = initialized["agentCapabilities"]?["loadSession"]?.bool ?? false
-        supportsHTTPMCP = initialized["agentCapabilities"]?["mcpCapabilities"]?["http"]?.bool ?? false
+        peerCapabilities = try ACPPeerCapabilities(response: initialized)
         authMethods = (initialized["authMethods"]?.array ?? []).compactMap { $0["id"]?.string }
         if let state = initialized["_meta"]?["modelState"] { applyModels(state) }
 
@@ -148,6 +168,7 @@ final class ACPSession: ProviderSession {
         guard let sessionID else {
             throw ProviderError.failed("\(configuration.provider.displayName) did not start a session.")
         }
+        started = true
         return sessionID
     }
 
@@ -261,8 +282,8 @@ final class ACPSession: ProviderSession {
     private func openSession(_ connection: JSONRPCConnection) async throws -> JSONValue {
         // The connected servers ride into every new session through ACP's own field,
         // HTTP ones directly where the agent says it speaks HTTP MCP, else through `mcp-remote`.
-        let base: [String: JSONValue] = ["cwd": .string(workingDirectory), "mcpServers": MCPProviderConfig.acpServers(allowsHTTP: supportsHTTPMCP)]
-        if let resumeID = configuration.resumeID, canLoadSessions {
+        let base: [String: JSONValue] = ["cwd": .string(workingDirectory), "mcpServers": MCPProviderConfig.acpServers(allowsHTTP: peerCapabilities?.httpMCP == true)]
+        if let resumeID = configuration.resumeID, peerCapabilities?.loadSession == true {
             var params = base
             params["sessionId"] = .string(resumeID)
             isReplaying = true

@@ -245,4 +245,17 @@ final class ProviderProcessLifecycleTests: XCTestCase {
         XCTAssertFalse(child.isRunning)
     }
 
+    func testACPHandshakeUsesOnlyAdvertisedCapabilitiesAndRejectsOtherVersions() throws {
+        let compatible = try ACPPeerCapabilities(response: [
+            "protocolVersion": 1,
+            "agentCapabilities": ["loadSession": true, "mcpCapabilities": ["http": true]],
+        ])
+        XCTAssertTrue(compatible.loadSession)
+        XCTAssertTrue(compatible.httpMCP)
+        let legacy = try ACPPeerCapabilities(response: [:])
+        XCTAssertFalse(legacy.loadSession)
+        XCTAssertFalse(legacy.httpMCP)
+        XCTAssertThrowsError(try ACPPeerCapabilities(response: ["protocolVersion": 2]))
+    }
+
 }
