@@ -1,0 +1,86 @@
+/**
+ * [INPUT]: Uses provider events and the persisted status of a turn.
+ * [OUTPUT]: Issues session generation tokens and serializes terminal turn claims.
+ * [POS]: Isolates the state transitions shared by ThreadRuntime's provider and lifecycle paths.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+import Foundation
+
+@MainActor
+final class RuntimeSessionCoordinator {
+    private(set) var epoch = 0
+    var session: (any ProviderSession)?
+    private var replacements: [any ProviderSession] = []
+    private var starting: UUID?
+
+    var isStarting: Bool { starting != nil }
+
+    func invalidate() {
+        epoch &+= 1
+    }
+
+    func start(_ candidate: any ProviderSession) async throws -> String {
+        let launch = UUID()
+        starting = launch
+        let generation = epoch
+        defer { if starting == launch { starting = nil } }
+        let identity = try await candidate.start()
+        guard session === candidate, epoch == generation, !Task.isCancelled else {
+            throw CancellationError()
+        }
+        return identity
+    }
+
+    func release(stop: Bool) {
+        invalidate()
+        starting = nil
+        guard let previous = session else { return }
+        session = nil
+        if stop {
+            replacements.append(previous)
+            previous.stop()
+        }
+        Task { [weak self] in
+            guard self?.session !== previous else { return }
+            previous.onEvent = nil
+        }
+    }
+
+    func waitForReplacedSessions() async throws {
+        let generation = epoch
+        let previous = replacements
+        for candidate in previous {
+            await candidate.stopAndWait(timeout: 2)
+            guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
+        }
+        replacements.removeAll { item in previous.contains { $0 === item } }
+    }
+
+    func observe(_ delivery: @escaping @MainActor (ProviderEvent) -> Void) -> (ProviderEvent) -> Void {
+        invalidate()
+        let observedEpoch = epoch
+        return { [weak self] event in
+            guard self?.epoch == observedEpoch else { return }
+            delivery(event)
+        }
+    }
+}
+
+struct RuntimeTerminalGate {
+    private(set) var turnID: UUID?
+
+    mutating func claim(_ id: UUID, active: UUID?, storedStatus: TurnStatus) -> Bool {
+        guard turnID == nil, storedStatus == .running, active == nil || active == id else { return false }
+        turnID = id
+        return true
+    }
+
+    mutating func release(_ id: UUID) {
+        guard turnID == id else { return }
+        turnID = nil
+    }
+
+    mutating func reset() {
+        turnID = nil
+    }
+}

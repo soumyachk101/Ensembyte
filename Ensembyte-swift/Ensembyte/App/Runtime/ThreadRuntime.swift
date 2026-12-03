@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses provider sessions, runtime lifecycle gates, and the app's storage and workspace services.
+ * [OUTPUT]: Coordinates provider sessions and applies conversation state to the timeline and storage.
+ * [POS]: Provides the per-thread runtime facade while lifecycle gates own event admission.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import Foundation
 import SwiftUI
@@ -214,8 +220,9 @@ final class ThreadRuntime {
     private(set) var continuation: ThreadContinuation?
     private(set) var phase: RuntimePhase = .idle
     private(set) var isReverting = false
-    private(set) var approvals: [ApprovalRequest] = []
-    private(set) var questions: [QuestionRequest] = []
+    private var requests = RuntimeRequests()
+    var approvals: [ApprovalRequest] { requests.approvals }
+    var questions: [QuestionRequest] { requests.questions }
     private(set) var backgroundTasks: [String] = []
     private(set) var turnStartedAt: Date?
     /// Bumped whenever the thread's files may differ from what the last diff saw. The diff
@@ -460,8 +467,10 @@ final class ThreadRuntime {
     }
 
     @ObservationIgnored private weak var app: AppModel?
-    @ObservationIgnored private var session: (any ProviderSession)?
-    @ObservationIgnored private var sessionsAwaitingReplacement: [any ProviderSession] = []
+    private var session: (any ProviderSession)? {
+        get { sessionCoordinator.session }
+        set { sessionCoordinator.session = newValue }
+    }
     @ObservationIgnored private var crashInterruptedTurnIDs: Set<UUID> = []
     @ObservationIgnored private var attemptedCodexCrashRecovery = false
     @ObservationIgnored private var providerHistoryOperation: Task<Void, Never>?
@@ -488,16 +497,17 @@ final class ThreadRuntime {
     /// session. Delivered once, with the first ordinary message that goes through the
     /// session; a restarted, retried or explicitly compacted session takes it again
     /// (see `releaseSession`, `compact`).
-    @ObservationIgnored private var continuationSent = false
+    @ObservationIgnored private var continuationDelivery = RuntimeContinuationDelivery()
     /// Which session the runtime is listening to. Every session made carries the count it
     /// was made under, and its events are dropped once the count has moved on: a CLI that
     /// closes long after it was let go used to end the turn that replaced it, take down
     /// the live session with it and leave its process running with nothing holding it.
-    @ObservationIgnored private var sessionEpoch = 0
+    @ObservationIgnored private let sessionCoordinator = RuntimeSessionCoordinator()
+    private var sessionEpoch: Int { sessionCoordinator.epoch }
     /// Whether `ensureSession` is waiting on a session's `start()`. A session that exits
     /// then is reported by that throwing, and `ensureSession` starts over where it can,
     /// so its exit event neither lets the session go nor fails the turn.
-    @ObservationIgnored private var isStartingSession = false
+    private var isStartingSession: Bool { sessionCoordinator.isStarting }
     /// Claude started a turn of its own (a background task it launched finished) while the
     /// previous turn was still being finalized: its events wait here and are replayed into
     /// a turn of their own once `finishTurn` is done with the old one.
@@ -505,13 +515,12 @@ final class ThreadRuntime {
     @ObservationIgnored private var deferredBackgroundTurnEvents: [ProviderEvent] = []
     /// The turn being finalized, claimed before the first suspension: a completion and an
     /// exit can both arrive for one turn, and the second must not finalize it again.
-    @ObservationIgnored private var finishingTurnID: UUID?
+    @ObservationIgnored private var terminalGate = RuntimeTerminalGate()
+    private var finishingTurnID: UUID? { terminalGate.turnID }
     @ObservationIgnored private var entryIndex: [String: TimelineEntry] = [:]
-    @ObservationIgnored private var pendingDeltas: [String: PendingDelta] = [:]
+    @ObservationIgnored private var streamBuffer = RuntimeStreamBuffer()
     @ObservationIgnored private var flushTask: Task<Void, Never>?
-    @ObservationIgnored private var streamByteLengths: [String: Int] = [:]
     @ObservationIgnored private var reasoningStartTimes: [String: Date] = [:]
-    @ObservationIgnored private var pendingFlushBytes = 0
     /// Bumped by anything that changes what `saveNow` writes, so the periodic save
     /// during a quiet stretch finds nothing new and does no work.
     @ObservationIgnored private var saveRevision = 0
@@ -620,18 +629,6 @@ final class ThreadRuntime {
         /// The account's home the CLI runs in: switching the provider's account restarts the
         /// session on the next send, resuming the same conversation from the shared history.
         var accountHome: String?
-    }
-
-    enum DeltaKind {
-        case message
-        case reasoning
-        case toolOutput
-        case plan
-    }
-
-    private struct PendingDelta {
-        var kind: DeltaKind
-        var text: String
     }
 
     init(threadID: UUID, app: AppModel) {
@@ -1530,7 +1527,7 @@ final class ThreadRuntime {
             // spends the one delivery.
             var injectedContinuation = false
             let continuationEpoch = sessionEpoch
-            if let continuation, !continuationSent, SlashCommand.name(in: text) == nil {
+            if let continuation, continuationDelivery.isPending, SlashCommand.name(in: text) == nil {
                 prompt = continuation.prompt + "\n\n" + prompt
                 injectedContinuation = true
             }
@@ -1557,8 +1554,8 @@ final class ThreadRuntime {
             if injectedAntiSlopPolicy, sessionEpoch == antiSlopEpoch {
                 antiSlopFallbackSent = true
             }
-            if injectedContinuation, sessionEpoch == continuationEpoch {
-                continuationSent = true
+            if injectedContinuation {
+                continuationDelivery.didSend(epoch: continuationEpoch, currentEpoch: sessionEpoch)
             }
             // The session has a conversation the provider can resume from here on.
             if let unsentSessionID {
@@ -1719,7 +1716,7 @@ final class ThreadRuntime {
                 }
             }
             do {
-                sessionID = try await candidate.start()
+                sessionID = try await sessionCoordinator.start(candidate)
             } catch where thread.providerSessionID != nil && thread.providerResumeAt == nil && allowNewSession && session === candidate && !Task.isCancelled {
                 // The session that would not resume is let go of entirely, handler and
                 // all, before the one that starts over takes its place.
@@ -1728,7 +1725,7 @@ final class ThreadRuntime {
                 candidate = makeAPISession(resumeID: nil)
                 session = candidate
                 sessionSignature = signature
-                sessionID = try await candidate.start()
+                sessionID = try await sessionCoordinator.start(candidate)
             }
             guard session === candidate, !Task.isCancelled else { throw CancellationError() }
             started = true
@@ -1784,9 +1781,7 @@ final class ThreadRuntime {
         sessionSignature = signature
         let sessionID: String
         var started = false
-        isStartingSession = true
         defer {
-            isStartingSession = false
             if !started {
                 candidate.onEvent = nil
                 if session === candidate {
@@ -1797,7 +1792,7 @@ final class ThreadRuntime {
             }
         }
         do {
-            sessionID = try await candidate.start()
+            sessionID = try await sessionCoordinator.start(candidate)
         } catch where allowNewSession && session === candidate && !Task.isCancelled
             && !(thread.provider == .codex && thread.hydra?.codexHistoryArchived == true
                 && thread.hydra?.ownedCodexSessionID == thread.providerSessionID && thread.providerSessionID != nil)
@@ -1819,7 +1814,7 @@ final class ThreadRuntime {
             candidate = makeSession(resumeID: nil)
             session = candidate
             sessionSignature = signature
-            sessionID = try await candidate.start()
+            sessionID = try await sessionCoordinator.start(candidate)
         }
         guard session === candidate, !Task.isCancelled else { throw CancellationError() }
         started = true
@@ -2099,7 +2094,7 @@ final class ThreadRuntime {
     }
 
     func resolve(_ request: ApprovalRequest, option: ApprovalRequest.Option) {
-        approvals.removeAll { $0.id == request.id }
+        guard requests.consume(request, option: option) else { return }
         if request.kind == .plan, let itemID = request.toolItemID,
            let entry = entryIndex[itemID], case .plan(var plan) = entry.item.content {
             plan.state = option.role == .approve ? .accepted : .dismissed
@@ -2113,7 +2108,7 @@ final class ThreadRuntime {
     }
 
     func answer(_ request: QuestionRequest, answers: [String: [String]]) {
-        questions.removeAll { $0.id == request.id }
+        guard requests.consume(request) else { return }
         let delivered = answerDeliveryHandler()
         guard let session else { delivered(false); return }
         session.answerQuestion(request.id, answers: answers, delivered: delivered)
@@ -2141,7 +2136,7 @@ final class ThreadRuntime {
                 // fallback prefix went with it: the next turn carries the policy again,
                 // and the forwarded context along with it.
                 antiSlopFallbackSent = false
-                continuationSent = false
+                continuationDelivery.reset()
             } catch {
                 appendNotice(.warning, error.localizedDescription)
             }
@@ -2527,11 +2522,8 @@ final class ThreadRuntime {
     /// Only the session observed last is listened to: one observed before it may still
     /// speak as it closes, and nothing it says reaches the thread.
     func observe(_ provider: any ProviderSession) {
-        sessionEpoch += 1
-        let epoch = sessionEpoch
-        provider.onEvent = { [weak self] event in
-            guard let self, self.sessionEpoch == epoch else { return }
-            self.handle(event)
+        provider.onEvent = sessionCoordinator.observe { [weak self] event in
+            self?.handle(event)
         }
     }
 
@@ -2542,7 +2534,6 @@ final class ThreadRuntime {
         backgroundTasks = []
         opensTurnAfterFinish = false
         deferredBackgroundTurnEvents.removeAll()
-        sessionEpoch += 1
         sessionSignature = nil
         unsentSessionID = nil
         // A new session has a new history: whatever the fallback prefix did in the old
@@ -2550,25 +2541,13 @@ final class ThreadRuntime {
         // land in. Reset before any early return, so a session that was never made still
         // leaves the next one to deliver both.
         antiSlopFallbackSent = false
-        continuationSent = false
-        guard let old = session else { return }
-        session = nil
-        if stop {
-            sessionsAwaitingReplacement.append(old)
-            old.stop()
-        }
-        Task { old.onEvent = nil }
+        continuationDelivery.reset()
+        requests.clear()
+        sessionCoordinator.release(stop: stop)
     }
 
     private func waitForReplacedSessions() async throws {
-        let epoch = sessionEpoch
-        let oldSessions = sessionsAwaitingReplacement
-        for old in oldSessions {
-            await old.stopAndWait(timeout: 2)
-            guard sessionEpoch == epoch, !Task.isCancelled else { throw CancellationError() }
-        }
-        // By identity: another start may have waited on and cleared some of these meanwhile.
-        sessionsAwaitingReplacement.removeAll { session in oldSessions.contains { $0 === session } }
+        try await sessionCoordinator.waitForReplacedSessions()
     }
 
     private func recoverCrashedCodexTurn(using codex: CodexSession) {
@@ -2635,7 +2614,7 @@ final class ThreadRuntime {
         opensTurnAfterFinish = false
         let events = deferredBackgroundTurnEvents
         deferredBackgroundTurnEvents.removeAll()
-        finishingTurnID = nil
+        terminalGate.reset()
         closingTurnID = nil
         for event in events { handle(event) }
         return true
@@ -2706,16 +2685,13 @@ final class ThreadRuntime {
         case .artifact(let artifact):
             upsertArtifact(artifact)
         case .approval(let request):
-            approvals.removeAll { $0.id == request.id }
-            approvals.append(request)
+            requests.publish(request)
             app?.threadNeedsAttention(threadID)
         case .question(let request):
-            questions.removeAll { $0.id == request.id }
-            questions.append(request)
+            requests.publish(request)
             app?.threadNeedsAttention(threadID)
         case .requestResolved(let id):
-            approvals.removeAll { $0.id == id }
-            questions.removeAll { $0.id == id }
+            requests.remove(id)
         case .usage(let usage):
             self.usage = usage
             saveRevision += 1
@@ -2761,8 +2737,6 @@ final class ThreadRuntime {
             // the session it replaces still in place, and failed the turn before it.
             if isStartingSession { break }
             releaseSession(stop: false)
-            approvals.removeAll()
-            questions.removeAll()
             if currentTurnID != nil {
                 let name = thread?.provider.displayName ?? "The agent"
                 let turnID = currentTurnID
@@ -2856,28 +2830,22 @@ final class ThreadRuntime {
     /// it out of `currentTurnID`, as a stop during the start of a turn does, so that the
     /// message on its way can no longer be sent.
     private func finishTurn(status: TurnStatus, turnID explicitTurnID: UUID? = nil) async {
-        interruptWatchdog?.cancel()
-        interruptWatchdog = nil
-        headBudget?.cancel()
-        headBudget = nil
-        guard let turnID = explicitTurnID ?? currentTurnID, let turn = turns.first(where: { $0.id == turnID }) else {
+        guard let turnID = explicitTurnID ?? currentTurnID else {
+            guard finishingTurnID == nil else { return }
             phase = .idle
             turnStartedAt = nil
             drainPendingSend()
             return
         }
-        // Claimed before the first suspension below: a completion and an exit can both
-        // arrive for one turn, and the second finalizer finds it taken.
-        guard finishingTurnID != turnID else { return }
-        finishingTurnID = turnID
-        defer { finishingTurnID = nil }
-        // Command diffs land before the turn's own summary counts them, and
-        // while the turn is still current so the snapshots can be compared, including a
-        // command's edits in another checkout it cd'd into.
+        guard let turn = turns.first(where: { $0.id == turnID }),
+              terminalGate.claim(turnID, active: currentTurnID, storedStatus: turn.status) else { return }
+        defer { terminalGate.release(turnID) }
+
+        interruptWatchdog?.cancel()
+        interruptWatchdog = nil
+        headBudget?.cancel()
+        headBudget = nil
         for id in Array(commandTrees.keys) + Array(foreignCommandBases.keys) { settleCommand(id) }
-        // A completion queued behind a stop can arrive after the next turn has begun; the
-        // turn it names is over, and the one running is left alone.
-        guard currentTurnID == nil || currentTurnID == turnID else { return }
         // A finished turn waits for its diffs; a stopped or failed one gives them three
         // seconds and lets the rest land on their own, so Stop never hangs on git.
         closingTurnID = turnID
@@ -2896,8 +2864,7 @@ final class ThreadRuntime {
         }
         currentTurnID = nil
         flushDeltas()
-        approvals.removeAll()
-        questions.removeAll()
+        requests.clear()
         // One pass over the turn's rows: they are closed, and the files their tools
         // reported are collected for the summary below rather than scanned for again.
         var reportedEdits: [FileEdit] = []
@@ -3502,7 +3469,7 @@ final class ThreadRuntime {
     private func remove(_ id: String) {
         entries.removeAll { $0.id == id }
         entryIndex[id] = nil
-        streamByteLengths[id] = nil
+        streamBuffer.forgetRow(id)
         saveRevision += 1
     }
 
@@ -3522,7 +3489,7 @@ final class ThreadRuntime {
         }
     }
 
-    private func queueDelta(_ id: String, _ kind: DeltaKind, _ text: String) {
+    private func queueDelta(_ id: String, _ kind: RuntimeStreamBuffer.Kind, _ text: String) {
         if entryIndex[id] == nil {
             switch kind {
             case .message:
@@ -3543,25 +3510,18 @@ final class ThreadRuntime {
             }
         }
         guard !text.isEmpty else { return }
-        // Prose is flattened as it streams, so a reply can never render an em dash.
-        // Tool output is process text, not the model's own writing, and passes through.
-        let prose = kind == .toolOutput ? text : TextCleanup.withoutEmDashes(text)
-        pendingDeltas[id, default: PendingDelta(kind: kind, text: "")].text += prose
-        if kind != .toolOutput {
-            let base = streamByteLengths[id] ?? {
-                switch entryIndex[id]?.item.content {
-                case .assistant(let message): return message.text.utf8.count
-                case .reasoning(let block): return block.text.utf8.count
-                case .plan(let plan): return plan.markdown.utf8.count
-                default: return 0
-                }
-            }()
-            streamByteLengths[id] = base + prose.utf8.count
-            pendingFlushBytes = max(pendingFlushBytes, base + prose.utf8.count)
-        }
+        let content = entryIndex[id]?.item.content
+        streamBuffer.append(id: id, kind: kind, text: text, existingBytes: {
+            switch content {
+            case .assistant(let message): return message.text.utf8.count
+            case .reasoning(let block): return block.text.utf8.count
+            case .plan(let plan): return plan.markdown.utf8.count
+            default: return 0
+            }
+        }())
         let isHead = thread?.hydra != nil
         if isHead { StreamLoad.shared.noteStreaming(self) }
-        var delay = Self.flushDelay(for: pendingFlushBytes, scrolling: ScrollActivity.shared.isScrolling)
+        var delay = Self.flushDelay(for: streamBuffer.peakProseBytes, scrolling: ScrollActivity.shared.isScrolling)
         if isHead { delay = max(delay, StreamLoad.shared.headFlushDelayMilliseconds) }
         let remaining = Duration.milliseconds(delay) - (ContinuousClock.now - lastFlushAt)
         let firstVisible: Bool
@@ -3635,11 +3595,9 @@ final class ThreadRuntime {
     private func flushDeltas(scheduleSave: Bool = true) {
         flushTask?.cancel()
         flushTask = nil
-        guard !pendingDeltas.isEmpty else { return }
+        let deltas = streamBuffer.drain()
+        guard !deltas.isEmpty else { return }
         lastFlushAt = .now
-        let deltas = pendingDeltas
-        pendingDeltas.removeAll()
-        pendingFlushBytes = 0
         var heard = false
         var streamedRows: [(id: String, delta: String)] = []
         for (id, delta) in deltas {
@@ -3661,7 +3619,7 @@ final class ThreadRuntime {
     }
 
     private func completeMessage(_ id: String, text: String) {
-        streamByteLengths[id] = nil
+        streamBuffer.forgetRow(id)
         let text = TextCleanup.withoutEmDashes(text)
         guard let entry = entryIndex[id] else {
             guard !text.isEmpty else { return }
@@ -3682,7 +3640,7 @@ final class ThreadRuntime {
     }
 
     private func completeReasoning(_ id: String, text: String) {
-        streamByteLengths[id] = nil
+        streamBuffer.forgetRow(id)
         let duration = reasoningStartTimes.removeValue(forKey: id).map { Date().timeIntervalSince($0) }
         let text = TextCleanup.withoutEmDashes(text)
         guard let entry = entryIndex[id], case .reasoning(var block) = entry.item.content else {
@@ -4372,22 +4330,7 @@ final class ThreadRuntime {
         flushDeltas(scheduleSave: false)
         // Positions remain stable when a row is deleted or inserted, so editing one
         // turn never makes all the following turn files dirty just to renumber them.
-        var nextPositions = [Double?](repeating: nil, count: entries.count)
-        var nextKnown: Double?
-        for index in entries.indices.reversed() {
-            nextPositions[index] = nextKnown
-            if let position = itemPositions[entries[index].id] { nextKnown = position }
-        }
-        var previous = 0.0
-        for (offset, entry) in entries.enumerated() {
-            if let position = itemPositions[entry.id] {
-                previous = position
-            } else {
-                let position = nextPositions[offset].map { previous + ($0 - previous) / 2 } ?? (previous + 1)
-                itemPositions[entry.id] = position
-                previous = position
-            }
-        }
+        itemPositions = RuntimeTranscriptPositions.filling(entries.map(\.id), existing: itemPositions)
         var head = ThreadDocument(threadID: threadID)
         let finished = turns.filter { $0.status != .running && $0.id != currentTurnID && $0.id != finishingTurnID }
         let finishedIDs = Set(finished.map(\.id))
@@ -4439,7 +4382,7 @@ private extension TimelineItem.Content {
     /// references, so every flush copied the whole message before appending; releasing
     /// the enum's reference first keeps the string unique and the append amortized
     /// O(delta). Written through the entry's `item`, this is still one observed mutation.
-    mutating func appendStreamed(_ text: String, kind: ThreadRuntime.DeltaKind) -> Bool {
+    mutating func appendStreamed(_ text: String, kind: RuntimeStreamBuffer.Kind) -> Bool {
         switch (kind, self) {
         case (.message, .assistant(var message)):
             self = .todos(TodoList())
