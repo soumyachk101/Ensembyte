@@ -91,6 +91,9 @@ unnecessary.
 Earlier Swift CI used Xcode 16 with a macOS 15 deployment override and
 stopped after building. Swift CI now selects Xcode 26.6 on the arm64 macOS
 26 runner, uses the project deployment target, and uploads XCTest results.
+The isolated GitHub runner trusts the single reviewed SwiftTerm plugin revision.
+Review a dependency update before changing that fingerprint. With a fresh local
+Xcode profile, approve the matching SwiftTerm plugin in Xcode before running tests.
 An incompatible host, a missing SDK, or a missing test result cannot count
 as a pass.
 
