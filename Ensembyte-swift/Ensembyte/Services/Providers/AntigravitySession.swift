@@ -13,6 +13,8 @@ import Foundation
 /// headless envelopes, tool step shapes, `denied_actions`).
 @MainActor
 final class AntigravitySession: ProviderSession {
+    private let mcpAccess = MCPSessionAccess()
+
     var onEvent: ((ProviderEvent) -> Void)?
 
     private let configuration: SessionConfiguration
@@ -87,11 +89,15 @@ final class AntigravitySession: ProviderSession {
             arguments += ["--conversation", resumeID]
         }
 
+        var environment = configuration.environment
+        if let path = MCPProviderConfig.geminiSettingsPath(for: mcpAccess) {
+            environment["GEMINI_CLI_SYSTEM_SETTINGS_PATH"] = path
+        }
         let process = StdioProcess(
             executable: executable,
             arguments: arguments,
             directory: configuration.workingDirectory,
-            environment: configuration.environment
+            environment: environment
         )
         self.process = process
         isStopping = false
@@ -179,6 +185,7 @@ final class AntigravitySession: ProviderSession {
     func answerQuestion(_ requestID: String, answers: [String: [String]]) {}
 
     func stop() {
+        mcpAccess.close()
         isStopping = true
         process?.terminate()
     }

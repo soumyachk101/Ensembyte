@@ -25,6 +25,8 @@ private actor ACPLaunchGate {
 final class ACPSession: ProviderSession {
     private static let launchGate = ACPLaunchGate(spacing: 1.5)
 
+    private let mcpAccess = MCPSessionAccess()
+
     var onEvent: ((ProviderEvent) -> Void)?
 
     private let configuration: SessionConfiguration
@@ -108,11 +110,15 @@ final class ACPSession: ProviderSession {
     func start() async throws -> String {
         guard let executable = configuration.executable else { throw ProviderError.notInstalled(configuration.provider) }
         await Self.launchGate.wait()
+        var environment = configuration.environment
+        if configuration.provider == .opencode || configuration.provider == .opencodeGo {
+            environment.merge(MCPSessionOverrides.opencodeEnvironment(for: mcpAccess)) { _, new in new }
+        }
         let process = StdioProcess(
             executable: executable,
             arguments: launchArguments,
             directory: configuration.workingDirectory,
-            environment: configuration.environment
+            environment: environment
         )
         let connection = JSONRPCConnection(process: process, sendsVersion: true)
         connection.onNotification = { [weak self] method, params in self?.handleNotification(method, params) }
@@ -219,6 +225,7 @@ final class ACPSession: ProviderSession {
     func answerQuestion(_ requestID: String, answers: [String: [String]]) {}
 
     func stop() {
+        mcpAccess.close()
         isStopping = true
         connection?.close()
     }
@@ -251,7 +258,7 @@ final class ACPSession: ProviderSession {
     private func openSession(_ connection: JSONRPCConnection) async throws -> JSONValue {
         // The connected servers ride into every new session through ACP's own field,
         // HTTP ones directly where the agent says it speaks HTTP MCP, else through `mcp-remote`.
-        let base: [String: JSONValue] = ["cwd": .string(workingDirectory), "mcpServers": MCPProviderConfig.acpServers(allowsHTTP: supportsHTTPMCP)]
+        let base: [String: JSONValue] = ["cwd": .string(workingDirectory), "mcpServers": MCPProviderConfig.acpServers(for: mcpAccess, allowsHTTP: supportsHTTPMCP)]
         if let resumeID = configuration.resumeID, canLoadSessions {
             var params = base
             params["sessionId"] = .string(resumeID)

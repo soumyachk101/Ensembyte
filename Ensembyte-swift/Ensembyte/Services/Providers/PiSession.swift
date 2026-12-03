@@ -18,6 +18,8 @@ import Foundation
 /// read-only from the extension's own prompt, with nothing extra loaded.
 @MainActor
 final class PiSession: ProviderSession {
+    private let mcpAccess = MCPSessionAccess()
+
     var onEvent: ((ProviderEvent) -> Void)?
 
     private let configuration: SessionConfiguration
@@ -107,9 +109,9 @@ final class PiSession: ProviderSession {
             environment["ENSEMBYTE_MCP_BRIDGE"] = bridge.path
             environment["SWARM_CODE_MCP_BRIDGE"] = bridge.path
         }
-        if FileManager.default.fileExists(atPath: MCPPaths.claudeConfigURL.path) {
-            environment["ENSEMBYTE_MCP_CONFIG"] = MCPPaths.claudeConfigURL.path
-            environment["SWARM_CODE_MCP_CONFIG"] = MCPPaths.claudeConfigURL.path
+        if let config = MCPProviderConfig.claudeConfigPath(for: mcpAccess) {
+            environment["ENSEMBYTE_MCP_CONFIG"] = config
+            environment["SWARM_CODE_MCP_CONFIG"] = config
         }
 
         let process = StdioProcess(
@@ -213,6 +215,7 @@ final class PiSession: ProviderSession {
     }
 
     func stop() {
+        mcpAccess.close()
         stopped = true
         process?.terminate()
         process = nil

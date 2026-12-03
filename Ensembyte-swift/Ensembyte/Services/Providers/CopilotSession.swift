@@ -26,6 +26,8 @@ import Foundation
 /// turns need a GitHub account with Copilot access.
 @MainActor
 final class CopilotSession: ProviderSession {
+    private let mcpAccess = MCPSessionAccess()
+
     var onEvent: ((ProviderEvent) -> Void)?
 
     private enum PendingRequest {
@@ -97,7 +99,8 @@ final class CopilotSession: ProviderSession {
         let connection = try await Self.connect(
             executable: executable,
             directory: configuration.workingDirectory,
-            environment: configuration.environment
+            environment: configuration.environment,
+            mcpAccess: mcpAccess
         ) { [weak self] connection in
             connection.onNotification = { self?.handleNotification($0, $1) }
             connection.onRequest = { self?.handleRequest($0, $1, $2) }
@@ -311,6 +314,7 @@ final class CopilotSession: ProviderSession {
     }
 
     func stop() {
+        mcpAccess.close()
         isStopping = true
         guard let connection, !connection.isClosed else { cancelShutdown(); return }
         // A shutdown lets the CLI flush the session's event log; the close after it is the backstop.
@@ -508,12 +512,13 @@ final class CopilotSession: ProviderSession {
         executable: URL,
         directory: URL,
         environment: [String: String],
+        mcpAccess: MCPSessionAccess? = nil,
         configure: (JSONRPCConnection) -> Void
     ) async throws -> JSONRPCConnection {
         var arguments = ["--headless", "--stdio", "--no-auto-update", "--log-level", "error"]
         // Connected servers from Settings are the only MCP servers the session sees;
         // the user's own are switched off for this session by name, their file untouched.
-        arguments += MCPSessionOverrides.copilotArguments()
+        if let mcpAccess { arguments += MCPSessionOverrides.copilotArguments(for: mcpAccess) }
         let process = StdioProcess(
             executable: executable,
             arguments: arguments,

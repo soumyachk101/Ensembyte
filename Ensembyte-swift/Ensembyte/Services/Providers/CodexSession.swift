@@ -9,6 +9,8 @@ import OSLog
 @MainActor
 final class CodexSession: ProviderSession {
     private static let log = Logger(subsystem: "iordv.ensembytecode", category: "codex")
+    private let mcpAccess = MCPSessionAccess()
+
     var onEvent: ((ProviderEvent) -> Void)?
 
     /// Whose transcript a notification belongs to.
@@ -301,7 +303,7 @@ final class CodexSession: ProviderSession {
         )
         // Connected MCP servers from Settings ride along at launch; no file means none.
         // Merged into whatever config is already there, never replacing it.
-        if let servers = MCPProviderConfig.codexOverrides() {
+        if let servers = MCPProviderConfig.codexOverrides(for: mcpAccess) {
             var config = params["config"]?.object ?? [:]
             config["mcp_servers"] = servers
             params["config"] = .object(config)
@@ -424,6 +426,7 @@ final class CodexSession: ProviderSession {
     }
 
     func stop() {
+        mcpAccess.close()
         completionFallback?.cancel()
         completionFallback = nil
         isStopping = true

@@ -8,6 +8,8 @@ import Foundation
 /// `parent_tool_use_id` keep their own block bookkeeping and go out wrapped in `agentEvent`.
 @MainActor
 final class ClaudeSession: ProviderSession {
+    private let mcpAccess = MCPSessionAccess()
+
     var onEvent: ((ProviderEvent) -> Void)?
 
     private struct PendingTool {
@@ -92,7 +94,7 @@ final class ClaudeSession: ProviderSession {
         if configuration.fastMode { arguments += ["--settings", #"{"fastMode":true}"#] }
         // Connected servers from Settings are the only MCP servers the session sees.
         // --strict-mcp-config leaves the user's own Claude config files alone but out of this session; with none connected, the flag is not passed and Claude reads its own config as usual.
-        if let mcpConfig = MCPProviderConfig.claudeConfigPath() { arguments += ["--mcp-config", mcpConfig, "--strict-mcp-config"] }
+        if let mcpConfig = MCPProviderConfig.claudeConfigPath(for: mcpAccess) { arguments += ["--mcp-config", mcpConfig, "--strict-mcp-config"] }
         let environment = configuration.environment
         let options = await Self.knownOptions(of: executable, environment: environment)
         // Resumed chats must use the current setting, even with Hydra off.
@@ -303,6 +305,7 @@ final class ClaudeSession: ProviderSession {
     }
 
     func stop() {
+        mcpAccess.close()
         isStopping = true
         clearBackgroundTasks()
         process?.terminate()
