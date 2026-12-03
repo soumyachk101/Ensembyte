@@ -10,6 +10,7 @@
 - og-home.html defines the homepage social preview.
 - package_dmg.sh checks credentials and creates the macOS disk image.
 - posters_and_qa.py generates video posters and checks capture outputs.
+- prepare_swift_xctestrun.py isolates the generated XCTest host and test environments.
 - publish_release.sh publishes prepared release artifacts.
 - quick_run.sh builds and launches the development app.
 - release.sh builds and packages the production app.
@@ -20,7 +21,9 @@
 - sign_swift_release.py signs the final arm64 DMG manifest on the offline signing machine.
 - sync_dev_data.sh copies data into the development app storage.
 - test_check_swift_credentials.py exercises the scanner and packaging gate with synthetic credentials.
+- test_prepare_swift_xctestrun.py tests plist plan isolation with synthetic Xcode plans.
 - test_sign_swift_release.py verifies exact manifest bytes and CLI failure paths with ephemeral Ed25519 keys.
+- test_swift.sh runs the unsigned arm64 Swift build, credential scans, and hosted tests.
 - tour_captures.py produces app tour media.
 - website_captures.py produces website media.
 
