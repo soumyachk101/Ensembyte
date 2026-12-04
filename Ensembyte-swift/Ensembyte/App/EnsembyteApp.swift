@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses AppDelegate, SwiftUI scenes, and the application runtime.
- * [OUTPUT]: Starts the interactive app or the isolated XCTest host.
+ * [OUTPUT]: Starts the interactive app or an isolated Debug host.
  * [POS]: Application entry. The test host skips persistent state and background services.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -12,7 +12,9 @@ struct EnsembyteApp: App {
 
     nonisolated static var isUnitTestHost: Bool {
         #if DEBUG
-        ProcessInfo.processInfo.environment["ENSEMBYTE_UNIT_TEST_HOST"] == "1"
+        let environment = ProcessInfo.processInfo.environment
+        return environment["ENSEMBYTE_UNIT_TEST_HOST"] == "1"
+            || environment[InteractiveBenchmarkProfile.environmentKey] != nil
         #else
         false
         #endif

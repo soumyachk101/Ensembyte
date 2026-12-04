@@ -38,6 +38,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ReleaseRollbackTests.swift exercises install failure rollback and cleanup in a temporary directory.
 - NativeStorageBenchmarkTests.swift measures isolated turn loading and partial salvage with synthetic transcripts.
 - NativeRuntimeBenchmarkTests.swift measures isolated host resources, timeline grouping and assistant-row rasterization, transcript selection, library recovery, two-process persistence restart, stream layout, and provider shutdown.
+- NativeDisplayedBenchmarkTests.swift checks the disposable profile and correlates startup and interaction samples with compositor observations.
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.
 - ReorderLayoutTests.swift tests index changes during reordering.
 - RuntimeLifecycleTests.swift checks terminal turn claims and callback retirement with synthetic provider events.

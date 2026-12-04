@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses capture launch arguments and the validated Debug benchmark profile.
+ * [OUTPUT]: Selects fixture storage and preferences for isolated app sessions.
+ * [POS]: Provides isolation to Core and service callers before they resolve user state.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// A capture run: the app launched with `--website-captures <folder>` or
@@ -24,16 +30,27 @@ enum CaptureRun {
         return arguments.indices.contains(index + 1)
     }
 
-    nonisolated static var isEnabled: Bool { outputDirectory != nil }
+    nonisolated static var isEnabled: Bool {
+        #if DEBUG
+        if InteractiveBenchmarkProfile.current != nil { return true }
+        #endif
+        return outputDirectory != nil
+    }
 
     /// The library and thread files the run reads, under the output folder.
     nonisolated static var storageRoot: URL? {
-        outputDirectory?.appendingPathComponent("storage", isDirectory: true)
+        #if DEBUG
+        if let profile = InteractiveBenchmarkProfile.current { return profile.storageRoot }
+        #endif
+        return outputDirectory?.appendingPathComponent("storage", isDirectory: true)
     }
 
     /// The defaults the run reads and writes instead of the app's own.
     nonisolated static var defaults: UserDefaults? {
-        isEnabled ? UserDefaults(suiteName: suiteName) : nil
+        #if DEBUG
+        if let profile = InteractiveBenchmarkProfile.current { return UserDefaults(suiteName: profile.defaultsSuite) }
+        #endif
+        return outputDirectory == nil ? nil : UserDefaults(suiteName: suiteName)
     }
 
     /// The defaults suite the run owns; a run starts by wiping it.

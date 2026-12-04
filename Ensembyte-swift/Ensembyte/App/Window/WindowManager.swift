@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses AppKit window presentation, hosted app views, and an isolated Debug window request.
+ * [OUTPUT]: Creates production windows and presents the same main window for displayed benchmarks.
+ * [POS]: Owns window creation, hosting, and placement for the app.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
@@ -74,7 +80,7 @@ final class WindowManager {
         window.makeKeyAndOrderFront(nil)
     }
 
-    private func makeMainWindow() -> NSWindow {
+    private func makeMainWindow(restoreFrame: Bool = true) -> NSWindow {
         let window = makeWindow(title: AppInfo.name, size: Size.main, resizable: true, windowClass: ThreadWindow.self) { RootView() }
         (window as? ThreadWindow)?.selectThread = { [weak model] offset in model?.selectThread(offset: offset) }
         (window as? ThreadWindow)?.selectThreadNumber = { [weak model] number in model?.selectThread(number: number) }
@@ -84,12 +90,26 @@ final class WindowManager {
             return true
         }
         window.contentMinSize = Size.mainMinimum
-        if !window.setFrameUsingName(Self.mainFrameName) && !window.setFrameUsingName(Self.legacyMainFrameName) {
+        if !restoreFrame || (!window.setFrameUsingName(Self.mainFrameName) && !window.setFrameUsingName(Self.legacyMainFrameName)) {
             window.center()
         }
-        window.setFrameAutosaveName(Self.mainFrameName)
+        if restoreFrame { window.setFrameAutosaveName(Self.mainFrameName) }
         return window
     }
+
+    #if DEBUG
+    func makeBenchmarkWindow() -> NSWindow {
+        let window = makeMainWindow(restoreFrame: false)
+        window.title = "Ensembyte benchmark fixture"
+        mainWindow = window
+        return window
+    }
+
+    func presentBenchmarkWindow(_ window: NSWindow) {
+        present(window)
+        window.orderFrontRegardless()
+    }
+    #endif
 
     /// The main window for the website captures: the same window, at a fixed size, with
     /// no frame autosave, so the run never reads or writes where the real window sits.

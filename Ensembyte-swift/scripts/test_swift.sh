@@ -20,7 +20,7 @@ fi
 cd "$(dirname "$0")/.."
 benchmark_flag=""
 case "${1:-}" in
-    --storage-benchmark|--native-benchmark)
+    --storage-benchmark|--native-benchmark|--displayed-benchmark)
         benchmark_flag="$1"
         shift
         ;;
@@ -76,10 +76,13 @@ python3 scripts/prepare_swift_xctestrun.py "$@"
 
 set -- -xctestrun "$plan" -destination "$destination" -parallel-testing-enabled NO \
     -resultBundlePath "$result_root/Test.xcresult"
-if [[ -n "$benchmark_flag" ]]; then
+if [[ "$benchmark_flag" == "--native-benchmark" || "$benchmark_flag" == "--storage-benchmark" ]]; then
     set -- "$@" -only-testing:EnsembyteCoreTests/NativeStorageBenchmarkTests
 fi
 if [[ "$benchmark_flag" == "--native-benchmark" ]]; then
     set -- "$@" -only-testing:EnsembyteCoreTests/NativeRuntimeBenchmarkTests
+fi
+if [[ "$benchmark_flag" == "--displayed-benchmark" ]]; then
+    set -- "$@" -only-testing:EnsembyteCoreTests/NativeDisplayedBenchmarkTests
 fi
 xcodebuild "$@" test-without-building
