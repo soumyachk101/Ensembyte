@@ -45,7 +45,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ReleaseRollbackTests.swift runs the installer against disposable bundles to check failure both before and after the original bundle moves.
 - NativeStorageBenchmarkTests.swift measures isolated turn loading and partial salvage with synthetic transcripts.
 - NativeRuntimeBenchmarkTests.swift measures isolated host resources, timeline grouping and assistant-row rasterization, transcript selection, library recovery, two-process persistence restart, stream layout, and provider shutdown.
-- NativeDisplayedBenchmarkTests.swift checks the disposable profile and correlates startup and interaction samples with compositor observations.
+- NativeDisplayedBenchmarkTests.swift checks the disposable profile and correlates startup and input samples with compositor frames and tests scroll geometry attribution.
 - NativeProviderWorkloadBenchmarkTests.swift checks fixture ownership and records opt-in resource and cancellation distributions across six native workloads.
 - ProviderWorkloadFixture.swift drives synthetic Codex children through the production adapter and reads resource counters for the owned children.
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.
