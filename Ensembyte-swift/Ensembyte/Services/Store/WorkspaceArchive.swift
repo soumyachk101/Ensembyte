@@ -138,7 +138,7 @@ nonisolated enum WorkspaceArchive {
         }
     }
 
-    private static func redacted(_ text: String, roots: [String]) -> String {
+    static func redacted(_ text: String, roots: [String]) -> String {
         var result = text
         for root in roots.sorted(by: { $0.count > $1.count }) where root.count > 1 {
             result = result.replacingOccurrences(of: root, with: "[workspace path]")

@@ -38,6 +38,21 @@ struct IDESectionView: View {
                 terminalTab
             }
         }
+        .task(id: model.localSearchFileRequest?.id) {
+            guard let request = model.localSearchFileRequest else { return }
+            let url = await model.localSearch.currentArtifactURL(request.target)
+            guard !Task.isCancelled, model.localSearchFileRequest?.id == request.id else { return }
+            defer { model.localSearchFileRequest = nil }
+            guard model.selectedThreadID == request.threadID,
+                  model.localSearchScope[request.threadID] == request.scope,
+                  model.workingDirectory == request.target.workspace else { return }
+            guard let url else {
+                model.showToast("This artifact changed before the editor could open it.")
+                return
+            }
+            tab = .files
+            selectedFile = url.path
+        }
     }
 
     // MARK: - Tab bar

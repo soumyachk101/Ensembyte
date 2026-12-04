@@ -3,7 +3,7 @@
 
 - AppCommands.swift connects native menu commands to the active workspace.
 - AppDelegate.swift routes macOS lifecycle events and starts isolated Debug fixtures before interactive services.
-- AppModel.swift owns the project library, releases derived transcript blocks with an idle runtime, and reconciles Hydra journals before startup maintenance.
+- AppModel.swift owns the project library and local search scope, releases transcript blocks with idle runtimes, and reconciles startup journals.
 - AppModel+Hydra.swift prepares head worktrees, records landing intent, and protects recovery-owned copies.
 - AppModel+HydraMerge.swift gates candidate publication and checks interrupted requests through the forge.
 - AppModel+HydraPairs.swift applies configured provider pairs to chat model selection.
@@ -25,6 +25,8 @@
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
 - Views/ presents workspace features and their actions.
 - Views/Chat/TimelineBlockPositions.swift resolves scroll anchors against the displayed block snapshot and preserves repeated-ID ordering.
+- Views/Palette/CommandPalette.swift routes commands and switches to explicit conversation search.
+- Views/Palette/ConversationSearchView.swift filters and pages redacted conversation and artifact excerpts, rechecks library scope, and controls the rebuildable search cache.
 - Window/ coordinates native windows and window-owned state.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

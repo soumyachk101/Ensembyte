@@ -27,12 +27,9 @@ enum IDEFileIcon {
     /// The short display language for a handful of common extensions, nil when
     /// the caller should fall back to the bare extension.
     static func language(_ path: String) -> String? {
-        switch (path as NSString).pathExtension.lowercased() {
-        case "swift": "Swift"
-        case "py": "Python"
+        if let language = IDECodeLanguage(path: path) { return language.displayName }
+        return switch (path as NSString).pathExtension.lowercased() {
         case "js": "JavaScript"
-        case "ts": "TypeScript"
-        case "json": "JSON"
         case "md": "Markdown"
         case "c": "C"
         case "cc", "cpp", "cxx": "C++"

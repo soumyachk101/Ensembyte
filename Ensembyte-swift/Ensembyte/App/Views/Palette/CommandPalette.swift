@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses AppModel for workspace navigation and owns keyboard focus for the palette.
+ * [OUTPUT]: Presents commands, project navigation, and explicit local conversation search.
+ * [POS]: Routes matching commands and conversation results through their existing app actions.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 
 struct CommandPalette: View {
@@ -7,6 +13,7 @@ struct CommandPalette: View {
 
     @State private var query = ""
     @State private var selection = 0
+    @State private var searchConversations = false
     /// The rows for the query as the library stands: built when either changes, not on
     /// every arrow key or selection change.
     @State private var items: [Item] = []
@@ -39,63 +46,75 @@ struct CommandPalette: View {
                 .contentShape(.rect)
                 .onTapGesture { close() }
                 .accessibilityHidden(true)
-            VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField("Search threads, projects and actions", text: $query)
-                        .textFieldStyle(.plain)
-                        .font(.title3)
-                        .focused($isFocused)
-                        .onSubmit { run(items) }
-                        .onKeyPress(.upArrow) {
-                            selection = max(0, selection - 1)
-                            return .handled
-                        }
-                        .onKeyPress(.downArrow) {
-                            selection = min(max(0, items.count - 1), selection + 1)
-                            return .handled
-                        }
-                        .onKeyPress(.escape) {
-                            close()
-                            return .handled
-                        }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 15)
-                if items.isEmpty {
-                    // Never a blank box: a query that matches nothing says so rather
-                    // than leaving the field alone above an empty panel.
-                    Text("Nothing matches “\(query)”")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 18)
-                        .padding(.bottom, 16)
+            Group {
+                if searchConversations {
+                    ConversationSearchView(query: $query, showCommands: { searchConversations = false }, close: close)
                 } else {
-                    VStack(spacing: 2) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            row(item, isSelected: index == selection)
-                                // Hovering moves the selection, so the pointer and the
-                                // arrow keys never disagree about what Return will run.
-                                .onHover { hovering in
-                                    if hovering { selection = index }
-                                }
-                                .onTapGesture {
-                                    selection = index
-                                    run(items)
-                                }
-                        }
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.bottom, 6)
+                    commandResults
                 }
             }
             .frame(width: 600)
             .glassEffect(.regular, in: .rect(cornerRadius: 24, style: .continuous))
             .padding(.top, 72)
+        }
+    }
+
+    private var commandResults: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Search threads, projects and actions", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.title3)
+                    .focused($isFocused)
+                    .onSubmit { run(items) }
+                    .onKeyPress(.upArrow) {
+                        selection = max(0, selection - 1)
+                        return .handled
+                    }
+                    .onKeyPress(.downArrow) {
+                        selection = min(max(0, items.count - 1), selection + 1)
+                        return .handled
+                    }
+                    .onKeyPress(.escape) {
+                        close()
+                        return .handled
+                    }
+                Button("Search Content") { searchConversations = true }
+                    .help("Search locally stored conversations and artifacts")
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 15)
+            if items.isEmpty {
+                // Never a blank box: a query that matches nothing says so rather
+                // than leaving the field alone above an empty panel.
+                Text("Nothing matches “\(query)”")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 16)
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                        row(item, isSelected: index == selection)
+                            // Hovering moves the selection, so the pointer and the
+                            // arrow keys never disagree about what Return will run.
+                            .onHover { hovering in
+                                if hovering { selection = index }
+                            }
+                            .onTapGesture {
+                                selection = index
+                                run(items)
+                            }
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.bottom, 6)
+            }
         }
         .onAppear { isFocused = true }
         .onChange(of: query) { selection = 0 }
