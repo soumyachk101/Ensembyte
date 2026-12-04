@@ -88,6 +88,7 @@ Stateful subsystems that own persistence and external tool integration. Depends 
 
 - **Git** — repository operations, GitHub requests and cloning, and Keychain-backed GitHub credentials. Installation tokens belong to the configured App key and installation.
 - **Store** — on-disk JSON persistence with versioned migrations, crash-safe writes (tmp-then-rename).
+- **IDE files** — bounded UTF-8 and BOM-marked UTF-16 reads and revision-checked edits through Core workspace authorization. Saves preserve the source encoding. Save Copy creates a new UTF-8 file exclusively. An approved conflict overwrite uses the reviewed disk encoding and keeps the exact displaced bytes beside the file.
 - **Providers** — adapters for each supported coding-agent CLI. Each adapter translates that tool's protocol into the app's unified event model.
 - **MCP** — the Model Context Protocol integration: catalog, store, bridge source, keychain, OAuth, proxy, wire protocol, and external sync.
 
@@ -112,6 +113,9 @@ The top-level assembly. Knows about everything.
 - A thread document stores the continuation under a per-thread lock. A claim compares the expected disk state before it commits. Automatic continuation checks the bound upstream session and a provider principal. Codex supplies the principal when its account endpoint provides the user ID. A claim restored after restart requires review.
 - An approved handoff commits its destination identity with cancellation of the source wait. Startup restores the unsent draft to that destination and preserves any existing draft or explicit discard.
 - Every feature view: sidebar, chat, composer, changes, terminal, palette, settings, usage, tour.
+- `IDEEditorStore` restores workspace-scoped drafts and presents both the editor and disk changes against the last saved version before overwrite approval. Rename, deletion, and unreadable disk copies leave the editor buffer available for Save Copy when workspace access permits.
+- `IDETextEditor` uses one native undo manager per mounted buffer. AppKit typing and undo/redo completion update the same workspace buffer and use the same save-time revision checks. The Changes tab polls Git independently of editor buffers.
+- A single background writer coalesces draft changes, replaces the bounded recovery snapshot in order, and flushes pending writes before quit. Unreadable or oversized snapshots stay in place. Older drafts whose workspace is unknown can be exported explicitly without adopting their original paths.
 - Welcome tour on first launch (six pages of real captures).
 - Notification and permission handling.
 - App updater and update checker.

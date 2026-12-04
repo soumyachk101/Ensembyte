@@ -11,7 +11,10 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - GitHubBotTokenCacheTests.swift tests installation ID isolation, token replacement, removal, and refresh windows.
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
 - GitHubCredentialPolicyTests.swift tests source and bundle packaging policy, credential helper selection, expiry, and redaction.
-- GitSafetyTests.swift checks leased pushes, request head preflights, checkout identity and branch tips, exact landing trees, and remote process launch authorization.
+- GitSafetyTests.swift checks leased pushes, including remote launch authorization, exact checkout and landing identity, and forge request and merge identity with local fixtures.
+- IDEConflictOverwriteTests.swift checks byte-for-byte backups, review revisions, and editor state after an approved overwrite.
+- IDESaveAsTests.swift checks exclusive file creation, source preservation, and workspace boundaries.
+- Issue66Tests.swift tests draft recovery, workspace scope, rename and encoding handling, and native editor undo and redo around a concurrent disk edit.
 - HydraCookbookTests.swift tests recipe structure, availability, and effort selection.
 - HydraGoalEffectsTests.swift checks restart worktree preservation, project-scoped recovery fences, and exact forge publication evidence.
 - HydraGoalCheckpointTests.swift tests durable task ownership, bounded retries, restart recovery, and publication evidence.
@@ -29,6 +32,8 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ProviderAccountPrincipalTests.swift verifies authenticated principal comparison and account-home scoping.
 - ReleaseManifestTests.swift tests Ed25519 trust, release binding, file verification, download isolation, and redirect policy with synthetic data.
 - ReleaseRollbackTests.swift exercises install failure rollback and cleanup in a temporary directory.
+- NativeStorageBenchmarkTests.swift measures isolated turn loading and partial salvage with synthetic transcripts.
+- NativeRuntimeBenchmarkTests.swift measures isolated host resources, transcript selection and drawing, library recovery, stream layout, and provider shutdown.
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.
 - ReorderLayoutTests.swift tests index changes during reordering.
 - RuntimeLifecycleTests.swift checks terminal turn claims and callback retirement with synthetic provider events.

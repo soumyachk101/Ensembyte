@@ -1,16 +1,11 @@
 /**
- * [INPUT]: Uses AppKit application events, the window model, and MCP tool approval requests.
- * [OUTPUT]: Coordinates launch, wake reconciliation, termination, notifications, and secure MCP confirmation.
- * [POS]: Connects operating-system events and approval presentation to the app.
- * [PROTOCOL]: Update this header on change, then check AGENTS.md
- */
-/**
- * [INPUT]: Uses AppKit lifecycle events, the window manager, and app services.
- * [OUTPUT]: Starts and stops interactive window, notification, and background services.
- * [POS]: Keeps lifecycle side effects out of the isolated XCTest app host.
+ * [INPUT]: Uses AppKit lifecycle events, the window model, editor recovery, and MCP approval requests.
+ * [OUTPUT]: Coordinates launch, continuation after wake, editor recovery at quit, notifications, MCP confirmation, and Debug host metrics.
+ * [POS]: Connects operating-system events to interactive services and isolates the XCTest host.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
+import Darwin
 import UserNotifications
 
 @MainActor
@@ -18,7 +13,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     var model: AppModel?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard !EnsembyteApp.isUnitTestHost else { return }
+        if EnsembyteApp.isUnitTestHost {
+            #if DEBUG
+            Self.recordBenchmarkHostIfRequested()
+            #endif
+            return
+        }
         // Nothing the app fetches is worth keeping on disk (API calls, the MCP proxy's
         // streams, link titles), and the shared cache wrote a SQLite commit for every
         // response: a third of the app's disk writes while a team ran. Memory only.
@@ -51,6 +51,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             windows.showSettings(page: .about)
         }
     }
+
+    #if DEBUG
+    private struct BenchmarkHostSample: Encodable {
+        let readyUptime: Double
+        let idleCPUPercent: Double
+        let idleResidentBytes: UInt64
+    }
+
+    private static func recordBenchmarkHostIfRequested() {
+        guard ProcessInfo.processInfo.environment["ENSEMBYTE_NATIVE_BENCHMARK_CHILD"] == "1" else { return }
+        let ready = ProcessInfo.processInfo.systemUptime
+        Task {
+            do {
+                // Let the startup run loop settle before sampling the process at idle.
+                try await Task.sleep(for: .milliseconds(250))
+                let idleStart = ProcessInfo.processInfo.systemUptime
+                let cpuStart = try cpuSeconds()
+                try await Task.sleep(for: .seconds(1))
+                let cpu = try cpuSeconds() - cpuStart
+                let interval = ProcessInfo.processInfo.systemUptime - idleStart
+                let sample = BenchmarkHostSample(readyUptime: ready, idleCPUPercent: cpu / interval * 100,
+                                                 idleResidentBytes: try residentBytes())
+                try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(sample))
+                exit(EXIT_SUCCESS)
+            } catch {
+                exit(EXIT_FAILURE)
+            }
+        }
+    }
+
+    private static func cpuSeconds() throws -> Double {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { throw CocoaError(.fileReadUnknown) }
+        return Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1_000_000
+            + Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1_000_000
+    }
+
+    private static func residentBytes() throws -> UInt64 {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+        let capacity = Int(count)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { throw CocoaError(.fileReadUnknown) }
+        return info.resident_size
+    }
+    #endif
 
     @objc private func reconcileContinuationsAfterWake(_ notification: Notification) {
         guard let model, model.isLibraryLoaded else { return }
@@ -87,12 +137,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// two of git and one model call, and losing it half-way leaves the work unmerged
     /// until the user's next message. Capped, so a stuck merge never holds the quit.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model, model.isAnyHydraMergeRunning else { return .terminateNow }
+        guard let model, model.isAnyHydraMergeRunning || model.ideEditor.hasPendingRecovery else {
+            return .terminateNow
+        }
         Task { @MainActor in
             let deadline = Date.now.addingTimeInterval(4 * 60)
             while model.isAnyHydraMergeRunning, Date.now < deadline {
                 try? await Task.sleep(for: .milliseconds(250))
             }
+            await model.ideEditor.flushRecovery()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

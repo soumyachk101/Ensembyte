@@ -124,6 +124,95 @@ intended SHA before calling that hosted check verified.
 [macOS workflow](https://github.com/soumyachk101/Ensembyte/actions/workflows/swift-macos.yml)
 [CodeQL workflow](https://github.com/soumyachk101/Ensembyte/actions/workflows/codeql.yml)
 
+### Mock provider benchmark
+
+From `Ensembyte-swift/`, generate seeded inventory fixtures and time a
+local batch of fake provider processes.
+
+```sh
+workload="$(mktemp -d "${TMPDIR:-/tmp}/ensembyte-workload.XXXXXX")"
+python3 scripts/benchmark_swift_workload.py --output "$workload" --messages 10000 --agents 8 --seed 42
+python3 scripts/benchmark_swift_mock_runs.py --workload "$workload" --repetitions 20 --worker-timeout 10 > mock-provider-baseline.json
+```
+
+The report includes wall-time and worker latency distributions, worker CPU
+time, and peak resident memory per worker. Set `--baseline` and an explicit
+`--wall-p95-tolerance-percent` to compare matching workloads and runtime
+configurations. Capture both runs on the same machine under comparable load.
+The comparison checks machine model, CPU model, memory, OS and Python
+version on macOS. Recapture older JSON baselines that lack the hardware fields.
+
+The following run used an Apple M5 with 16 GiB RAM, macOS 27.2.1, Python
+3.14.4, and Xcode 27.2. Each scenario ran 20 times with seed 42.
+
+| Messages | Workers | Wall median (ms) | Wall p95 (ms) | CPU median per worker (ms) | Peak RSS p95 per worker (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1 | 53.1 | 68.0 | 39.2 | 15.7 |
+| 1,000 | 4 | 69.8 | 86.1 | 36.1 | 15.7 |
+| 1,000 | 8 | 95.5 | 125.5 | 36.3 | 15.7 |
+| 10,000 | 1 | 71.4 | 89.3 | 62.0 | 15.7 |
+| 10,000 | 4 | 94.2 | 121.7 | 45.2 | 15.7 |
+| 10,000 | 8 | 103.8 | 164.4 | 42.1 | 15.7 |
+
+The table measures fake Python subprocesses. At higher worker counts the
+same number of messages is divided across more processes.
+
+### Native runtime benchmarks
+
+From the Swift worktree, run the benchmarks on a quiet Apple silicon Mac.
+The result directory must be new or empty.
+
+```sh
+cd Ensembyte-swift
+benchmark_results="$(mktemp -d)"
+scripts/test_swift.sh --native-benchmark "$benchmark_results"
+xcrun xcresulttool export attachments --path "$benchmark_results/Test.xcresult" --output-path "$benchmark_results/Attachments"
+```
+
+The runner creates an isolated XCTest home and stores 20 samples per
+metric with median and nearest-rank p95. Set the test result beside its
+`Verification.txt` file to retain the revision and toolchain.
+
+| Metric | Timed operation |
+| --- | --- |
+| Host startup and idle CPU/RSS | Each fresh Debug app-host process reports time to AppKit's launch callback. After 250 ms of settling it measures CPU over one second and samples current resident memory. The host skips the interactive window, provider services and library bootstrap. The filesystem cache can stay warm across child processes. |
+| Thread selection | Measures selecting a thread and awaiting its production runtime for 1,000 and 10,000 saved rows. Reports a runtime reload and a resident-runtime switch separately. The reload uses a self-contained history and a warm filesystem. The measurement stops before the chat view paints. |
+| Stream and layout | Times native buffer append/drain, incremental Markdown parsing and SwiftUI offscreen fitting size in the app host. Measures how long a main queue block waits during that combined workload. Interactive frame rate requires a displayed-window profile. |
+| Provider cancellation | Measures the production subprocess stop and wait after a synthetic child acknowledges readiness. The fixture uses no provider account. |
+| Transcript load and salvage | Times warmed reads and partial recovery of disposable 1,000- and 10,000-message histories through the production turn reader. |
+| Versioned library reopen and recovery | Times reopening a synthetic 1,000-thread library after an injected write interruption before rename. A second metric covers detection of a truncated primary, explicit backup restoration, and a fresh store reopen. Setup and simulated failure writes run outside the timed interval. |
+
+Use `--storage-benchmark` for the transcript load and salvage subset. The
+native host figures describe the measured boundaries. Production startup
+targets, idle background services, input-to-WindowServer presentation,
+display frame rate, and end-to-end process restart require a separate
+interactive profile.
+
+To gate regressions, run and export two full native profiles in separate
+result directories on the same quiet Mac. Choose the allowed p95 increase
+based on repeat runs under comparable load.
+
+```sh
+python3 scripts/compare_swift_native_benchmarks.py --baseline "$baseline_results" --candidate "$benchmark_results" --tolerance-percent 25
+```
+
+The gate compares the toolchain and platform recorded in both verification
+files and requires all 18 metrics with matching units and 20 samples each.
+It emits JSON with both revisions, working-tree state and per-metric p95
+results. A threshold breach returns a failing exit status. Use fresh, clean
+checkouts for evidence tied to a commit. This gate runs on demand.
+
+On the machine above, using the isolated Debug host:
+
+| Messages | Read median (ms) | Read p95 (ms) | Partial recovery median (ms) | Partial recovery p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 41.5 | 43.4 | 39.4 | 40.9 |
+| 10,000 | 433.5 | 441.6 | 443.1 | 460.0 |
+
+Partial recovery omits one unreadable turn and retains the other turns.
+These storage timings use a warm filesystem cache. The result bundle
+contains the individual samples and counts.
+
 ## Packaging the macOS DMG
 
 From the Swift worktree, build and package the arm64 macOS app.

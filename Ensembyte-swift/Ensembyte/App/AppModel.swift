@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses the local library, provider services, settings, and Hydra goal journals.
+ * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host mode.
  * [OUTPUT]: Coordinates projects, threads, startup, recovery, and persistence.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -173,11 +173,8 @@ final class AppModel {
     init() {
         settings = AppSettings()
         providers = ProviderRegistry(settings: settings)
-        mcp = MCPStore()
+        mcp = MCPStore(startServices: !EnsembyteApp.isUnitTestHost)
         terminals = TerminalStore()
-        if !CaptureRun.isEnabled {
-            ideEditor.loadState()
-        }
         browser = BrowserStore()
         sidebar = SidebarLayout()
         autoContinue = AutoContinue(app: self)
