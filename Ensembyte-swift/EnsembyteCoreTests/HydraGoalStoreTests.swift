@@ -53,7 +53,7 @@ final class HydraGoalStoreTests: XCTestCase {
         let pending = try Self.goal()
         let seeded = try await store.compareAndWrite(pending, replacing: nil)
         XCTAssertTrue(seeded)
-        let claims = (0..<1_024).map { _ in
+        let claims = (0..<2_048).map { _ in
             var candidate = pending
             let changed = candidate.beginTask("prepare", attemptID: UUID(), operationID: UUID(), at: Self.time)
             XCTAssertTrue(changed)

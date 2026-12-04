@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host modes.
- * [OUTPUT]: Coordinates projects, threads, startup, recovery, and persistence.
- * [POS]: Startup keeps the library read-only until storage returns a valid revision.
+ * [OUTPUT]: Coordinates projects, threads, startup, persistence, and recovery for library and orphaned Hydra journals.
+ * [POS]: Startup keeps the library read-only until storage returns a valid revision. Startup and refresh reconcile the Hydra inventory before maintenance.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -157,8 +157,33 @@ final class AppModel {
     /// again every few minutes; it skips anything still running, so a busy chat is left alone.
     @ObservationIgnored private var hydraMergeSweepTask: Task<Void, Never>?
     @ObservationIgnored private(set) var hydraStartupRecoveryAllowsMaintenance = false
-    @ObservationIgnored private(set) var orphanedHydraEffectProjects: Set<UUID> = []
-    @ObservationIgnored private var orphanedHydraEffectRepositories: Set<String> = []
+    @ObservationIgnored private var hydraInventoryTask: Task<Bool, Never>?
+    @ObservationIgnored private var hydraInventoryRequest: UUID?
+    let hydraGoalStore: HydraGoalStore
+    struct OrphanHydraRecovery: Identifiable {
+        let id: UUID
+        let checkpoint: HydraGoalCheckpoint?
+        let status: String?
+    }
+
+    var orphanHydraRecoveries: [OrphanHydraRecovery] {
+        orphanHydraRecoveryByLead.values.sorted { $0.id.uuidString < $1.id.uuidString }
+    }
+
+    private var orphanHydraRecoveryByLead: [UUID: OrphanHydraRecovery] = [:]
+    private(set) var orphanHydraActionsInProgress: Set<UUID> = []
+    private(set) var hydraInventoryFailure: String?
+    @ObservationIgnored private(set) var orphanedHydraWorktreeNames: Set<String> = []
+    private struct HydraEffectIdentity: Hashable {
+        let leadID: UUID
+        let goalID: UUID
+    }
+
+    @ObservationIgnored private var orphanedHydraEffectFences: [HydraEffectIdentity: (projects: Set<UUID>, repositories: Set<String>)] = [:]
+
+    var orphanedHydraEffectProjects: Set<UUID> {
+        Set(orphanedHydraEffectFences.values.flatMap { $0.projects })
+    }
     private(set) var isLibraryLoaded = false
     private(set) var libraryRecovery: LibraryStore.Recovery?
     private(set) var libraryStartupError: String?
@@ -170,7 +195,8 @@ final class AppModel {
     @ObservationIgnored private var persistenceEnabled = true
     @ObservationIgnored private var didRequestNotifications = false
 
-    init() {
+    init(hydraGoalStore: HydraGoalStore = .init()) {
+        self.hydraGoalStore = hydraGoalStore
         settings = AppSettings()
         providers = ProviderRegistry(settings: settings)
         mcp = MCPStore(startServices: !EnsembyteApp.isUnitTestHost)
@@ -369,8 +395,9 @@ final class AppModel {
         await LoginEnvironment.load()
         // Needs the login PATH for gh and gives every later process the account's token.
         GitHubConnection.shared.start()
-        hydraStartupRecoveryAllowsMaintenance = await reconcileHydraStartup()
-        if !hydraStartupRecoveryAllowsMaintenance {
+        await reconcileHydraStartup()
+        let deferredHydraCopySweep = !hydraStartupRecoveryAllowsMaintenance
+        if deferredHydraCopySweep {
             showToast("Hydra paused worktree cleanup and automatic merges. A goal journal needs inspection.")
         }
         sweepHydraCopies()
@@ -381,9 +408,14 @@ final class AppModel {
         // or a head still running, so it is safe to repeat.
         hydraMergeSweepTask?.cancel()
         hydraMergeSweepTask = Task { [weak self] in
+            var needsCopySweep = deferredHydraCopySweep
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(300))
                 guard !Task.isCancelled, let self else { return }
+                if needsCopySweep, self.hydraStartupRecoveryAllowsMaintenance {
+                    self.sweepHydraCopies()
+                    needsCopySweep = false
+                }
                 await self.resumeHydraMerges()
             }
         }
@@ -420,33 +452,172 @@ final class AppModel {
         await Storage.sweepOrphanedAttachments()
     }
 
-    private func reconcileHydraStartup() async -> Bool {
+    @discardableResult
+    func reconcileHydraStartup() async -> Bool {
+        await reconcileHydraInventory(refreshing: nil)
+    }
+
+    private func reconcileHydraInventory(refreshing refreshedLeadID: UUID?) async -> Bool {
+        let request = UUID()
+        let previous = hydraInventoryTask
+        hydraInventoryRequest = request
+        hydraStartupRecoveryAllowsMaintenance = false
+        // Serialize journal ownership and publish a decision only for the newest request.
+        let task = Task {
+            _ = await previous?.value
+            let result = await readHydraInventory(refreshing: refreshedLeadID)
+            guard hydraInventoryRequest == request else { return false }
+            hydraInventoryFailure = result.failure
+            hydraStartupRecoveryAllowsMaintenance = result.complete
+            hydraInventoryRequest = nil
+            hydraInventoryTask = nil
+            return result.complete
+        }
+        hydraInventoryTask = task
+        return await task.value
+    }
+
+    private func readHydraInventory(refreshing refreshedLeadID: UUID?) async -> (complete: Bool, failure: String?) {
+        let leads: [UUID]
         do {
-            let storage = HydraGoalStore()
-            let leads = try await storage.leadThreadIDs()
-            var complete = true
-            for leadID in leads {
-                if thread(leadID) == nil {
-                    guard let orphan = try await storage.load(leadThreadID: leadID) else {
-                        complete = false
-                        continue
-                    }
-                    preserveHydraEffectFences(orphan)
-                    continue
-                }
+            leads = try await hydraGoalStore.leadThreadIDs()
+        } catch {
+            if let refreshedLeadID { _ = await loadOrphanHydraGoal(refreshedLeadID) }
+            return (false, "Hydra goal journals are unavailable. \(error.localizedDescription)")
+        }
+        var complete = true
+        if let refreshedLeadID, !leads.contains(refreshedLeadID) {
+            _ = await loadOrphanHydraGoal(refreshedLeadID)
+            complete = false
+        }
+        for leadID in leads {
+            let checkpoint: HydraGoalCheckpoint?
+            if let lead = thread(leadID), !lead.isHelper {
+                orphanHydraRecoveryByLead[leadID] = nil
                 let runtime = runtime(for: leadID)
-                if !(await runtime.loadHydraGoal()) || runtime.persistedHydraGoal == nil {
-                    guard let unresolved = try await storage.load(leadThreadID: leadID) else {
-                        complete = false
-                        continue
-                    }
-                    preserveHydraEffectFences(unresolved)
+                checkpoint = await runtime.loadHydraGoal() ? runtime.persistedHydraGoal : nil
+            } else {
+                checkpoint = await loadOrphanHydraGoal(leadID)
+            }
+            guard let checkpoint else {
+                complete = false
+                if let saved = try? await hydraGoalStore.load(leadThreadID: leadID) {
+                    preserveHydraEffectFences(saved)
+                }
+                continue
+            }
+            let needsUnscopedFence = checkpoint.tasks.contains { task in
+                switch task.state {
+                case .active:
+                    return true
+                case .recoveryRequired:
+                    return task.attempts.last?.binding.projectID == nil
+                default:
+                    return task.retainsLandingFence && task.attempts.last?.binding.projectID == nil
                 }
             }
-            return complete
+            if needsUnscopedFence || checkpoint.publications.contains(where: { $0.outcome == .inProgress }) {
+                complete = false
+            }
+        }
+        guard complete else { return (false, nil) }
+        do {
+            guard try await hydraGoalStore.leadThreadIDs() == leads else {
+                return (false, "The Hydra goal inventory changed during recovery. Refresh the checkpoints before continuing.")
+            }
         } catch {
+            return (false, "Hydra goal journals are unavailable. \(error.localizedDescription)")
+        }
+        return (true, nil)
+    }
+
+    func refreshOrphanHydraGoal(_ leadID: UUID) async {
+        guard orphanHydraActionsInProgress.insert(leadID).inserted else { return }
+        defer { orphanHydraActionsInProgress.remove(leadID) }
+        _ = await reconcileHydraInventory(refreshing: leadID)
+    }
+
+    private func loadOrphanHydraGoal(_ leadID: UUID) async -> HydraGoalCheckpoint? {
+        guard thread(leadID)?.isHelper != false else {
+            orphanHydraRecoveryByLead[leadID] = nil
+            return nil
+        }
+        let journal = HydraRuntimeGoalJournal(leadThreadID: leadID, store: hydraGoalStore)
+        let checkpoint = await journal.load() ? journal.snapshot : nil
+        if let checkpoint { preserveHydraEffectFences(checkpoint) }
+        guard thread(leadID)?.isHelper != false else {
+            orphanHydraRecoveryByLead[leadID] = nil
+            return nil
+        }
+        setOrphanHydraRecovery(leadID, checkpoint: checkpoint,
+                               status: checkpoint == nil ? journal.failure ?? "The Hydra goal journal is unavailable." : nil)
+        return checkpoint
+    }
+
+    func inspectOrphanHydraGoal(_ checkpoint: HydraGoalCheckpoint) async -> Bool {
+        await withOrphanHydraGoal(checkpoint) { _ in true }
+    }
+
+    func preserveOrphanHydraGoal(_ checkpoint: HydraGoalCheckpoint) async -> Bool {
+        await withOrphanHydraGoal(checkpoint, success: "Checkpoint preserved. Worktrees and editor drafts remain available.") { _ in true }
+    }
+
+    func cancelOrphanHydraGoal(_ checkpoint: HydraGoalCheckpoint) async -> Bool {
+        await withOrphanHydraGoal(checkpoint, success: "Goal cancelled. Worktrees and editor drafts remain available.",
+                                 failure: "This checkpoint cannot be cancelled.") { journal in
+            guard checkpoint.isPaused,
+                  !checkpoint.tasks.contains(where: { $0.state == .active }),
+                  !checkpoint.publications.contains(where: { $0.outcome == .inProgress }) else { return false }
+            return await journal.update(goalID: checkpoint.id) {
+                guard $0 == checkpoint else { return false }
+                return $0.isCancelled || $0.cancel(at: max(.now, $0.createdAt))
+            }
+        }
+    }
+
+    func withOrphanHydraGoal(
+        _ expected: HydraGoalCheckpoint, success: String? = nil, failure: String? = nil,
+        perform: @MainActor (HydraRuntimeGoalJournal) async -> Bool
+    ) async -> Bool {
+        let leadID = expected.leadThreadID
+        guard thread(leadID)?.isHelper != false else {
+            orphanHydraRecoveryByLead[leadID] = nil
             return false
         }
+        guard orphanHydraActionsInProgress.insert(leadID).inserted else { return false }
+        defer { orphanHydraActionsInProgress.remove(leadID) }
+        let journal = HydraRuntimeGoalJournal(leadThreadID: leadID, store: hydraGoalStore)
+        let loaded = await journal.loadForInspection()
+        guard thread(leadID)?.isHelper != false else {
+            orphanHydraRecoveryByLead[leadID] = nil
+            return false
+        }
+        guard loaded, let saved = journal.snapshot else {
+            setOrphanHydraRecovery(leadID, checkpoint: nil,
+                                   status: journal.failure ?? "The Hydra goal journal is unavailable.")
+            return false
+        }
+        // Compare the whole checkpoint so an action cannot cross an attempt or operation revision.
+        guard saved == expected else {
+            preserveHydraEffectFences(saved)
+            setOrphanHydraRecovery(leadID, checkpoint: nil,
+                                   status: "The Hydra checkpoint changed on disk. Refresh it before continuing.")
+            return false
+        }
+        let completed = await perform(journal)
+        if let error = journal.failure {
+            setOrphanHydraRecovery(leadID, checkpoint: nil, status: error)
+            return false
+        }
+        if let current = journal.snapshot {
+            preserveHydraEffectFences(current, observedPublication: completed && current.publications != expected.publications)
+        }
+        setOrphanHydraRecovery(leadID, checkpoint: journal.snapshot, status: completed ? success : failure)
+        return completed
+    }
+
+    private func setOrphanHydraRecovery(_ leadID: UUID, checkpoint: HydraGoalCheckpoint?, status: String?) {
+        orphanHydraRecoveryByLead[leadID] = .init(id: leadID, checkpoint: checkpoint, status: status)
     }
 
     static func hydraProjectsWithUnresolvedEffects(_ goal: HydraGoalCheckpoint) -> Set<UUID> {
@@ -476,8 +647,9 @@ final class AppModel {
 
     func hydraPublicationIsFenced(projectID: UUID, repository: URL? = nil, excluding leadID: UUID) -> Bool {
         let repositoryKey = repository.map(Self.hydraPublicationRepositoryKey)
-        if orphanedHydraEffectProjects.contains(projectID)
-            || repositoryKey.map(orphanedHydraEffectRepositories.contains) == true { return true }
+        if orphanedHydraEffectFences.values.contains(where: { fence in
+            fence.projects.contains(projectID) || repositoryKey.map(fence.repositories.contains) == true
+        }) { return true }
         return liveRuntimes.contains { runtime in
             guard runtime.threadID != leadID, let goal = runtime.persistedHydraGoal else { return false }
             if let repositoryKey, Self.hydraRepositoriesWithUnresolvedPublication(goal).contains(repositoryKey) { return true }
@@ -490,9 +662,20 @@ final class AppModel {
         preserveHydraEffectFences(goal)
     }
 
-    private func preserveHydraEffectFences(_ goal: HydraGoalCheckpoint) {
-        orphanedHydraEffectProjects.formUnion(Self.hydraProjectsWithUnresolvedEffects(goal))
-        orphanedHydraEffectRepositories.formUnion(Self.hydraRepositoriesWithUnresolvedPublication(goal))
+    private func preserveHydraEffectFences(_ goal: HydraGoalCheckpoint, observedPublication: Bool = false) {
+        orphanedHydraWorktreeNames.formUnion(goal.tasks.flatMap { task in
+            task.attempts.compactMap { attempt in
+                attempt.binding.worktreePath.map { URL(fileURLWithPath: $0).lastPathComponent }
+            }
+        })
+        let identity = HydraEffectIdentity(leadID: goal.leadThreadID, goalID: goal.id)
+        var projects = Self.hydraProjectsWithUnresolvedEffects(goal)
+        var repositories = Self.hydraRepositoriesWithUnresolvedPublication(goal)
+        if !observedPublication, let previous = orphanedHydraEffectFences[identity] {
+            projects.formUnion(previous.projects)
+            repositories.formUnion(previous.repositories)
+        }
+        orphanedHydraEffectFences[identity] = (projects, repositories)
     }
 
     func restoreLibraryBackup() async {

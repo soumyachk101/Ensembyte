@@ -157,6 +157,26 @@ The following run used an Apple M5 with 16 GiB RAM, macOS 27.2.1, Python
 The table measures fake Python subprocesses. At higher worker counts the
 same number of messages is divided across more processes.
 
+### Native mock-provider workload
+
+Run this profile from the Swift worktree on a quiet Apple silicon Mac.
+Each of the six workloads splits 1,000 or 10,000 synthetic messages across
+1, 4, or 8 local shell processes. The production Codex adapter reads the
+messages through stdio. The profile measures dispatch to last completion,
+external CPU time and post-batch RSS, and stop to confirmed exit after each
+child acknowledges a separate active turn. RSS sums the child snapshots
+and can count shared pages more than once.
+
+```sh
+scripts/test_swift.sh --native-provider-benchmark "$provider_results"
+xcrun xcresulttool export attachments --path "$provider_results/Test.xcresult" --output-path "$provider_results/Attachments"
+python3 scripts/compare_swift_native_benchmarks.py --provider-workload-only --baseline "$baseline_results" --candidate "$provider_results" --tolerance-percent 25
+```
+
+Repeat the run with a fresh result directory on the same Mac. Each metric
+records 20 samples with median and nearest-rank p95. Both profiles must
+include all 24 metrics.
+
 ### Native runtime benchmarks
 
 From the Swift worktree, run the benchmarks on a quiet Apple silicon Mac.

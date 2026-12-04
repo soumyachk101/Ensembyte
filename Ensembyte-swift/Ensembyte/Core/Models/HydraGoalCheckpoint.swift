@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses validated Hydra task specifications, resource limits, and trusted lifecycle events.
- * [OUTPUT]: Provides versioned goal checkpoints, attempt records, exact verification evidence, and recovery decisions.
+ * [OUTPUT]: Provides versioned goal checkpoints, exact verification evidence, and restart decisions that retain ambiguous operations.
  * [POS]: Defines durable state for the lead. Services store it and App owns external effects.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -405,7 +405,8 @@ struct HydraGoalCheckpoint: Codable, Equatable, Sendable {
             changed = true
         }
         for index in publications.indices where publications[index].outcome == .inProgress {
-            if publications[index].remoteWriteAuthorized == false {
+            // A saved request leaves the effect ambiguous even if the launch flag disagrees.
+            if publications[index].remoteWriteAuthorized == false && publications[index].requestURL == nil {
                 publications[index].operation.finishedAt = max(date, publications[index].operation.startedAt)
                 publications[index].outcome = .finished(mergeCommit: nil)
             } else {

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the turn terminal gate and the session generation coordinator with synthetic events.
- * [OUTPUT]: Exercises ownership, duplicate completions, and delivery from retired sessions.
+ * [OUTPUT]: Exercises ownership, interrupted turn reads, saved approvals, and delivery from retired sessions.
  * [POS]: Tests app runtime state without instantiating AppModel or a provider subprocess.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -64,6 +64,55 @@ final class RuntimeLifecycleTests: XCTestCase {
         XCTAssertEqual(provider.stopCount, 1)
         try await coordinator.waitForReplacedSessions()
         XCTAssertEqual(provider.waitCount, 1)
+    }
+
+    func testLegacyThreadDecodesWithoutRecoveryEvidence() throws {
+        let threadID = UUID()
+        let projectID = UUID()
+        let data = Data("""
+        {"id":"\(threadID)","projectID":"\(projectID)","providerSessionID":"legacy-session"}
+        """.utf8)
+        let thread = try JSONDecoder.storage.decode(ChatThread.self, from: data)
+        XCTAssertEqual(thread.providerSessionID, "legacy-session")
+        XCTAssertNil(thread.providerInterruptions)
+    }
+
+    @MainActor
+    func testRecoveredTurnReadCannotPublishAfterItsGenerationIsRetired() async throws {
+        let coordinator = RuntimeSessionCoordinator()
+        let provider = PausedProvider()
+        provider.isRunning = true
+        coordinator.session = provider
+        let generation = coordinator.epoch
+        let read = Task {
+            try await coordinator.readInterruptedTurn(using: provider, generation: generation, turnID: "saved-turn")
+        }
+        while provider.pendingRead == nil { await Task.yield() }
+        coordinator.invalidate()
+        provider.pendingRead?.resume(returning: ProviderTurnObservation(status: .completed, lastAgentMessage: "late"))
+        do {
+            _ = try await read.value
+            XCTFail("The retired generation returned a completion.")
+        } catch is CancellationError {}
+        XCTAssertNil(provider.pending)
+        XCTAssertEqual(provider.sendCount, 0)
+        XCTAssertEqual(provider.resolutionCount, 0)
+        XCTAssertEqual(provider.stopCount, 0)
+    }
+
+    func testSavedApprovalCanBeInspectedButOnlyFreshMatchingRequestCanBeConsumed() {
+        let option = ApprovalRequest.Option(id: "allow", title: "Allow", role: .approve)
+        let request = ApprovalRequest(id: "1", kind: .tool, title: "Fixture",
+                                      detail: nil, reason: nil, options: [option], toolItemID: nil)
+        let turn = UUID()
+        let saved = SavedProviderApproval(id: request.id, title: request.title)
+        var pending = RuntimeRequests()
+        XCTAssertFalse(pending.consume(request, option: option, owner: .init(generation: 1, turnID: turn)))
+        pending.publish(request, owner: .init(generation: 1, turnID: turn))
+        XCTAssertFalse(pending.consume(request, option: option, owner: .init(generation: 2, turnID: turn)))
+        XCTAssertFalse(pending.consume(request, option: option, owner: .init(generation: 1, turnID: UUID())))
+        XCTAssertTrue(pending.consume(request, option: option, owner: .init(generation: 1, turnID: turn)))
+        XCTAssertEqual(saved.title, "Fixture")
     }
 
     func testApprovalIsConsumedOnceAndRequiresAnOfferedOption() {
@@ -191,9 +240,17 @@ final class RuntimeLifecycleTests: XCTestCase {
         private(set) var waitCount = 0
 
         func start() async throws -> String { await withCheckedContinuation { pending = $0 } }
-        func send(_ input: TurnInput) async throws {}
+        var pendingRead: CheckedContinuation<ProviderTurnObservation?, Never>?
+        private(set) var sendCount = 0
+        private(set) var resolutionCount = 0
+
+        func readInterruptedTurn(_ turnID: String) async throws -> ProviderTurnObservation? {
+            await withCheckedContinuation { pendingRead = $0 }
+        }
+
+        func send(_ input: TurnInput) async throws { sendCount += 1 }
         func interrupt() async {}
-        func resolveApproval(_ requestID: String, optionID: String) {}
+        func resolveApproval(_ requestID: String, optionID: String) { resolutionCount += 1 }
         func answerQuestion(_ requestID: String, answers: [String: [String]]) {}
         func compact() async throws {}
         func stop() { stopCount += 1 }

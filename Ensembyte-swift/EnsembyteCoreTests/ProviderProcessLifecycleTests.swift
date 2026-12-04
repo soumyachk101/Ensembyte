@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses StdioProcess and temporary fixture CLIs.
- * [OUTPUT]: Exercises protocol framing errors, trailing line compatibility, and stopping a child.
+ * [OUTPUT]: Exercises framing errors, fingerprint classification, and owned child shutdown.
  * [POS]: Tests the shared provider subprocess boundary using synthetic local processes.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -10,6 +10,21 @@ import XCTest
 @testable import Ensembyte
 
 final class ProviderProcessLifecycleTests: XCTestCase {
+    func testPersistedProcessEvidenceClassifiesStaleAndUnavailableIdentity() {
+        let saved = StdioProcess.Fingerprint(pid: 123, seconds: 12, microseconds: 34)
+        let reused = StdioProcess.Fingerprint(pid: 123, seconds: 12, microseconds: 35)
+        XCTAssertEqual(StdioProcess.inspect(nil, lookup: { _ in
+            XCTFail("Legacy data has no process to inspect.")
+            return nil
+        }), .notRecorded)
+        XCTAssertEqual(StdioProcess.inspect(saved, lookup: { _ in nil }), .unavailable)
+        XCTAssertEqual(StdioProcess.inspect(saved, lookup: { _ in reused }), .different)
+        XCTAssertEqual(StdioProcess.inspect(saved, lookup: { pid in
+            XCTAssertEqual(pid, saved.pid)
+            return saved
+        }), .matches)
+    }
+
     func testContentLengthTransportRejectsMalformedJSON() async throws {
         let fixture = try TemporaryTestWorkspace()
         defer { fixture.cleanUp() }

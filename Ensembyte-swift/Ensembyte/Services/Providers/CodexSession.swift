@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses the Codex app-server protocol, stdio transport, and account identity.
+ * [OUTPUT]: Streams Codex turns, binds approvals to their upstream turn, and reads interrupted turn history.
+ * [POS]: Implements ProviderSession for Codex and verifies account and thread identity before recovery reads.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 import OSLog
 
@@ -19,10 +25,38 @@ final class CodexSession: ProviderSession {
         case head(String)
     }
 
-    private enum PendingRequest {
-        case decision(RPCID, payloads: [String: JSONValue])
-        case permissions(RPCID, requested: JSONValue)
-        case question(RPCID)
+    private struct RequestOwner: Equatable {
+        let threadID: String
+        let turnID: String
+    }
+
+    private final class PendingRequest {
+        enum Action {
+            case decision(payloads: [String: JSONValue])
+            case permissions(requested: JSONValue)
+            case question
+
+            var decline: JSONValue {
+                switch self {
+                case .decision: ["decision": "decline"]
+                case .permissions: ["permissions": [:], "scope": "turn"]
+                case .question: ["answers": [:]]
+                }
+            }
+        }
+
+        // A presentation ID outlives its wire request in the transcript and UI closures.
+        let id = UUID().uuidString
+        let upstreamID: RPCID
+        let owner: RequestOwner
+        let action: Action
+        var isDelivering = false
+
+        init(upstreamID: RPCID, owner: RequestOwner, action: Action) {
+            self.upstreamID = upstreamID
+            self.owner = owner
+            self.action = action
+        }
     }
 
     private struct PolicySettings {
@@ -34,14 +68,19 @@ final class CodexSession: ProviderSession {
 
     private let configuration: SessionConfiguration
     private var connection: JSONRPCConnection?
+    private(set) var processFingerprint: StdioProcess.Fingerprint?
     private var threadID: String?
     private var settledTurns = ProviderEventWindow()
-    private var turnID: String?
+    private var turnID: String? {
+        didSet {
+            if turnID != oldValue { pendingRequests.removeAll() }
+        }
+    }
     private var completionFallback: Task<Void, Never>?
     private var finalErrors: [String: String] = [:]
     private var lastAgentMessage: (id: String, text: String)?
     private var activeModel: String?
-    private var pendingRequests: [String: PendingRequest] = [:]
+    private var pendingRequests: [RPCID: PendingRequest] = [:]
     private var isStopping = false
     private var historyArchived = false
     private var historyDirectory: String
@@ -96,11 +135,18 @@ final class CodexSession: ProviderSession {
 
     func start() async throws -> String {
         guard let executable = configuration.executable else { throw ProviderError.notInstalled(configuration.provider) }
+        if !configuration.allowNewSession || configuration.recoveryPrincipal != nil {
+            guard configuration.resumeID?.isEmpty == false else {
+                throw ProviderError.failed("Codex recovery requires the original conversation ID.")
+            }
+        }
         let connection = try await Self.connect(
             executable: executable,
             directory: configuration.workingDirectory,
-            environment: configuration.environment
+            environment: configuration.environment,
+            didStart: { [weak self] in self?.processFingerprint = $0 }
         ) { [weak self] connection in
+            guard self?.configuration.recoveryPrincipal == nil else { return }
             connection.onNotification = { self?.handleNotification($0, $1) }
             connection.onRequest = { self?.handleRequest($0, $1, $2) }
             connection.onClose = { self?.handleClose($0) }
@@ -113,14 +159,21 @@ final class CodexSession: ProviderSession {
                 self.connection = nil
             }
         }
-        let params = threadParameters
-
         if let resumeID = configuration.resumeID {
+            if let principal = configuration.recoveryPrincipal {
+                let account = try await Self.deadlineRequest(connection, "account/read", ["refreshToken": false], seconds: 5)
+                guard ProviderRegistry.codexContinuationPrincipal(fromAccountStatus: account) == principal else {
+                    throw ProviderError.failed("Sign in as the original account to recover this conversation.")
+                }
+                threadID = resumeID
+                started = true
+                return resumeID
+            }
             if configuration.managesCodexHeadHistory, historyArchived {
                 try await unarchiveIfNeeded(resumeID, connection: connection)
                 historyArchived = false
             }
-            var resume = params
+            var resume = threadParameters
             resume["threadId"] = .string(resumeID)
             resume["excludeTurns"] = true
             let result = try await requestThread(connection, "thread/resume", resume)
@@ -133,7 +186,7 @@ final class CodexSession: ProviderSession {
             started = true
             return id
         }
-        let result = try await requestThread(connection, "thread/start", params)
+        let result = try await requestThread(connection, "thread/start", threadParameters)
         guard let id = result["thread"]?["id"]?.string else {
             throw ProviderError.failed("Codex did not start a thread.")
         }
@@ -163,7 +216,8 @@ final class CodexSession: ProviderSession {
     }
 
     func send(_ input: TurnInput) async throws {
-        guard let connection, !connection.isClosed, let threadID else { throw ProviderError.notRunning }
+        guard configuration.recoveryPrincipal == nil, let connection,
+              !connection.isClosed, let threadID else { throw ProviderError.notRunning }
         try await restoreHeadHistory()
         var content: [JSONValue] = input.command?.codexInput(for: input.text) ?? [["type": "text", "text": .string(input.text)]]
         for image in input.images where image.isImage {
@@ -195,7 +249,8 @@ final class CodexSession: ProviderSession {
             ]
         }
         let result = try await Self.deadlineRequest(connection, "turn/start", .object(params), seconds: 90, mutating: true)
-        if let id = result["turn"]?["id"]?.string, turnID == nil, !settledTurns.contains(id) {
+        if self.connection === connection, !connection.isClosed, !isStopping, self.threadID == threadID,
+           let id = result["turn"]?["id"]?.string, !id.isEmpty, turnID == nil, !settledTurns.contains(id) {
             turnID = id
             onEvent?(.turnStarted(providerTurnID: id))
         }
@@ -350,12 +405,17 @@ final class CodexSession: ProviderSession {
         return id
     }
 
-    func readTurn(_ turnID: String) async throws -> (status: TurnStatus, lastAgentMessage: String?)? {
-        guard let connection, let threadID else { throw ProviderError.notRunning }
+    func readInterruptedTurn(_ turnID: String) async throws -> ProviderTurnObservation? {
+        guard configuration.recoveryPrincipal != nil, let connection,
+              let threadID, threadID == configuration.resumeID else { throw ProviderError.notRunning }
         let result = try await Self.deadlineRequest(connection, "thread/read", [
             "threadId": .string(threadID), "includeTurns": true,
         ])
-        guard let turn = result["thread"]?["turns"]?.array?.first(where: { $0["id"]?.string == turnID }) else { return nil }
+        guard let thread = result["thread"], thread["id"]?.string == threadID,
+              let directory = thread["cwd"]?.string, directory.hasPrefix("/"),
+              URL(fileURLWithPath: directory).resolvingSymlinksInPath().path
+                == configuration.workingDirectory.resolvingSymlinksInPath().path,
+              let turn = thread["turns"]?.array?.first(where: { $0["id"]?.string == turnID }) else { return nil }
         // Read back after a crash, an unknown or in-progress status is not an ending: only
         // a turn Codex says completed may be closed as completed.
         let status: TurnStatus = switch turn["status"]?.string {
@@ -365,7 +425,7 @@ final class CodexSession: ProviderSession {
         default: .running
         }
         let message = turn["items"]?.array?.last(where: { $0["type"]?.string == "agentMessage" })?["text"]?.string
-        return (status, message)
+        return ProviderTurnObservation(status: status, lastAgentMessage: message)
     }
 
     func resolveApproval(_ requestID: String, optionID: String) {
@@ -373,33 +433,24 @@ final class CodexSession: ProviderSession {
     }
 
     func resolveApproval(_ requestID: String, optionID: String, delivered: @escaping @MainActor (Bool) -> Void) {
-        guard !isStopping, let connection, !connection.isClosed, let pending = pendingRequests[requestID] else {
+        guard let pending = pendingRequest(requestID) else {
             delivered(false)
             return
         }
-        let id: RPCID
         let result: JSONValue
-        switch pending {
-        case .decision(let request, let payloads):
-            id = request
+        switch pending.action {
+        case .decision(let payloads):
             result = ["decision": payloads[optionID] ?? "cancel"]
-        case .permissions(let request, let requested):
-            id = request
+        case .permissions(let requested):
             if optionID == "turn" || optionID == "session" {
                 result = ["permissions": requested, "scope": .string(optionID)]
             } else {
-                result = ["permissions": [:], "scope": "turn"]
+                result = pending.action.decline
             }
-        case .question(let request):
-            id = request
-            result = ["answers": [:]]
+        case .question:
+            result = pending.action.decline
         }
-        connection.respond(to: id, result: result) { [weak self] succeeded in
-            if succeeded, let self, self.pendingRequests.removeValue(forKey: requestID) != nil {
-                self.onEvent?(.requestResolved(id: requestID))
-            }
-            delivered(succeeded)
-        }
+        deliver(pending, result: result, delivered: delivered)
     }
 
     func answerQuestion(_ requestID: String, answers: [String: [String]]) {
@@ -407,7 +458,7 @@ final class CodexSession: ProviderSession {
     }
 
     func answerQuestion(_ requestID: String, answers: [String: [String]], delivered: @escaping @MainActor (Bool) -> Void) {
-        guard !isStopping, let connection, !connection.isClosed, case .question(let id)? = pendingRequests[requestID] else {
+        guard let pending = pendingRequest(requestID), case .question = pending.action else {
             delivered(false)
             return
         }
@@ -415,12 +466,40 @@ final class CodexSession: ProviderSession {
         for (questionID, values) in answers {
             payload[questionID] = ["answers": .array(values.map(JSONValue.string))]
         }
-        connection.respond(to: id, result: ["answers": .object(payload)]) { [weak self] succeeded in
-            if succeeded, let self, self.pendingRequests.removeValue(forKey: requestID) != nil {
-                self.onEvent?(.requestResolved(id: requestID))
-            }
-            delivered(succeeded)
+        deliver(pending, result: ["answers": .object(payload)], delivered: delivered)
+    }
+
+    private var activeRequestOwner: RequestOwner? {
+        guard !isStopping, let threadID, !threadID.isEmpty, let turnID else { return nil }
+        return RequestOwner(threadID: threadID, turnID: turnID)
+    }
+
+    private func pendingRequest(_ id: String) -> PendingRequest? {
+        pendingRequests.values.first { $0.id == id }
+    }
+
+    private func deliver(_ pending: PendingRequest, result: JSONValue, delivered: @escaping @MainActor (Bool) -> Void) {
+        guard let connection, !connection.isClosed, activeRequestOwner == pending.owner,
+              !pending.isDelivering else {
+            delivered(false)
+            return
         }
+        pending.isDelivering = true
+        connection.respond(to: pending.upstreamID, result: result) { [weak self, weak connection] succeeded in
+            guard succeeded, let self, let connection, self.connection === connection,
+                  self.activeRequestOwner == pending.owner else {
+                delivered(false)
+                return
+            }
+            self.retireRequest(pending)
+            delivered(true)
+        }
+    }
+
+    private func retireRequest(_ pending: PendingRequest) {
+        guard pendingRequests[pending.upstreamID] === pending else { return }
+        pendingRequests[pending.upstreamID] = nil
+        onEvent?(.requestResolved(id: pending.id))
     }
 
     func stopAndWait(timeout: TimeInterval) async {
@@ -434,6 +513,7 @@ final class CodexSession: ProviderSession {
         completionFallback?.cancel()
         completionFallback = nil
         isStopping = true
+        pendingRequests.removeAll()
         connection?.close()
     }
 
@@ -728,12 +808,14 @@ final class CodexSession: ProviderSession {
         executable: URL,
         directory: URL,
         environment: [String: String],
+        didStart: ((StdioProcess.Fingerprint?) -> Void)? = nil,
         configure: (JSONRPCConnection) -> Void
     ) async throws -> JSONRPCConnection {
         let process = StdioProcess(executable: executable, arguments: ["app-server"], directory: directory, environment: environment)
         let connection = JSONRPCConnection(process: process, sendsVersion: false)
         configure(connection)
         try connection.start()
+        didStart?(process.fingerprint)
         let watchdog = Task {
             try? await Task.sleep(for: .seconds(20))
             if !Task.isCancelled { connection.close() }
@@ -781,7 +863,8 @@ final class CodexSession: ProviderSession {
             let id = params["turn"]?["id"]?.string
             switch target {
             case .lead:
-                guard let id, turnID == nil, !settledTurns.contains(id) else { return }
+                guard let threadID, params["threadId"]?.string == threadID,
+                      let id, !id.isEmpty, turnID == nil, !settledTurns.contains(id) else { return }
                 completionFallback?.cancel()
                 completionFallback = nil
                 lastAgentMessage = nil
@@ -911,9 +994,10 @@ final class CodexSession: ProviderSession {
             }
             finishTurn(id: id, status: status, error: error ?? (status == .failed ? finalErrors[id] : nil), target: target)
         case "serverRequest/resolved":
-            if let raw = params["requestId"], let id = RPCID(raw), pendingRequests.removeValue(forKey: id.key) != nil {
-                onEvent?(.requestResolved(id: id.key))
-            }
+            guard let raw = params["requestId"], let id = RPCID(raw), let pending = pendingRequests[id],
+                  params["threadId"]?.string == pending.owner.threadID,
+                  activeRequestOwner == pending.owner else { return }
+            retireRequest(pending)
         case "thread/compacted":
             sink(.notice(Notice(level: .info, message: "Context compacted.")))
         default:
@@ -1249,13 +1333,15 @@ final class CodexSession: ProviderSession {
     // MARK: - Requests
 
     private func handleRequest(_ id: RPCID, _ method: String, _ params: JSONValue) {
+        // A reply to a duplicate wire ID would also answer the original pending request.
+        guard pendingRequests[id] == nil else { return }
         switch method {
         case "item/commandExecution/requestApproval":
             let (options, payloads) = decisionOptions(params["availableDecisions"]?.array, command: true)
-            pendingRequests[id.key] = .decision(id, payloads: payloads)
+            guard let pending = admitRequest(id, params: params, action: .decision(payloads: payloads)) else { return }
             let command = params["command"]?.string.map(ToolTitles.unwrapShell) ?? "Command"
             onEvent?(.approval(ApprovalRequest(
-                id: id.key,
+                id: pending.id,
                 kind: .command,
                 title: command,
                 detail: params["cwd"]?.string.map { ToolTitles.relativePath($0, to: workingDirectory) },
@@ -1265,9 +1351,9 @@ final class CodexSession: ProviderSession {
             )))
         case "item/fileChange/requestApproval":
             let (options, payloads) = decisionOptions(nil, command: false)
-            pendingRequests[id.key] = .decision(id, payloads: payloads)
+            guard let pending = admitRequest(id, params: params, action: .decision(payloads: payloads)) else { return }
             onEvent?(.approval(ApprovalRequest(
-                id: id.key,
+                id: pending.id,
                 kind: .fileChange,
                 title: "Apply file changes",
                 detail: params["grantRoot"]?.string,
@@ -1277,9 +1363,9 @@ final class CodexSession: ProviderSession {
             )))
         case "item/permissions/requestApproval":
             let requested = params["permissions"] ?? [:]
-            pendingRequests[id.key] = .permissions(id, requested: requested)
+            guard let pending = admitRequest(id, params: params, action: .permissions(requested: requested)) else { return }
             onEvent?(.approval(ApprovalRequest(
-                id: id.key,
+                id: pending.id,
                 kind: .permissions,
                 title: Self.describePermissions(requested),
                 detail: nil,
@@ -1292,6 +1378,7 @@ final class CodexSession: ProviderSession {
                 toolItemID: params["itemId"]?.string
             )))
         case "item/tool/requestUserInput":
+            guard let pending = admitRequest(id, params: params, action: .question) else { return }
             let questions = (params["questions"]?.array ?? []).compactMap { question -> QuestionRequest.Question? in
                 guard let questionID = question["id"]?.string else { return nil }
                 return QuestionRequest.Question(
@@ -1306,8 +1393,7 @@ final class CodexSession: ProviderSession {
                     isSecret: question["isSecret"]?.bool ?? false
                 )
             }
-            pendingRequests[id.key] = .question(id)
-            onEvent?(.question(QuestionRequest(id: id.key, questions: questions)))
+            onEvent?(.question(QuestionRequest(id: pending.id, questions: questions)))
         case "mcpServer/elicitation/request":
             connection?.respond(to: id, result: ["action": "decline"])
             let server = params["serverName"]?.string ?? "An MCP server"
@@ -1315,6 +1401,17 @@ final class CodexSession: ProviderSession {
         default:
             connection?.respond(to: id, errorCode: -32601, message: "Ensembyte does not support \(method).")
         }
+    }
+
+    private func admitRequest(_ id: RPCID, params: JSONValue, action: PendingRequest.Action) -> PendingRequest? {
+        guard let owner = activeRequestOwner,
+              params["threadId"]?.string == owner.threadID, params["turnId"]?.string == owner.turnID else {
+            connection?.respond(to: id, result: action.decline)
+            return nil
+        }
+        let pending = PendingRequest(upstreamID: id, owner: owner, action: action)
+        pendingRequests[id] = pending
+        return pending
     }
 
     private func decisionOptions(_ available: [JSONValue]?, command: Bool) -> ([ApprovalRequest.Option], [String: JSONValue]) {

@@ -33,6 +33,15 @@ for count in TRANSCRIPT_SIZES:
         EXPECTED[f"thread-selection-{state}-{count}"] = "seconds"
     for name in STORAGE.values():
         EXPECTED[f"{name}-{count}"] = "seconds"
+PROVIDER_WORKLOAD = {
+    f"mock-provider-{name}-p{workers}-m{messages}": unit
+    for workers in (1, 4, 8)
+    for messages in TRANSCRIPT_SIZES
+    for name, unit in (
+        ("batch-wall", "seconds"), ("external-cpu", "seconds"),
+        ("external-resident", "bytes"), ("cancel-to-exit", "seconds"),
+    )
+}
 PERSISTENCE_RESTART = {f"persistence-restart-ready-{count}": "seconds" for count in TRANSCRIPT_SIZES}
 RECOGNIZED = EXPECTED | PERSISTENCE_RESTART
 
@@ -46,7 +55,9 @@ def toolchain(profile):
     return revision, state, environment
 
 
-def read_metrics(profile, *, require_persistence_restart=False):
+def read_metrics(profile, *, provider_workload_only=False, require_persistence_restart=False):
+    required = PROVIDER_WORKLOAD if provider_workload_only else EXPECTED
+    accepted = PROVIDER_WORKLOAD if provider_workload_only else RECOGNIZED
     results = {}
     for file in sorted((profile / "Attachments").glob("*.json")):
         if file.name == "manifest.json":
@@ -65,7 +76,7 @@ def read_metrics(profile, *, require_persistence_restart=False):
             unit, samples = "seconds", record.get("elapsedSeconds")
         else:
             unit, samples = record.get("unit"), record.get("samples")
-        if name not in RECOGNIZED or unit != RECOGNIZED[name]:
+        if name not in accepted or unit != accepted[name]:
             raise ValueError(f"{file}: unexpected metric name or unit for {name}")
         if name in results:
             raise ValueError(f"{profile}: duplicate metric {name}")
@@ -79,7 +90,7 @@ def read_metrics(profile, *, require_persistence_restart=False):
             raise ValueError(f"{file}: expected finite nonnegative samples")
         rank = math.ceil(0.95 * SAMPLE_COUNT)
         results[name] = sorted(samples)[rank - 1]
-    missing = EXPECTED.keys() - results.keys()
+    missing = required.keys() - results.keys()
     if require_persistence_restart or PERSISTENCE_RESTART.keys() & results.keys():
         missing |= PERSISTENCE_RESTART.keys() - results.keys()
     if missing:
@@ -87,18 +98,24 @@ def read_metrics(profile, *, require_persistence_restart=False):
     return results
 
 
-def compare(baseline, candidate, tolerance_percent, *, require_persistence_restart=False):
+def compare(baseline, candidate, tolerance_percent, *, provider_workload_only=False,
+            require_persistence_restart=False):
+    if provider_workload_only and require_persistence_restart:
+        raise ValueError("the mock-provider and persistence restart profiles are separate")
     if not math.isfinite(tolerance_percent) or tolerance_percent < 0:
         raise ValueError("tolerance must be finite and nonnegative")
     baseline_revision, baseline_state, baseline_environment = toolchain(baseline)
     candidate_revision, candidate_state, candidate_environment = toolchain(candidate)
     if baseline_environment != candidate_environment:
         raise ValueError("baseline toolchain and platform must match the candidate")
-    references = read_metrics(baseline, require_persistence_restart=require_persistence_restart)
-    observations = read_metrics(candidate, require_persistence_restart=require_persistence_restart)
+    references = read_metrics(baseline, provider_workload_only=provider_workload_only,
+                              require_persistence_restart=require_persistence_restart)
+    observations = read_metrics(candidate, provider_workload_only=provider_workload_only,
+                                require_persistence_restart=require_persistence_restart)
+    units = PROVIDER_WORKLOAD if provider_workload_only else RECOGNIZED
     metrics = {}
     for name in sorted(references.keys() & observations.keys()):
-        unit = RECOGNIZED[name]
+        unit = units[name]
         reference = references[name]
         maximum = reference * (1 + tolerance_percent / 100)
         if not math.isfinite(maximum):
@@ -124,11 +141,15 @@ def main():
     parser.add_argument("--baseline", type=Path, required=True, help="prior native benchmark result directory")
     parser.add_argument("--candidate", type=Path, required=True, help="current native benchmark result directory")
     parser.add_argument("--tolerance-percent", type=float, required=True, help="allowed increase in each p95")
-    parser.add_argument("--require-persistence-restart", action="store_true",
-                        help="require both persistence restart sizes in each profile")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--provider-workload-only", action="store_true",
+                          help="compare the 24 metrics from isolated mock-provider profiles")
+    profiles.add_argument("--require-persistence-restart", action="store_true",
+                          help="require both persistence restart sizes in each profile")
     args = parser.parse_args()
     try:
         report = compare(args.baseline, args.candidate, args.tolerance_percent,
+                         provider_workload_only=args.provider_workload_only,
                          require_persistence_restart=args.require_persistence_restart)
     except (OSError, ValueError, RecursionError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")

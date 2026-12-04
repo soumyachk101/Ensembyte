@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider events and the persisted status of a turn.
- * [OUTPUT]: Issues session generation tokens and serializes terminal turn claims.
+ * [OUTPUT]: Issues session generations, guards interrupted turn reads, and serializes terminal claims.
  * [POS]: Isolates the state transitions shared by ThreadRuntime's provider and lifecycle paths.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -29,6 +29,18 @@ final class RuntimeSessionCoordinator {
             throw CancellationError()
         }
         return identity
+    }
+
+    func readInterruptedTurn(using candidate: any ProviderSession, generation: Int, turnID: String) async throws -> ProviderTurnObservation? {
+        func validate() throws {
+            guard session === candidate, candidate.isRunning, epoch == generation, !Task.isCancelled else {
+                throw CancellationError()
+            }
+        }
+        try validate()
+        let result = try await candidate.readInterruptedTurn(turnID)
+        try validate()
+        return result
     }
 
     func release(stop: Bool) {
