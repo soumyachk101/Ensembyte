@@ -76,6 +76,10 @@ struct AppCommands: Commands {
             }
             .keyboardShortcut(shortcuts.keyboardShortcut(for: .toggleHydraPanel))
             .disabled(model.selectedThreadID == nil)
+            Button("Hydra Mission Control…") {
+                WindowManager.shared.showMain()
+                model.isHydraMissionControlPresented = true
+            }
             Button("Toggle activity view") {
                 withAnimation(Chrome.panelSlide) { model.settings.sidebarActivityView.toggle() }
             }

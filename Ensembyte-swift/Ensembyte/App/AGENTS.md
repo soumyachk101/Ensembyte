@@ -1,7 +1,7 @@
 # App/
 > L2 | Parent: ../../../AGENTS.md
 
-- AppCommands.swift connects native menu commands to the active workspace.
+- AppCommands.swift connects native menu commands to the active workspace and opens Mission Control from the main window.
 - AppDelegate.swift routes macOS lifecycle events and starts isolated Debug fixtures before interactive services.
 - AppModel.swift owns the project library and reconciles Hydra journals before startup maintenance.
 - AppModel+Hydra.swift prepares head worktrees, records landing intent, and protects recovery-owned copies.
@@ -19,7 +19,7 @@
 - Browser/ owns the in-app browser state and presentation.
 - Captures/ supplies app capture modes and fixtures.
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
-- Views/ presents workspace features and their actions.
+- Views/ presents workspace features and their actions. Chat/HydraMissionControlView.swift reads goal journals and routes authorized controls through the lead runtime. Chat/HydraMissionControlSnapshot.swift projects dependencies and bounds the visible journal picker.
 - Window/ coordinates native windows and window-owned state.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

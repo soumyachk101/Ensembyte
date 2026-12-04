@@ -1,0 +1,350 @@
+/**
+ * [INPUT]: Reads the live Hydra runtime, committed journals, and the app's workspace selection.
+ * [OUTPUT]: Presents a paged goal picker, task dependencies, evidence, and authorized goal actions.
+ * [POS]: Extends agent activity with the same durable state and recovery actions used in chat.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+import SwiftUI
+
+struct HydraMissionControlView: View {
+    @Environment(AppModel.self) private var model
+    @State private var journalIDs: [UUID] = []
+    @State private var selectedLeadID: UUID?
+    @State private var page = 0
+    @State private var refresh = 0
+    @State private var isLoading = true
+    @State private var failure: String?
+
+    var body: some View {
+        ChromeSection(title: "Hydra Mission Control") {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    if isLoading {
+                        ProgressView("Reading goal journals").controlSize(.small)
+                    } else if !journalIDs.isEmpty {
+                        Picker("Lead chat", selection: $selectedLeadID) {
+                            ForEach(HydraMissionControlSnapshot.page(journalIDs, index: page), id: \.self) { id in
+                                Text(model.thread(id)?.title ?? "Orphaned goal \(id.uuidString.prefix(8))").tag(Optional(id))
+                            }
+                        }
+                    }
+                    Spacer()
+                    Button { refresh += 1 } label: {
+                        Label("Refresh goals", systemImage: "arrow.clockwise")
+                    }
+                    .controlSize(.small)
+                    .disabled(isLoading)
+                }
+                if journalIDs.count > HydraMissionControlSnapshot.pageSize {
+                    HStack {
+                        Button("Previous goals") { movePage(-1) }.disabled(page == 0 || isLoading)
+                        Button("Next goals") { movePage(1) }
+                            .disabled((page + 1) * HydraMissionControlSnapshot.pageSize >= journalIDs.count || isLoading)
+                    }
+                    .controlSize(.small)
+                }
+                if let failure {
+                    Label(failure, systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if !isLoading && journalIDs.isEmpty {
+                    Text("No saved Hydra goals").font(.callout).foregroundStyle(.secondary)
+                }
+                if let selectedLeadID {
+                    HydraMissionGoalView(leadID: selectedLeadID, refresh: refresh)
+                        .id(selectedLeadID)
+                }
+            }
+            .padding(12)
+        }
+        .task(id: refresh) { await loadInventory() }
+    }
+
+    private func loadInventory() async {
+        isLoading = true
+        defer { if !Task.isCancelled { isLoading = false } }
+        do {
+            let ids = try await model.hydraGoalStore.leadThreadIDs()
+            try Task.checkCancellation()
+            journalIDs = HydraMissionControlSnapshot.prioritizedLeadIDs(ids, current: model.selectedThreadID)
+            if let selectedLeadID, let index = journalIDs.firstIndex(of: selectedLeadID) {
+                page = index / HydraMissionControlSnapshot.pageSize
+            } else {
+                page = 0
+                selectedLeadID = journalIDs.first
+            }
+            failure = nil
+        } catch is CancellationError {
+        } catch {
+            guard !Task.isCancelled else { return }
+            failure = error.localizedDescription
+        }
+    }
+
+    private func movePage(_ offset: Int) {
+        page += offset
+        selectedLeadID = HydraMissionControlSnapshot.page(journalIDs, index: page).first
+    }
+}
+
+private struct HydraMissionGoalView: View {
+    private enum Action {
+        case pause, resume, cancel, retry(String)
+    }
+
+    @Environment(AppModel.self) private var model
+    @State private var diskCheckpoint: HydraGoalCheckpoint?
+    @State private var failure: String?
+    @State private var isLoading = true
+    @State private var isWorking = false
+    @State private var isConfirmingCancel = false
+
+    let leadID: UUID
+    let refresh: Int
+
+    private var lead: ChatThread? {
+        guard let thread = model.thread(leadID), !thread.isHelper, !thread.isArchived else { return nil }
+        return thread
+    }
+
+    var body: some View {
+        let runtime = model.existingRuntime(for: leadID)
+        if let failure = runtime?.hydraGoalJournalFailure ?? failure {
+            Label(failure, systemImage: "exclamationmark.triangle").font(.caption)
+        }
+        if let checkpoint = runtime?.persistedHydraGoal ?? diskCheckpoint {
+            let snapshot = HydraMissionControlSnapshot(checkpoint: checkpoint)
+            goal(snapshot, controlsAvailable: lead != nil && runtime?.hydraGoalJournalFailure == nil && failure == nil)
+                .id(checkpoint.id)
+                .confirmationDialog("Cancel this Hydra goal?", isPresented: $isConfirmingCancel) {
+                    Button("Cancel goal", role: .destructive) { perform(.cancel, for: checkpoint) }
+                    Button("Keep goal", role: .cancel) {}
+                } message: {
+                    Text("Pending work will stop. Existing worktrees remain available for inspection.")
+                }
+        } else if isLoading {
+            ProgressView("Reading checkpoint").controlSize(.small)
+        } else if failure == nil {
+            Text("The checkpoint is unavailable. Refresh goals to update the list.")
+                .font(.caption)
+        }
+        Color.clear.frame(height: 0).accessibilityHidden(true)
+            .task(id: refresh) { await loadCheckpoint() }
+    }
+
+    private func goal(_ snapshot: HydraMissionControlSnapshot, controlsAvailable: Bool) -> some View {
+        let checkpoint = snapshot.checkpoint
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(checkpoint.objective)
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+                .textSelection(.enabled)
+            Text("Checkpoint \(checkpoint.revision) · \(checkpoint.createdAt.formatted(date: .abbreviated, time: .shortened))")
+                .font(.caption).foregroundStyle(.secondary)
+            if checkpoint.requiresRecovery {
+                Label("Interrupted work needs review", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(Chrome.danger)
+            } else if checkpoint.isCancelled {
+                Text("Goal cancelled")
+            } else if checkpoint.isPaused {
+                Text("Goal paused")
+            } else if checkpoint.isComplete {
+                Text("Goal complete")
+            } else if checkpoint.isTerminal {
+                Text("Goal ended")
+            }
+            HStack {
+                if lead != nil {
+                    Button("Open lead chat") { navigateToLead() }
+                    Button("Review changes") { openChanges() }
+                }
+                if controlsAvailable {
+                    if snapshot.canPause { Button("Pause") { perform(.pause, for: checkpoint) } }
+                    if snapshot.canResume { Button("Resume") { perform(.resume, for: checkpoint) } }
+                    if snapshot.canCancel { Button("Cancel goal") { isConfirmingCancel = true } }
+                }
+                if isWorking { ProgressView("Updating goal").controlSize(.small) }
+            }
+            .controlSize(.small)
+            .disabled(isWorking)
+            if lead == nil && checkpoint.requiresRecovery {
+                Text("Open Hydra recovery in the workspace banner to inspect or preserve this goal.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Text("Task dependencies").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            LazyVStack(alignment: .leading, spacing: 8) {
+                ForEach(snapshot.tasks) { row in
+                    HydraMissionTaskView(row: row, leadID: leadID,
+                                         canRetry: controlsAvailable && snapshot.canRetry && !isWorking) {
+                        perform(.retry(row.id), for: checkpoint)
+                    }
+                }
+            }
+            evidence(checkpoint)
+        }
+    }
+
+    @ViewBuilder
+    private func evidence(_ checkpoint: HydraGoalCheckpoint) -> some View {
+        if !checkpoint.verification.isEmpty || !checkpoint.publications.isEmpty {
+            DisclosureGroup("Verification and publication evidence") {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(checkpoint.verification.indices.reversed(), id: \.self) { index in
+                        let entry = checkpoint.verification[index]
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.passed ? "Passed" : "Failed with exit code \(entry.exitCode)")
+                            Text(entry.command)
+                            Text(entry.candidateCommit).monospaced()
+                            Text(entry.recordedAt.formatted())
+                        }
+                        .textSelection(.enabled)
+                    }
+                    ForEach(checkpoint.publications.reversed(), id: \.operation.id) { publication in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(publicationText(publication.outcome))
+                            Text(publication.candidateCommit).monospaced()
+                        }
+                        .textSelection(.enabled)
+                    }
+                }
+                .font(.caption)
+            }
+        }
+    }
+
+    private func publicationText(_ outcome: HydraGoalCheckpoint.Publication.Outcome) -> String {
+        switch outcome {
+        case .inProgress: "Publication in progress"
+        case .recoveryRequired: "Publication needs recovery"
+        case .finished(let commit): commit.map { "Merged at \($0)" } ?? "Publication finished"
+        case .abandoned: "Publication blocked"
+        case .closedWithoutMerge: "Request closed without merge"
+        }
+    }
+
+    private func navigateToLead() {
+        guard lead != nil else { return }
+        model.isHydraMissionControlPresented = false
+        model.selectedThreadID = leadID
+    }
+
+    private func openChanges() {
+        guard lead != nil else { return }
+        navigateToLead()
+        let runtime = model.runtime(for: leadID)
+        runtime.diffSelection = nil
+        runtime.clearDiffFocus()
+        runtime.isDiffVisible = true
+    }
+
+    private func loadCheckpoint() async {
+        isLoading = true
+        defer { if !Task.isCancelled { isLoading = false } }
+        do {
+            let checkpoint = try await model.hydraGoalStore.load(leadThreadID: leadID)
+            try Task.checkCancellation()
+            diskCheckpoint = checkpoint
+            failure = nil
+        } catch is CancellationError {
+        } catch {
+            guard !Task.isCancelled else { return }
+            diskCheckpoint = nil
+            failure = error.localizedDescription
+        }
+    }
+
+    private func perform(_ action: Action, for checkpoint: HydraGoalCheckpoint) {
+        guard !isWorking, lead != nil, checkpoint.leadThreadID == leadID else { return }
+        isWorking = true
+        let runtime = model.runtime(for: leadID)
+        Task { @MainActor in
+            defer { isWorking = false }
+            let changed: Bool
+            switch action {
+            case .pause: changed = await runtime.pauseHydraGoal(expectedGoalID: checkpoint.id)
+            case .resume: changed = await runtime.resumeHydraGoal(expectedGoalID: checkpoint.id)
+            case .cancel: changed = await runtime.cancelHydraGoal(expectedGoalID: checkpoint.id)
+            case .retry(let id): changed = await runtime.retryHydraGoalTask(id, expectedGoalID: checkpoint.id)
+            }
+            if !changed {
+                model.showToast(runtime.hydraGoalJournalFailure ?? "The goal changed or this action is unavailable.")
+            }
+            await loadCheckpoint()
+        }
+    }
+}
+
+private struct HydraMissionTaskView: View {
+    @Environment(AppModel.self) private var model
+    let row: HydraMissionControlSnapshot.TaskRow
+    let leadID: UUID
+    let canRetry: Bool
+    let retry: () -> Void
+
+    var body: some View {
+        let task = row.task
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Provider: \(task.specification.provider.displayName)")
+                Text("Scheduler reservation: \(task.specification.cpuUnits) CPU, \(task.specification.memoryUnits) memory units")
+                Text(task.specification.dependencies.isEmpty
+                     ? "No prerequisites" : "Depends on \(task.specification.dependencies.joined(separator: ", "))")
+                if let attempt = task.attempts.last {
+                    attemptDetails(attempt)
+                }
+                if task.canRetry { Button("Retry task", action: retry).disabled(!canRetry) }
+            }
+            .font(.caption)
+            .textSelection(.enabled)
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(row.id) · \(task.delegation.task)").font(.callout.weight(.medium))
+                Text(status).font(.caption).foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private func attemptDetails(_ attempt: HydraGoalCheckpoint.Attempt) -> some View {
+        let binding = attempt.binding
+        return Group {
+            if let operation = attempt.currentOperation {
+                Text("Latest operation: \(operation.kind.rawValue) · \(operation.startedAt.formatted())")
+            }
+            if let accountID = binding.providerAccountID { Text("Account: \(accountID.uuidString)") }
+            if let sessionID = binding.providerSessionID { Text("Provider session: \(sessionID)") }
+            if let base = binding.baseCommit { Text("Base commit: \(base)").monospaced() }
+            if let tree = binding.resultTree { Text("Result tree: \(tree)").monospaced() }
+            if let path = binding.worktreePath { Text("Worktree: \(path)").monospaced() }
+            if let elapsed = attempt.measurements?.elapsed {
+                Text("Elapsed: \(elapsed, format: .number.precision(.fractionLength(2))) s")
+            }
+            Text(attempt.measurements?.tokens.map { "Tokens: \($0)" } ?? "Tokens unavailable")
+            Text(attempt.measurements?.costUSD.map { "Cost: USD \($0)" } ?? "Cost unavailable")
+            if let headID = binding.headID, let head = model.thread(headID),
+               head.parentThreadID == leadID, !head.isArchived {
+                Button("Open head chat") {
+                    model.isHydraMissionControlPresented = false
+                    model.selectedThreadID = headID
+                }
+            }
+        }
+    }
+
+    private var status: String {
+        if row.task.retainsLandingFence { return "Worktree landing remains blocked" }
+        switch row.status {
+        case .pending: return "Pending"
+        case .active: return "In progress"
+        case .blocked(let prerequisite): return "Blocked by \(prerequisite)"
+        case .finished(.succeeded): return "Completed"
+        case .finished(.failedBeforeProvider): return "Failed before provider started"
+        case .finished(.failed): return "Failed"
+        case .finished(.interrupted(.budget)): return "Stopped at resource budget"
+        case .finished(.interrupted(.watchdog)): return "Stopped by watchdog"
+        case .finished(.interrupted(.providerLimit)): return "Stopped at provider limit"
+        case .finished(.interrupted(.cancelled)): return "Cancelled"
+        case .finished(.interrupted(.crash)): return "Interrupted"
+        case .recoveryRequired(let operation): return "Review interrupted \(operation.rawValue)"
+        }
+    }
+}
