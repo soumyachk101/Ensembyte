@@ -26,6 +26,19 @@ final class LocalSearchIndexTests: XCTestCase {
         XCTAssertTrue(absent.isEmpty)
     }
 
+    func testCorpusKeepsOnlyRedactedUserAndCompletedAssistantProse() throws {
+        let rows: [TimelineItem] = [
+            .init(id: "user", turnID: nil, content: .user(UserMessage(text: "Search /workspace/fixture and token: private-example"))),
+            .init(id: "assistant", turnID: nil, content: .assistant(AssistantMessage(text: "Completed inventory"))),
+            .init(id: "stream", turnID: nil, content: .assistant(AssistantMessage(text: "Still streaming", isStreaming: true))),
+            .init(id: "notice", turnID: nil, content: .notice(Notice(level: .info, message: "Private operational metadata"))),
+        ]
+        let entries = try LocalSearchCorpus.entries(rows, roots: ["/workspace/fixture"])
+        XCTAssertEqual(entries.map(\.id), ["user", "assistant"])
+        XCTAssertEqual(entries.first?.text, "Search [workspace path] and [credential redacted]")
+        XCTAssertEqual(entries.last?.text, "Completed inventory")
+    }
+
     func testFailedReplacementAndDeletionPreserveUnrelatedRows() async throws {
         let fixture = try TemporaryTestWorkspace()
         defer { fixture.cleanUp() }
