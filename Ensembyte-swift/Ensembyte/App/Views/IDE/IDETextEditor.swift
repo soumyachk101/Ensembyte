@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses AppKit text editing and the workspace buffer in IDEEditorStore.
- * [OUTPUT]: Provides IDETextEditor with native typing, undo, and redo.
- * [POS]: Forwards AppKit text changes and buffer-local undo completion into the Files tab buffer.
+ * [OUTPUT]: Provides native typing, undo, syntax highlighting, outline, and line navigation.
+ * [POS]: Connects the mounted NSTextView and its current buffer to the Files tab.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -12,16 +12,71 @@ struct IDETextEditor: View {
     let store: IDEEditorStore
     let path: String
     let workspace: String
+    @State private var outline: IDEEditorSyntax.Outline?
+    @State private var navigation: IDEEditorSyntax.Navigation?
+    @State private var showingLine = false
+    @State private var lineInput = ""
+    @State private var lineError = false
+    @FocusState private var lineFocused: Bool
+
+    private var text: String { store.openFile(at: path, workspace: workspace)?.text ?? "" }
 
     var body: some View {
-        IDENativeTextView(text: store.openFile(at: path, workspace: workspace)?.text ?? "") { value in
-            store.updateText(value, at: path, workspace: workspace)
+        VStack(spacing: 4) {
+            HStack {
+                if let outline, !outline.symbols.isEmpty {
+                    Menu("Outline") {
+                        ForEach(outline.symbols) { symbol in
+                            Button("\(symbol.name), line \(symbol.line)") {
+                                navigation = .init(destination: .symbol(revision: outline.revision, range: symbol.range))
+                            }
+                        }
+                    }
+                    .fixedSize()
+                }
+                Spacer()
+                Button("Go to Line") {
+                    lineInput = ""
+                    lineError = false
+                    showingLine = true
+                }
+                .keyboardShortcut("l", modifiers: [.command, .option])
+                .popover(isPresented: $showingLine) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("Line number", text: $lineInput)
+                            .focused($lineFocused)
+                            .onSubmit(goToLine)
+                        if lineError { Text("Enter a line number in this file.").foregroundStyle(.secondary) }
+                        Button("Go", action: goToLine)
+                    }
+                    .padding(12)
+                    .frame(width: 230)
+                    .onAppear { lineFocused = true }
+                }
+            }
+            IDENativeTextView(
+                text: text, language: IDECodeLanguage(path: path), navigation: navigation,
+                onOutline: { outline = $0 },
+                onTextChange: { store.updateText($0, at: path, workspace: workspace) }
+            )
         }
+    }
+
+    private func goToLine() {
+        guard let line = Int(lineInput), IDECodeAnalysis.lineRange(in: text, line: line) != nil else {
+            lineError = true
+            return
+        }
+        showingLine = false
+        navigation = .init(destination: .line(line))
     }
 }
 
 private struct IDENativeTextView: NSViewRepresentable {
     let text: String
+    let language: IDECodeLanguage?
+    let navigation: IDEEditorSyntax.Navigation?
+    let onOutline: (IDEEditorSyntax.Outline?) -> Void
     let onTextChange: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -56,6 +111,7 @@ private struct IDENativeTextView: NSViewRepresentable {
         textView.delegate = context.coordinator
         context.coordinator.observeUndo(of: textView)
         scrollView.documentView = textView
+        context.coordinator.refreshSyntax(textView)
         return scrollView
     }
 
@@ -64,14 +120,17 @@ private struct IDENativeTextView: NSViewRepresentable {
         guard let textView = scrollView.documentView as? IDEUndoTextView, !textView.hasMarkedText(),
               !textView.history.isUndoing, !textView.history.isRedoing else { return }
         let nextText = text
-        guard textView.string != nextText else { return }
-        let selection = textView.selectedRange()
-        let length = (nextText as NSString).length
-        let location = min(selection.location, length)
-        textView.breakUndoCoalescing()
-        textView.history.removeAllActions()
-        textView.string = nextText
-        textView.setSelectedRange(NSRange(location: location, length: min(selection.length, length - location)))
+        if !textView.string.utf16.elementsEqual(nextText.utf16) {
+            let selection = textView.selectedRange()
+            let length = (nextText as NSString).length
+            let location = min(selection.location, length)
+            textView.breakUndoCoalescing()
+            textView.history.removeAllActions()
+            textView.string = nextText
+            textView.setSelectedRange(NSRange(location: location, length: min(selection.length, length - location)))
+        }
+        context.coordinator.refreshSyntax(textView)
+        context.coordinator.navigateIfRequested(textView)
     }
 
     static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
@@ -83,6 +142,8 @@ private struct IDENativeTextView: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var editor: IDENativeTextView
         private weak var textView: IDEUndoTextView?
+        private let syntax = IDEEditorSyntax()
+        private var handledNavigation: UUID?
 
         init(editor: IDENativeTextView) {
             self.editor = editor
@@ -91,6 +152,26 @@ private struct IDENativeTextView: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             editor.onTextChange(textView.string)
+            refreshSyntax(textView)
+        }
+
+        func refreshSyntax(_ textView: NSTextView) {
+            guard !textView.hasMarkedText() else { return }
+            syntax.update(textView, language: editor.language, outline: editor.onOutline)
+        }
+
+        func navigateIfRequested(_ textView: NSTextView) {
+            guard let request = editor.navigation, request.id != handledNavigation else { return }
+            handledNavigation = request.id
+            let revision = syntax.revision
+            Task { [weak self, weak textView] in
+                guard let self, let textView, self.textView === textView,
+                      self.handledNavigation == request.id, self.syntax.revision == revision,
+                      let target = request.destination.resolve(in: textView.string, revision: revision) else { return }
+                textView.window?.makeFirstResponder(textView)
+                textView.setSelectedRange(target)
+                textView.scrollRangeToVisible(target)
+            }
         }
 
         func observeUndo(of textView: IDEUndoTextView) {
@@ -102,6 +183,7 @@ private struct IDENativeTextView: NSViewRepresentable {
         }
 
         func stopObservingUndo() {
+            syntax.cancel()
             NotificationCenter.default.removeObserver(self)
             textView = nil
         }
@@ -110,6 +192,7 @@ private struct IDENativeTextView: NSViewRepresentable {
             guard let textView, notification.object as? UndoManager === textView.history else { return }
             // AppKit undo can restore native text without calling textDidChange.
             editor.onTextChange(textView.string)
+            refreshSyntax(textView)
         }
     }
 }
