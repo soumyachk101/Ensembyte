@@ -35,12 +35,12 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - MCPProxyPolicyTests.swift checks session-scoped route authorization, revocation, expiry, and credential redirects.
 - MCPOAuthTests.swift tests OAuth token refresh decisions.
 - OrphanHydraRecoveryTests.swift checks scoped inspection, preservation, cancellation, and publication fences across ownership and checkpoint changes.
-- ProviderRecoveryDurabilityTests.swift checks turn transactions for provider dispatch, approval redaction, and restart.
+- ProviderRecoveryDurabilityTests.swift checks turn transactions for provider dispatch, approval redaction, and restart and verifies one live approval response drains the saved evidence.
 - ProviderProcessLifecycleTests.swift exercises RPC deadlines, framing, shared stream backpressure, process fingerprint comparison, and owned child shutdown.
 - ProviderAccountUsageTests.swift checks scoped usage observations, stale reads, and bounded account history.
 - ProviderAccountPrincipalTests.swift verifies authenticated principal comparison and account-home scoping.
-- ReleaseManifestTests.swift tests Ed25519 trust, release binding, file verification, download isolation, and redirect policy with synthetic data.
-- ReleaseRollbackTests.swift exercises install failure rollback and cleanup in a temporary directory.
+- ReleaseManifestTests.swift tests Ed25519 trust, release binding, file verification, ordered sidecar fetches, download isolation, and redirect policy with synthetic data.
+- ReleaseRollbackTests.swift runs the installer against disposable bundles to check failure both before and after the original bundle moves.
 - NativeStorageBenchmarkTests.swift measures isolated turn loading and partial salvage with synthetic transcripts.
 - NativeRuntimeBenchmarkTests.swift measures app resources, warm grouping with identity scan and exact versions, offscreen row rasterization, transcript selection, recovery, stream layout, and provider shutdown.
 - NativeDisplayedBenchmarkTests.swift checks the disposable profile and correlates startup and input samples with compositor frames and tests scroll geometry attribution.
@@ -48,7 +48,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ProviderWorkloadFixture.swift drives synthetic Codex children through the production adapter and reads resource counters for the owned children.
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.
 - ReorderLayoutTests.swift tests index changes during reordering.
-- RuntimeLifecycleTests.swift checks terminal turn claims, live approval ownership, and retirement of interrupted-turn reads.
+- RuntimeLifecycleTests.swift checks terminal turn claims, live approval ownership, and retirement of interrupted-turn reads and checks extracted approval evidence and stream pacing rules.
 - StdioFramerTests.swift tests line and length-prefixed framing, limits, and reset.
 - TestFixtureIntegrationTests.swift exercises the isolated app host, fake CLI framing, and expiry-aware HTTP requests.
 - TestFixtures.swift provides a temporary workspace, synthetic CLI, manual clock, and in-memory HTTP transport.

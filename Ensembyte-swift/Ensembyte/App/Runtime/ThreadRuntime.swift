@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider sessions, lifecycle gates, DiskWriter, and workspace services.
- * [OUTPUT]: Binds provider sessions, checkpoints interruption evidence, applies events, and supplies exact timeline list versions.
+ * [OUTPUT]: Binds provider sessions, checkpoints interruption evidence, delegates pacing and approval policy, and supplies exact timeline list versions.
  * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -2983,13 +2983,9 @@ final class ThreadRuntime {
     }
 
     var recoveredProviderApprovals: [SavedProviderApproval] {
-        let legacy = thread?.providerInterruptions
-        let approvals = turns.compactMap { turn -> (UUID, [SavedProviderApproval])? in
-            guard turn.id != currentTurnID,
-                  let saved = (turn.providerInterruption ?? legacy?[turn.id])?.approvals, !saved.isEmpty else { return nil }
-            return (turn.id, saved)
-        }
-        return approvals.sorted { $0.0.uuidString < $1.0.uuidString }.flatMap { $0.1 }
+        RuntimeSavedProviderRequests.recoveredApprovals(
+            turns: turns, excluding: currentTurnID, legacy: thread?.providerInterruptions
+        )
     }
 
     @discardableResult
@@ -3018,9 +3014,9 @@ final class ThreadRuntime {
     }
 
     private func removeSavedProviderApproval(_ requestID: String, from turnID: UUID) {
-        guard var interruption = providerInterruption(for: turnID),
-              interruption.approvals.contains(where: { $0.id == requestID }) else { return }
-        interruption.approvals.removeAll { $0.id == requestID }
+        guard let interruption = RuntimeSavedProviderRequests.removing(
+            requestID, from: providerInterruption(for: turnID)
+        ) else { return }
         setProviderInterruption(interruption, for: turnID)
         saveNow()
     }
@@ -3234,9 +3230,7 @@ final class ThreadRuntime {
             upsertArtifact(artifact)
         case .approval(let request):
             guard phase == .running, let turnID = currentTurnID, session?.isRunning == true else { break }
-            var interruption = providerInterruption(for: turnID) ?? ProviderInterruption()
-            interruption.approvals.removeAll { $0.id == request.id }
-            interruption.approvals.append(SavedProviderApproval(id: request.id, kind: request.kind))
+            let interruption = RuntimeSavedProviderRequests.recording(request, in: providerInterruption(for: turnID))
             setProviderInterruption(interruption, for: turnID)
             if persistenceEnabled, !commitProviderSnapshot() {
                 appendNotice(.error, "Ensembyte could not save the pending approval.")
@@ -4659,9 +4653,10 @@ final class ThreadRuntime {
             }
         }())
         let isHead = thread?.hydra != nil
-        if isHead { StreamLoad.shared.noteStreaming(self) }
-        var delay = Self.flushDelay(for: streamBuffer.peakProseBytes, scrolling: ScrollActivity.shared.isScrolling)
-        if isHead { delay = max(delay, StreamLoad.shared.headFlushDelayMilliseconds) }
+        if isHead { RuntimeHeadStreamLoad.shared.noteStreaming(ObjectIdentifier(self)) }
+        var delay = RuntimeStreamPacing.flushDelay(proseBytes: streamBuffer.peakProseBytes,
+                                                   scrolling: ScrollActivity.shared.isScrolling)
+        if isHead { delay = max(delay, RuntimeHeadStreamLoad.shared.flushDelay()) }
         let remaining = Duration.milliseconds(delay) - (ContinuousClock.now - lastFlushAt)
         let firstVisible: Bool
         switch entryIndex[id]?.item.content {
@@ -4690,55 +4685,6 @@ final class ThreadRuntime {
             }
             #endif
             self?.flushDeltas()
-        }
-    }
-
-    /// How long to wait before flushing deltas onto their rows: one display frame (16 ms)
-    /// up to 8 KB of UTF-8, 45 ms up to 64 KB (roughly two bytes per prose character), 90 ms
-    /// beyond. A frame's worth of tokens at a time is what makes a reply read as written
-    /// rather than dropped in: each flush lands as a small chunk the veil dissolves in, and
-    /// the parse only ever touches the block still being written.
-    private nonisolated static func flushDelay(for length: Int?, scrolling: Bool) -> Int {
-        let paced = switch length ?? 0 {
-        case ..<8_192: 16
-        case ..<65_536: 45
-        default: 90
-        }
-        // Under a scrolling reader the row is not being read: it takes at most six
-        // flushes a second then, so the frames of the scroll are not spent laying the
-        // streaming text out again (in the chat and in every head panel at once).
-        return scrolling ? max(paced, 160) : paced
-    }
-
-
-    /// How many runtimes are streaming onto the screen right now, so a head's flushes
-    /// slow down as more heads talk at once. One head flushes at its own pace; with N
-    /// heads streaming, each waits about N times `headFlushBudget`, which keeps the
-    /// whole team to roughly one panel re-layout every `headFlushBudget` regardless of
-    /// how many heads went out. A runtime that has not flushed for two seconds no longer
-    /// counts, so a head that went quiet stops slowing the others.
-    @MainActor
-    final class StreamLoad {
-        static let shared = StreamLoad()
-        /// The interval the whole team of heads shares, in milliseconds.
-        private static let headFlushBudget = 70
-        private static let stale: Duration = .seconds(2)
-        private var lastSeen: [ObjectIdentifier: ContinuousClock.Instant] = [:]
-
-        func noteStreaming(_ runtime: ThreadRuntime) {
-            lastSeen[ObjectIdentifier(runtime)] = .now
-        }
-
-        /// Runtimes that flushed within the last two seconds.
-        var streamingCount: Int {
-            let now = ContinuousClock.now
-            lastSeen = lastSeen.filter { now - $0.value < Self.stale }
-            return lastSeen.count
-        }
-
-        /// The least a head waits between two flushes while `streamingCount` heads talk.
-        var headFlushDelayMilliseconds: Int {
-            max(45, streamingCount * Self.headFlushBudget)
         }
     }
 
