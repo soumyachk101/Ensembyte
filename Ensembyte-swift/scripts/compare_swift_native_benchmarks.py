@@ -33,6 +33,15 @@ for count in TRANSCRIPT_SIZES:
         EXPECTED[f"thread-selection-{state}-{count}"] = "seconds"
     for name in STORAGE.values():
         EXPECTED[f"{name}-{count}"] = "seconds"
+PROVIDER_WORKLOAD = {
+    f"mock-provider-{name}-p{workers}-m{messages}": unit
+    for workers in (1, 4, 8)
+    for messages in TRANSCRIPT_SIZES
+    for name, unit in (
+        ("batch-wall", "seconds"), ("external-cpu", "seconds"),
+        ("external-resident", "bytes"), ("cancel-to-exit", "seconds"),
+    )
+}
 
 
 def toolchain(profile):
@@ -44,7 +53,7 @@ def toolchain(profile):
     return revision, state, environment
 
 
-def read_metrics(profile):
+def read_metrics(profile, expected=EXPECTED):
     results = {}
     for file in sorted((profile / "Attachments").glob("*.json")):
         if file.name == "manifest.json":
@@ -63,7 +72,7 @@ def read_metrics(profile):
             unit, samples = "seconds", record.get("elapsedSeconds")
         else:
             unit, samples = record.get("unit"), record.get("samples")
-        if name not in EXPECTED or unit != EXPECTED[name]:
+        if name not in expected or unit != expected[name]:
             raise ValueError(f"{file}: unexpected metric name or unit for {name}")
         if name in results:
             raise ValueError(f"{profile}: duplicate metric {name}")
@@ -77,23 +86,24 @@ def read_metrics(profile):
             raise ValueError(f"{file}: expected finite nonnegative samples")
         rank = math.ceil(0.95 * SAMPLE_COUNT)
         results[name] = sorted(samples)[rank - 1]
-    missing = EXPECTED.keys() - results.keys()
+    missing = expected.keys() - results.keys()
     if missing:
         raise ValueError(f"{profile}: missing metrics: {', '.join(sorted(missing))}")
     return results
 
 
-def compare(baseline, candidate, tolerance_percent):
+def compare(baseline, candidate, tolerance_percent, *, provider_workload_only=False):
     if not math.isfinite(tolerance_percent) or tolerance_percent < 0:
         raise ValueError("tolerance must be finite and nonnegative")
     baseline_revision, baseline_state, baseline_environment = toolchain(baseline)
     candidate_revision, candidate_state, candidate_environment = toolchain(candidate)
     if baseline_environment != candidate_environment:
         raise ValueError("baseline toolchain and platform must match the candidate")
-    references = read_metrics(baseline)
-    observations = read_metrics(candidate)
+    expected = PROVIDER_WORKLOAD if provider_workload_only else EXPECTED
+    references = read_metrics(baseline, expected)
+    observations = read_metrics(candidate, expected)
     metrics = {}
-    for name, unit in sorted(EXPECTED.items()):
+    for name, unit in sorted(expected.items()):
         reference = references[name]
         maximum = reference * (1 + tolerance_percent / 100)
         if not math.isfinite(maximum):
@@ -119,9 +129,12 @@ def main():
     parser.add_argument("--baseline", type=Path, required=True, help="prior native benchmark result directory")
     parser.add_argument("--candidate", type=Path, required=True, help="current native benchmark result directory")
     parser.add_argument("--tolerance-percent", type=float, required=True, help="allowed increase in each p95")
+    parser.add_argument("--provider-workload-only", action="store_true",
+                        help="compare the 24 metrics from isolated mock-provider profiles")
     args = parser.parse_args()
     try:
-        report = compare(args.baseline, args.candidate, args.tolerance_percent)
+        report = compare(args.baseline, args.candidate, args.tolerance_percent,
+                         provider_workload_only=args.provider_workload_only)
     except (OSError, ValueError, RecursionError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     print(json.dumps(report, indent=2))

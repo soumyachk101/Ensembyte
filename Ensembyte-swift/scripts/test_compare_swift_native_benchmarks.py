@@ -111,6 +111,26 @@ class NativeBenchmarkComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "20 samples"):
             compare(self.baseline, self.candidate, 10)
 
+    def test_provider_workload_profiles_require_all_workloads(self):
+        for profile in (self.baseline, self.candidate):
+            for path in (profile / "Attachments").glob("*.json"):
+                if path.name != "manifest.json":
+                    path.unlink()
+            for messages in (1000, 10000):
+                for workers in (1, 4, 8):
+                    for metric, unit in (("batch-wall", "seconds"), ("external-cpu", "seconds"),
+                                         ("external-resident", "bytes"), ("cancel-to-exit", "seconds")):
+                        name = f"mock-provider-{metric}-p{workers}-m{messages}"
+                        self.write_metric(profile, name, name, unit)
+
+        report = compare(self.baseline, self.candidate, 25, provider_workload_only=True)
+        self.assertTrue(report["passed"])
+        self.assertEqual(len(report["metrics"]), 24)
+        missing = "mock-provider-cancel-to-exit-p8-m10000"
+        (self.candidate / "Attachments" / f"{missing}.json").unlink()
+        with self.assertRaisesRegex(ValueError, missing):
+            compare(self.baseline, self.candidate, 25, provider_workload_only=True)
+
 
 if __name__ == "__main__":
     unittest.main()
