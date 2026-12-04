@@ -206,6 +206,25 @@ metric with median and nearest-rank p95. Set the test result beside its
 
 Use `--storage-benchmark` for the transcript load and salvage subset.
 
+### Interrupted Hydra restart benchmark
+
+```sh
+scripts/test_swift.sh --native-hydra-restart-benchmark "$restart_results"
+xcrun xcresulttool export attachments --path "$restart_results/Test.xcresult" --output-path "$restart_results/Attachments"
+python3 scripts/compare_swift_native_benchmarks.py --hydra-restart-only \
+    --baseline "$restart_baseline" --candidate "$restart_results" --tolerance-percent 25
+```
+
+The fixture takes 20 samples each at the dispatch boundary, with a dirty
+worktree, and after a publication launch marker. One owned child writes
+the checkpoint and exits abruptly on its private pipe signal. A second
+child runs startup reconciliation and emits a checkpoint receipt. Each
+sample covers recovery-child spawn to the receipt timestamp. The parent
+verifies the reply identity and committed revision before keeping the
+sample. The test uses disposable directories and local Git. It covers
+Hydra startup recovery. Provider reconnection and editor restoration
+have separate correctness fixtures.
+
 ### Displayed-window benchmark
 
 ```sh

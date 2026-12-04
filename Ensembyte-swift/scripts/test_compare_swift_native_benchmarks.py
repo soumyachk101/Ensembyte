@@ -166,5 +166,25 @@ class NativeBenchmarkComparisonTests(unittest.TestCase):
             compare(self.baseline, self.candidate, 25, provider_workload_only=True)
 
 
+    def test_hydra_restart_requires_a_complete_profile_and_reports_regression(self):
+        names = [f"hydra-restart-{boundary}" for boundary in
+                 ("beforeDispatch", "dirtyWorktree", "publication")]
+        for profile in (self.baseline, self.candidate):
+            for path in (profile / "Attachments").glob("*.json"):
+                if path.name != "manifest.json":
+                    path.unlink()
+            for name in names:
+                self.write_metric(profile, name, name, "seconds")
+        report = compare(self.baseline, self.candidate, 25, hydra_restart_only=True)
+        self.assertTrue(report["passed"])
+        self.assertEqual(set(report["metrics"]), set(names))
+        name = names[-1]
+        self.write_metric(self.candidate, name, name, "seconds", [1.4] * 20)
+        self.assertFalse(compare(self.baseline, self.candidate, 25, hydra_restart_only=True)["passed"])
+        (self.candidate / "Attachments" / f"{name}.json").unlink()
+        with self.assertRaisesRegex(ValueError, name):
+            compare(self.baseline, self.candidate, 25, hydra_restart_only=True)
+
+
 if __name__ == "__main__":
     unittest.main()

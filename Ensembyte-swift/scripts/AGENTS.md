@@ -13,7 +13,7 @@
 - og-home.html defines the homepage social preview.
 - package_dmg.sh checks credentials and creates the macOS disk image.
 - posters_and_qa.py generates video posters and checks capture outputs.
-- prepare_swift_xctestrun.py isolates XCTest environments and enables opt-in offscreen or displayed benchmarks.
+- prepare_swift_xctestrun.py isolates XCTest environments and enables opt-in offscreen, displayed, and Hydra restart benchmarks.
 - publish_release.sh publishes prepared release artifacts.
 - quick_run.sh builds and launches the development app.
 - release.sh builds and packages the production app.

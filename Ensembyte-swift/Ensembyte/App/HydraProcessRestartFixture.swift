@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the Debug test host, a marked temporary root, the Hydra journal, and startup reconciliation.
- * [OUTPUT]: Commits synthetic interruptions, reports child and checkpoint identity, and runs recovery in fresh children.
+ * [OUTPUT]: Commits synthetic interruptions, timestamps the child reply, reports checkpoint identity, and runs recovery in fresh children.
  * [POS]: AppDelegate enters this fixture before interactive startup. Git effects stay within the temporary root.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -13,7 +13,7 @@ enum HydraProcessRestartFixture {
     static let interruptByte: UInt8 = 1
     static let replyLimit = 4_096
 
-    enum Scenario: String, Codable, Sendable {
+    enum Scenario: String, Codable, CaseIterable, Sendable {
         case beforeDispatch, dirtyWorktree, publication
     }
 
@@ -59,6 +59,7 @@ enum HydraProcessRestartFixture {
     struct Response: Codable, Sendable {
         let invocationID: UUID?
         let pid: Int32
+        let emittedUptime: TimeInterval
         let event: Event
     }
 
@@ -264,7 +265,8 @@ enum HydraProcessRestartFixture {
     }
 
     private static func respond(_ event: Event, invocationID: UUID?) throws {
-        let response = Response(invocationID: invocationID, pid: Darwin.getpid(), event: event)
+        let response = Response(invocationID: invocationID, pid: Darwin.getpid(),
+                                emittedUptime: ProcessInfo.processInfo.systemUptime, event: event)
         var data = try JSONEncoder().encode(response)
         guard data.count < replyLimit else { throw FixtureError("Fixture reply exceeded its byte limit.") }
         data.append(0x0A)
