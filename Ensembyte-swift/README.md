@@ -279,6 +279,13 @@ stable offset displacement and scroll inputs whose pending geometry callbacks
 coincide with layout changes. It counts stream timer wakes that arrive before
 the interval currently allowed during scrolling.
 
+The same report also records intervals between visible, complete window capture
+frames during the scroll workload. These samples use compositor timestamps and
+a capture interval of 1/60 second. Match coverage is reported separately for
+the wheel-input markers. Main-actor operation samples time grouping, viewport
+mounting, and loading earlier rows. Each report includes sample counts and
+the number of observations dropped at the recording limit.
+
 ### Native runtime comparisons
 
 To gate regressions, run and export two full native profiles in separate

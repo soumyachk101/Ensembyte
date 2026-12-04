@@ -83,6 +83,20 @@ class DisplayedBenchmarkSummaryTests(unittest.TestCase):
         report = summarize([result])["messages-1000-workers-1"]
         self.assertEqual(report["threadSwitch"]["latency_seconds"], {"count": 0, "median": None, "p95": None})
 
+    def test_reports_contiguous_capture_samples_separately_from_input_matches(self):
+        result = receipt()
+        result["receipt"]["scrollCapture"] = {
+            "workloadSeconds": 1, "recordedVisibleCompleteFrames": 3,
+            "intervalsSeconds": [0.016, 0.028], "dropped": 0,
+        }
+        report = summarize([result])["messages-1000-workers-1"]
+        self.assertEqual(report["scroll"]["observed"], 1)
+        self.assertEqual(report["scrollCapture"]["frame_intervals_seconds"]["p95"], 0.028)
+        self.assertEqual(report["scrollCapture"]["recorded_frames"]["median"], 3)
+        result["receipt"]["scrollCapture"]["recordedVisibleCompleteFrames"] = 2
+        with self.assertRaisesRegex(ValueError, "scroll capture count"):
+            summarize([result])
+
 
 if __name__ == "__main__":
     unittest.main()

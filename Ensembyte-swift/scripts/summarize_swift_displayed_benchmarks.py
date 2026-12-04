@@ -91,6 +91,30 @@ def summarize_workload(group, workers):
                 times.extend(seconds)
                 dropped += measurement["dropped"]
             result["scrollTimelineOperations"][key] = distribution(times) | {"dropped": dropped}
+    capture = [row["scrollCapture"] for row in receipts if row.get("scrollCapture") is not None]
+    if capture:
+        frame_intervals = []
+        frame_counts = []
+        workload_times = []
+        dropped = 0
+        for group in capture:
+            frame_count = group["recordedVisibleCompleteFrames"]
+            intervals = group["intervalsSeconds"]
+            if (type(frame_count) is not int or not 0 <= frame_count <= 512 or not isinstance(intervals, list)
+                    or len(intervals) != max(0, frame_count - 1)):
+                raise ValueError("invalid scroll capture count")
+            if type(group["dropped"]) is not int or group["dropped"] < 0:
+                raise ValueError("invalid scroll capture drop count")
+            frame_counts.append(frame_count)
+            workload_times.append(group["workloadSeconds"])
+            frame_intervals.extend(intervals)
+            dropped += group["dropped"]
+        result["scrollCapture"] = {
+            "recorded_frames": distribution(frame_counts),
+            "workload_seconds": distribution(workload_times),
+            "frame_intervals_seconds": distribution(frame_intervals),
+            "dropped": dropped,
+        }
     for kind in ("firstFrame", "threadSwitch", "scroll"):
         matches = [sample for sample in samples if sample["kind"] == kind]
         latencies = []

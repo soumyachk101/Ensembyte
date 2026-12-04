@@ -35,6 +35,7 @@ final class InteractivePerformanceFixture {
         let streamDeltasDuringScroll: [Int]
         let scrollStreamActivity: ScrollStreamActivity
         let scrollTimelineOperations: [String: OperationSamples]
+        let scrollCapture: ScrollCapture?
     }
 
     struct ScrollStreamActivity: Codable {
@@ -51,6 +52,48 @@ final class InteractivePerformanceFixture {
     struct OperationSamples: Codable {
         fileprivate(set) var seconds: [TimeInterval] = []
         fileprivate(set) var dropped = 0
+    }
+
+    nonisolated struct ScrollCapture: Codable {
+        let workloadSeconds: TimeInterval
+        let recordedVisibleCompleteFrames: Int
+        let intervalsSeconds: [TimeInterval]
+        let dropped: Int
+    }
+
+    nonisolated struct ScrollFrameProbe {
+        let startedAt: TimeInterval
+        let sampleLimit: Int
+        private var endedAt: TimeInterval?
+        private var timestamps: Set<TimeInterval> = []
+        private var dropped = 0
+
+        init(startedAt: TimeInterval, sampleLimit: Int = 512) {
+            self.startedAt = startedAt
+            self.sampleLimit = sampleLimit
+        }
+
+        mutating func stop(at time: TimeInterval) {
+            endedAt = time
+        }
+
+        mutating func record(_ time: TimeInterval) {
+            guard time.isFinite, time >= startedAt, time <= (endedAt ?? .infinity),
+                  !timestamps.contains(time) else { return }
+            if timestamps.count < sampleLimit {
+                timestamps.insert(time)
+            } else {
+                dropped += 1
+            }
+        }
+
+        var receipt: ScrollCapture? {
+            guard let endedAt, endedAt > startedAt else { return nil }
+            let times = timestamps.filter { $0 <= endedAt }.sorted()
+            let intervals = zip(times.dropFirst(), times).map { $0 - $1 }
+            return ScrollCapture(workloadSeconds: endedAt - startedAt,
+                                 recordedVisibleCompleteFrames: times.count, intervalsSeconds: intervals, dropped: dropped)
+        }
     }
 
     private enum Failure: Error {
@@ -102,6 +145,7 @@ final class InteractivePerformanceFixture {
     private var visibleFrames = 0
     private var samplingScrollStreamActivity = false
     private var scrollStreamActivity = ScrollStreamActivity()
+    private var scrollFrameProbe: ScrollFrameProbe?
     private var scrollTimelineOperations = Dictionary(uniqueKeysWithValues:
         TimelineOperation.allCases.map { ($0.rawValue, OperationSamples()) }
     )
@@ -286,7 +330,8 @@ final class InteractivePerformanceFixture {
                        visibleFrames: visibleFrames, idleCPUPercent: idle.idleCPUPercent,
                        idleResidentBytes: idle.idleResidentBytes, samples: samples,
                        scrollFrameIntervals: intervals, streamDeltasDuringScroll: streamDeltas,
-                       scrollStreamActivity: scrollStreamActivity, scrollTimelineOperations: scrollTimelineOperations)
+                       scrollStreamActivity: scrollStreamActivity, scrollTimelineOperations: scrollTimelineOperations,
+                       scrollCapture: scrollFrameProbe?.receipt)
     }
 
     private func measureSwitch() async throws {
@@ -327,11 +372,16 @@ final class InteractivePerformanceFixture {
         try await load?.start()
         let before = load?.deltas ?? []
         samplingScrollStreamActivity = true
-        defer { samplingScrollStreamActivity = false }
+        scrollFrameProbe = ScrollFrameProbe(startedAt: Self.now)
+        defer {
+            if samplingScrollStreamActivity { scrollFrameProbe?.stop(at: Self.now) }
+            samplingScrollStreamActivity = false
+        }
         for _ in 0..<60 {
             measureScroll()
             try await Task.sleep(for: .milliseconds(16))
         }
+        scrollFrameProbe?.stop(at: Self.now)
         samplingScrollStreamActivity = false
         let after = load?.deltas ?? []
         let measured = zip(after, before).map { $0.0 - $0.1 }
@@ -490,6 +540,7 @@ final class InteractivePerformanceFixture {
     private func accept(_ frame: BenchmarkCaptureOutput.Frame) {
         guard window.screen != nil, window.isVisible, window.occlusionState.contains(.visible) else { return }
         visibleFrames += 1
+        scrollFrameProbe?.record(frame.time)
         if let token = firstFrame,
            correlation.observe(window: correlation.window, token: token, at: frame.time) {
             firstFrame = nil

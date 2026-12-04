@@ -10,6 +10,22 @@ import XCTest
 @testable import Ensembyte
 
 final class NativeDisplayedBenchmarkTests: XCTestCase {
+    func testScrollCaptureCadenceUsesOnlyDistinctFramesInsideTheWorkload() throws {
+        var probe = InteractivePerformanceFixture.ScrollFrameProbe(startedAt: 1, sampleLimit: 3)
+        probe.record(0.75)
+        probe.record(1.5)
+        probe.record(1.25)
+        probe.record(1.25)
+        probe.stop(at: 2)
+        probe.record(2.25)
+        probe.record(1.75)
+        probe.record(1.875)
+        let value = try XCTUnwrap(probe.receipt)
+        XCTAssertEqual(value.workloadSeconds, 1)
+        XCTAssertEqual(value.recordedVisibleCompleteFrames, 3)
+        XCTAssertEqual(value.dropped, 1)
+        XCTAssertEqual(value.intervalsSeconds, [0.25, 0.25])
+    }
     func testLaunchProfileRequiresOptInAndAMarkedDisposableHome() throws {
         let workspace = try TemporaryTestWorkspace()
         defer { workspace.cleanUp() }
