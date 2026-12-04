@@ -225,6 +225,12 @@ sample. The test uses disposable directories and local Git. It covers
 Hydra startup recovery. Provider reconnection and editor restoration
 have separate correctness fixtures.
 
+Use `--native-application-restart-benchmark` for an integrated local
+startup profile at 1,000 and 10,000 messages. It validates the recovered
+library, transcript, retired provider process identity, inspectable
+approval, Hydra journal fence, and unsaved editor draft in the same
+isolated restart. It uses account-free fixtures and local Git.
+
 ### Displayed-window benchmark
 
 ```sh
@@ -238,7 +244,7 @@ processes. Use a logged-in graphical session and a display with a working
 ScreenCaptureKit stream. The fixture reads its own window and synthetic data.
 
 The runner starts five children per transcript size. Readiness covers the
-library, selected transcript, and local mock-provider handshake. The
+library, selected transcript, local startup recovery, and local mock-provider handshake. The
 first observed frame includes capture subscription latency. The window
 receives keyboard thread switches and scroll events. A timeline marker
 correlates each observed frame with the input that produced it. The
