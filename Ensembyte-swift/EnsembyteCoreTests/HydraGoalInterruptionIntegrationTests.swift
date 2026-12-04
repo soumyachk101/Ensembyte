@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses the goal journal, Codex session adapter, Git service, and isolated fixtures.
+ * [INPUT]: Uses app startup, the goal journal, editor recovery, the Codex session adapter, and isolated Git fixtures.
  * [OUTPUT]: Exercises restart at worktree creation, provider send, patch application, and publication.
  * [POS]: Drops journal ownership after real local effects, then loads the persisted checkpoint afresh.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -192,6 +192,103 @@ final class HydraGoalInterruptionIntegrationTests: XCTestCase {
         XCTAssertEqual(journal.snapshot?.publications.first?.outcome, .finished(mergeCommit: merge))
         let finalMergeCount = await forge.mergeCount
         XCTAssertEqual(finalMergeCount, 1)
+    }
+
+    func testStartupReconcilesAnOrphanedOperationAndPreservesEditsAcrossRestarts() async throws {
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let fixture = try await repository(in: workspace)
+        let projectID = UUID()
+        let attemptID = UUID()
+        let headID = UUID()
+        let accountID = UUID()
+        let providerOperationID = UUID()
+        let editedFile = fixture.copy.appending(path: tracked)
+        let stateDirectory = workspace.directory.appending(path: "ide")
+        try FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: false)
+
+        try await beforeRestart(fixture) { journal in
+            let claimed = await journal.update(goalID: fixture.goal.id) {
+                $0.beginTask("prepare", attemptID: attemptID, operationID: UUID(),
+                             binding: .init(headID: headID, projectID: projectID,
+                                            worktreePath: fixture.copy.path, baseCommit: fixture.commit),
+                             at: self.clock.now)
+            }
+            XCTAssertTrue(claimed)
+            try await fixture.git.addDetachedWorktree(at: fixture.copy.path, commit: fixture.commit)
+            let advanced = await journal.update(goalID: fixture.goal.id) {
+                $0.advanceTask("prepare", attemptID: attemptID, to: .provider,
+                               operationID: providerOperationID, at: self.clock.now)
+            }
+            XCTAssertTrue(advanced)
+            let bound = await journal.update(goalID: fixture.goal.id) {
+                $0.updateAttempt("prepare", attemptID: attemptID,
+                                 binding: .init(providerAccountID: accountID, providerSessionID: "saved-session"))
+            }
+            XCTAssertTrue(bound)
+            try Data("Dirty worktree".utf8).write(to: editedFile)
+            let editor = IDEEditorStore(stateDirectory: stateDirectory)
+            await editor.open(editedFile.path, workspace: fixture.copy.path)
+            editor.updateText("Unsaved draft", at: editedFile.path, workspace: fixture.copy.path)
+            await editor.flushRecovery()
+        }
+
+        let app = AppModel(hydraGoalStore: fixture.store)
+        let ready = await app.reconcileHydraStartup()
+        XCTAssertTrue(ready)
+        XCTAssertNil(app.existingRuntime(for: fixture.goal.leadThreadID))
+        XCTAssertTrue(app.hydraPublicationIsFenced(projectID: projectID, excluding: UUID()))
+        XCTAssertTrue(app.orphanedHydraWorktreeNames.contains(fixture.copy.lastPathComponent))
+        let saved = try await fixture.store.load(leadThreadID: fixture.goal.leadThreadID)
+        let recovered = try XCTUnwrap(saved)
+        XCTAssertEqual(recovered.tasks.first?.state, .recoveryRequired(.provider))
+        let attempt = try XCTUnwrap(recovered.tasks.first?.attempts.last)
+        XCTAssertEqual(attempt.id, attemptID)
+        XCTAssertEqual(attempt.currentOperation?.id, providerOperationID)
+        XCTAssertEqual(attempt.binding.headID, headID)
+        XCTAssertEqual(attempt.binding.providerAccountID, accountID)
+        XCTAssertEqual(attempt.binding.providerSessionID, "saved-session")
+        XCTAssertEqual(recovered.eligibleTaskIDs, [])
+
+        let repeated = await AppModel(hydraGoalStore: fixture.store).reconcileHydraStartup()
+        XCTAssertTrue(repeated)
+        let savedAgain = try await fixture.store.load(leadThreadID: fixture.goal.leadThreadID)
+        XCTAssertEqual(savedAgain, recovered)
+        XCTAssertEqual(try readFile(fixture.copy), "Dirty worktree")
+        XCTAssertEqual(try readFile(fixture.git.directory), "original\n")
+        let restartedEditor = IDEEditorStore(stateDirectory: stateDirectory)
+        await restartedEditor.loadState()
+        XCTAssertEqual(restartedEditor.openFile(at: editedFile.path, workspace: fixture.copy.path)?.text, "Unsaved draft")
+    }
+
+    func testStartupDefersAnOwnedLegacyJournalAndKeepsItsMissingArtifactInspectable() async throws {
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let fixture = try await repository(in: workspace)
+        let operationID = UUID()
+
+        try await beforeRestart(fixture) { journal in
+            let claimed = await journal.update(goalID: fixture.goal.id) {
+                $0.beginTask("prepare", attemptID: UUID(), operationID: operationID,
+                             binding: .init(worktreePath: fixture.copy.path), at: self.clock.now)
+            }
+            XCTAssertTrue(claimed)
+            let readyWhileOwned = await AppModel(hydraGoalStore: fixture.store).reconcileHydraStartup()
+            XCTAssertFalse(readyWhileOwned)
+            let savedWhileOwned = try await fixture.store.load(leadThreadID: fixture.goal.leadThreadID)
+            XCTAssertEqual(savedWhileOwned, journal.snapshot)
+            XCTAssertEqual(savedWhileOwned?.tasks.first?.state, .active)
+        }
+
+        let app = AppModel(hydraGoalStore: fixture.store)
+        let ready = await app.reconcileHydraStartup()
+        XCTAssertFalse(ready)
+        let saved = try await fixture.store.load(leadThreadID: fixture.goal.leadThreadID)
+        XCTAssertEqual(saved?.tasks.first?.state, .recoveryRequired(.dispatch))
+        XCTAssertEqual(saved?.tasks.first?.attempts.last?.currentOperation?.id, operationID)
+        XCTAssertNil(saved?.tasks.first?.attempts.last?.binding.projectID)
+        XCTAssertTrue(app.orphanedHydraWorktreeNames.contains(fixture.copy.lastPathComponent))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.copy.path))
     }
 
     private actor FakeForge {

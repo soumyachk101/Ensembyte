@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses provider sessions, lifecycle gates, versioned Hydra goal claims, and workspace services.
- * [OUTPUT]: Binds provider sessions to accounts, verifies continuations, and applies provider and Hydra events to the timeline.
+ * [INPUT]: Uses provider sessions, lifecycle gates, DiskWriter, and workspace services.
+ * [OUTPUT]: Binds provider sessions to accounts, checkpoints interruption evidence, and applies provider and Hydra events.
  * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -351,7 +351,7 @@ final class ThreadRuntime {
     @ObservationIgnored private var hydraGraphFollowUpPolicy = HydraGraphFollowUpPolicy()
     @ObservationIgnored private var hydraGraphAdmission: UUID?
     @ObservationIgnored private var hydraGraphStopRequested = false
-    @ObservationIgnored private lazy var hydraGoalJournal = HydraRuntimeGoalJournal(leadThreadID: threadID)
+    private let hydraGoalJournal: HydraRuntimeGoalJournal
     @ObservationIgnored private(set) var hydraPublicationLaunchGate: HydraPublicationLaunchGate?
     /// How many delegated tasks wait for a head to finish before they go out, for the
     /// heads popover to say so: a team held to the cap is not a team that lost its tail.
@@ -495,8 +495,9 @@ final class ThreadRuntime {
         get { sessionCoordinator.session }
         set { sessionCoordinator.session = newValue }
     }
-    @ObservationIgnored private var crashInterruptedTurnIDs: Set<UUID> = []
-    @ObservationIgnored private var attemptedCodexCrashRecovery = false
+    private var crashInterruptedTurnIDs: Set<UUID> = []
+    private(set) var isRecoveringProviderTurn = false
+    private(set) var providerRecoveryMessage: String?
     @ObservationIgnored private var providerHistoryOperation: Task<Void, Never>?
     /// A session being started ahead of the first message (`warmSession`).
     @ObservationIgnored private var warmup: Task<Void, Never>?
@@ -550,6 +551,8 @@ final class ThreadRuntime {
     /// Bumped by anything that changes what `saveNow` writes, so the periodic save
     /// during a quiet stretch finds nothing new and does no work.
     @ObservationIgnored private var saveRevision = 0
+    @ObservationIgnored private let saveWriterID = UUID()
+    @ObservationIgnored private var baseSaveRevision: ThreadSaveRevision?
     @ObservationIgnored private var lastSavedRevision = 0
     @ObservationIgnored private var turnRevisions: [UUID: UInt64] = [:]
     @ObservationIgnored private var savedTurnRevisions: [UUID: UInt64] = [:]
@@ -659,6 +662,7 @@ final class ThreadRuntime {
     init(threadID: UUID, app: AppModel) {
         self.threadID = threadID
         self.app = app
+        hydraGoalJournal = HydraRuntimeGoalJournal(leadThreadID: threadID, store: app.hydraGoalStore)
         isLoadingHistory = true
         let prefetched = DocumentPrefetch.shared.take(threadID)
         if let prefetched { install(prefetched, prepared: true) }
@@ -718,6 +722,7 @@ final class ThreadRuntime {
 
     private func install(_ document: ThreadDocument, prepared: Bool = false) {
         installingHistory = true
+        if let revision = document.saveRevision { baseSaveRevision = revision }
         itemPositions.merge(document.itemPositions ?? [:]) { _, new in new }
         for reference in document.turnIndex ?? [] {
             savedTurnRevisions[reference.id] = reference.revision
@@ -782,10 +787,23 @@ final class ThreadRuntime {
             if message.text.isEmpty { message.text = "Sent out heads." }
             entry.item.content = .assistant(message)
         }
-        for index in turns.indices where turns[index].status == .running {
+        let interrupted = Set(document.turns.filter { $0.status == .running }.map(\.id))
+        for index in turns.indices where interrupted.contains(turns[index].id) {
             recovered = true
             crashInterruptedTurnIDs.insert(turns[index].id)
+            let id = turns[index].id
             turns[index].status = .interrupted
+            if turns[index].providerInterruption != nil || thread?.providerInterruptions?[id] == nil {
+                turns[index].providerInterruption = turns[index].providerInterruption ?? ProviderInterruption()
+                turns[index].providerInterruption?.isCrashRecovery = true
+            }
+        }
+        if !interrupted.isEmpty {
+            let latest = turns.last?.id
+            app?.updateThread(threadID) {
+                for id in interrupted { $0.providerInterruptions?[id]?.isCrashRecovery = true }
+                if let latest, interrupted.contains(latest) { $0.lastStatus = .interrupted }
+            }
         }
         // A turn the app quit under has no end marker, so it showed every step inline
         // for good; one is written for it here from the turn record, and the block
@@ -860,12 +878,11 @@ final class ThreadRuntime {
             saveRevision += 1
         }
         if saveRevision != lastSavedRevision { scheduleSave() }
-        // A queue restored by install must not sit on an idle lead; flush it now. The
-        // load-time flag skips the lastStatus == .interrupted guard (the mark belongs to
-        // the previous session, not a stop the user just made), so even a thread that was
-        // stopped — or still running — when the app quit gets its prompts back to work.
+        // Transcript and library writes commit separately. Hold a restored queue if
+        // either document indicates an interruption.
         if case .claimed = continuationCheckpoint?.state { return }
-        flushFollowUpsIfIdle(resuming: true)
+        guard turns.last?.status != .interrupted else { return }
+        flushFollowUpsIfIdle()
     }
 
     /// Anything that continues the history (a new turn) waits for it first.
@@ -965,7 +982,7 @@ final class ThreadRuntime {
 
     func send() {
         guard !isDictating else { return }
-        guard !isReverting, !draft.isEmpty, phase == .idle else { return }
+        guard !isRecoveringProviderTurn, !isReverting, !draft.isEmpty, phase == .idle else { return }
         let attachments = draft.attachments
         let outgoing = draft.outgoingText.trimmingCharacters(in: .whitespacesAndNewlines)
         if handleLocalCommand(outgoing) {
@@ -1290,14 +1307,11 @@ final class ThreadRuntime {
         }
     }
 
-    /// Sends the next queued follow-up to an idle lead at once, even with heads still
-    /// out. A turn the user stopped waits for them instead (see `drainFollowUps`) — unless
-    /// the queue is being restored with the thread at app launch: the interrupted mark
-    /// then belongs to a previous session, so `resuming` skips that one guard and the
-    /// prompts run again on the idle lead.
-    private func flushFollowUpsIfIdle(resuming: Bool = false) {
-        guard phase == .idle, !followUpFlushScheduled, nextAutomaticFollowUpIndex != nil,
-              !(thread?.lastStatus == .interrupted && !resuming) else { return }
+    /// An interrupted turn keeps its queued follow-ups until a new send.
+    private func flushFollowUpsIfIdle() {
+        guard phase == .idle, !holdsFollowUpsForRecovery, !isRecoveringProviderTurn,
+              !followUpFlushScheduled, nextAutomaticFollowUpIndex != nil,
+              thread?.lastStatus != .interrupted else { return }
         followUpFlushScheduled = true
         Task { await startQueuedFollowUpTurn() }
     }
@@ -1306,7 +1320,7 @@ final class ThreadRuntime {
     /// heads' reports, or the user's own word) owns the queue now: its end drains it.
     private func startQueuedFollowUpTurn() async {
         followUpFlushScheduled = false
-        guard phase == .idle else { return }
+        guard phase == .idle, !holdsFollowUpsForRecovery, !isRecoveringProviderTurn else { return }
         // The queue drains exactly as after a completed turn: in order, skipping
         // prompts that emptied while queued.
         _ = drainFollowUps(after: .completed)
@@ -1375,7 +1389,10 @@ final class ThreadRuntime {
         }
         // This turn starts on its own (see autoStartedTurnToken).
         autoStartedTurnToken &+= 1
-        Task { await ensureLoaded(); await startTurn(text: next.text, attachments: next.attachments) }
+        Task {
+            await ensureLoaded()
+            await startTurn(text: next.text, attachments: next.attachments, queuedFollowUp: next)
+        }
         return true
     }
 
@@ -1423,7 +1440,7 @@ final class ThreadRuntime {
     private func startTurn(
         text: String, attachments: [Attachment], hydraHeads: [Int]? = nil,
         hydraBrief: Bool = false, hydraTimeoutReport: Bool = false, continuationTurnID: UUID? = nil,
-        explicitGraphFollowUp: Bool = false
+        explicitGraphFollowUp: Bool = false, queuedFollowUp: FollowUpPrompt? = nil
     ) async {
         // A new turn must not race a provider-side archive. This wait occurs before
         // claiming the idle runtime, and the same session is restored before sending.
@@ -1433,7 +1450,7 @@ final class ThreadRuntime {
             finishUnstartedGraphHead(hydraBrief: hydraBrief, hydraTimeoutReport: hydraTimeoutReport, reason: "The head's saved history is read-only.")
             return
         }
-        guard phase == .idle, !isReverting else {
+        guard phase == .idle, !isReverting, !isRecoveringProviderTurn else {
             if finishUnstartedGraphHead(hydraBrief: hydraBrief, hydraTimeoutReport: hydraTimeoutReport, reason: "The head could not start its assigned turn.") { return }
             if continuationTurnID == nil { enqueueFollowUp(text: text, attachments: attachments) }
             return
@@ -1496,6 +1513,11 @@ final class ThreadRuntime {
         }
         let turnIndex = (turns.map(\.index).max() ?? -1) + 1
         var turn = TurnRecord(index: turnIndex)
+        if let previous = turns.last, previous.status != .running,
+           let saved = providerInterruption(for: previous.id) {
+            let snapshot = saved.approvals.isEmpty ? nil : ProviderInterruption(approvals: saved.approvals)
+            setProviderInterruption(snapshot, for: previous.id)
+        }
         if let continuationTurnID { turn.id = continuationTurnID }
         let userItem = TimelineItem(turnID: turn.id, content: .user(UserMessage(text: text, attachments: attachments, hydraHeads: hydraHeads, hydraBrief: hydraBrief ? true : nil)))
         turn.userItemID = userItem.id
@@ -1712,6 +1734,39 @@ final class ThreadRuntime {
                     throw ProviderError.failed("The Hydra provider session could not be checkpointed for this attempt.")
                 }
             }
+            let beingCheckpointed = checkpointProviderTurn(turn.id, directory: directory)
+            if let binding = beingCheckpointed.session, binding.provider == .codex,
+               binding.accountID != nil, binding.principal != nil, persistenceEnabled {
+                let snapshot = snapshotForSave()
+                let saved = await DiskWriter.shared.writeThreadDurably(snapshot)
+                if saved { acknowledgeSave(snapshot) }
+                guard !Task.isCancelled, currentTurnID == turn.id, phase == .starting,
+                      persistenceEnabled, self.session === session, session.isRunning,
+                      sessionEpoch == continuationEpoch, let current = self.thread, let sessionIdentity,
+                      providerWorkspace(for: current) == binding.directory,
+                      binding == ProviderInterruption.Session(thread: current, directory: binding.directory,
+                                                              sessionID: sessionIdentity) else {
+                    throw CancellationError()
+                }
+                guard saved else {
+                    if let queuedFollowUp {
+                        followUps.insert(queuedFollowUp, at: 0)
+                    } else if explicitGraphFollowUp {
+                        if draft.isEmpty {
+                            draft = ComposerDraft(text: text, attachments: attachments)
+                        } else {
+                            followUps.insert(.init(text: text, attachments: attachments), at: 0)
+                        }
+                    }
+                    if let pendingSend {
+                        followUps.insert(.init(text: pendingSend.text, attachments: pendingSend.attachments), at: 0)
+                        self.pendingSend = nil
+                    }
+                    appendNotice(.error, "Ensembyte could not save recovery evidence before sending this message.")
+                    await finishTurn(status: .interrupted, turnID: turn.id)
+                    return
+                }
+            }
             phase = .running
             try await session.send(TurnInput(
                 text: prompt,
@@ -1787,13 +1842,17 @@ final class ThreadRuntime {
     /// warm-up instead of starting a second process.
     func warmSession() {
         guard phase == .idle, session == nil, warmup == nil, !isReverting,
+              !isLoadingHistory, !holdsFollowUpsForRecovery, !isRecoveringProviderTurn,
               let app, let thread = app.thread(threadID), !thread.isArchived, !thread.provider.isAPIKeyBased,
               let project = app.project(thread.projectID) else { return }
         let directory = thread.worktreePath ?? project.path
         warmup = Task { [weak self] in
             guard let self else { return }
             await ensureModel(thread)
-            guard phase == .idle, session == nil else { warmup = nil; return }
+            guard phase == .idle, session == nil, !holdsFollowUpsForRecovery, !isRecoveringProviderTurn else {
+                warmup = nil
+                return
+            }
             // A start that fails is not retried on every keystroke: the send makes its own.
             if (try? await ensureSession(directory: directory)) != nil { warmup = nil }
         }
@@ -1810,17 +1869,21 @@ final class ThreadRuntime {
         return try await ensureSession(directory: directory, allowNewSession: false)
     }
 
-    func ensureSession(directory: String, allowNewSession: Bool = true) async throws -> any ProviderSession {
+    func ensureSession(directory: String, allowNewSession: Bool = true,
+                       recovery: ProviderInterruption.Session? = nil) async throws -> any ProviderSession {
+        guard recovery != nil || !isRecoveringProviderTurn else { throw CancellationError() }
         guard let app, let thread = app.thread(threadID) else { throw ProviderError.notRunning }
-        if !allowNewSession && thread.providerSessionID?.isEmpty != false {
+        let resumeSessionID = recovery?.sessionID ?? thread.providerSessionID
+        let boundAccountID = recovery?.accountID ?? thread.providerAccountID
+        if !allowNewSession && resumeSessionID?.isEmpty != false {
             throw ProviderError.failed("The original conversation has no upstream session ID to resume.")
         }
         let account = try app.providers.accounts.accountForSession(
-            thread.provider, boundAccountID: thread.providerAccountID, resuming: thread.providerSessionID != nil
+            thread.provider, boundAccountID: boundAccountID, resuming: resumeSessionID != nil
         )
-        let legacyResume = thread.provider.supportsAccounts && thread.providerAccountID == nil && thread.providerSessionID != nil
-        let mayStartNewSession = allowNewSession && !legacyResume
-        let expectedSessionID = mayStartNewSession ? nil : thread.providerSessionID
+        let legacyResume = recovery == nil && thread.provider.supportsAccounts && boundAccountID == nil && resumeSessionID != nil
+        let mayStartNewSession = allowNewSession && !legacyResume && recovery == nil
+        let expectedSessionID = mayStartNewSession ? nil : resumeSessionID
         let launchEpoch = sessionEpoch
 
         func validateLaunchTarget() throws {
@@ -1830,6 +1893,11 @@ final class ThreadRuntime {
                   current.providerAccountPrincipal == thread.providerAccountPrincipal,
                   current.providerSessionID == thread.providerSessionID, current.providerResumeAt == thread.providerResumeAt else {
                 throw CancellationError()
+            }
+            if let recovery {
+                guard recovery == providerRecoverySession, recovery.directory == directory else {
+                    throw CancellationError()
+                }
             }
             if let account {
                 guard app.providers.isLiveAccount(account) else {
@@ -1857,7 +1925,8 @@ final class ThreadRuntime {
         // provider's catalogue, which this chat may never have loaded. The lead's brief
         // names the model, and the brief is part of the session's signature, so the
         // catalogue loads first rather than the session restarting once it has.
-        if app.hydraIsOn(thread), let pair = app.hydraPair(for: thread), app.hydraHeadsProvider(of: pair) != thread.provider {
+        if recovery == nil, app.hydraIsOn(thread), let pair = app.hydraPair(for: thread),
+           app.hydraHeadsProvider(of: pair) != thread.provider {
             await app.providers.loadCatalog(app.hydraHeadsProvider(of: pair))
         }
         // Claude, Codex and Copilot define the lead's Hydra policy at launch, with their own
@@ -1878,10 +1947,13 @@ final class ThreadRuntime {
             antiSlopEnabled: app.settings.antiSlopEnabled,
             accountID: account?.id
         )
+        if recovery != nil, session?.isRunning == true {
+            throw ProviderError.failed("Finish using the open provider session before recovering this turn.")
+        }
         if let session, session.isRunning, sessionSignature == signature,
            expectedSessionID == nil || expectedSessionID == sessionIdentity {
             if let expected = thread.providerAccountPrincipal, let codex = session as? CodexSession {
-                guard await currentPrincipal(codex) == expected, self.session === session else {
+                guard await currentPrincipal(codex) == expected, self.session === session, sessionEpoch == launchEpoch else {
                     throw ProviderError.failed("Sign in as the original account to continue this conversation.")
                 }
                 try validateLaunchTarget()
@@ -1997,7 +2069,7 @@ final class ThreadRuntime {
                 workingDirectory: URL(fileURLWithPath: directory),
                 environment: environment,
                 resumeID: resumeID,
-                resumeAt: resumeID == nil ? nil : thread.providerResumeAt,
+                resumeAt: resumeID == nil || recovery != nil ? nil : thread.providerResumeAt,
                 model: thread.model,
                 effort: thread.effort,
                 fastMode: thread.fastMode,
@@ -2012,7 +2084,8 @@ final class ThreadRuntime {
                 codexHistoryDirectory: thread.hydra?.ownedCodexWorkingDirectory,
                 antiSlopEnabled: signature.antiSlopEnabled,
                 isVoiceOrchestrator: thread.isVoiceSession,
-                allowNewSession: mayStartNewSession
+                allowNewSession: mayStartNewSession,
+                recoveryPrincipal: recovery?.principal
             )
             let created: any ProviderSession = switch thread.provider {
             case .codex: CodexSession(configuration: configuration)
@@ -2027,11 +2100,15 @@ final class ThreadRuntime {
             case .meta: MetaSession(configuration: configuration)
             case .zai: ZaiSession(configuration: configuration)
             }
-            observe(created)
+            if recovery == nil {
+                observe(created)
+            } else {
+                sessionCoordinator.invalidate()
+            }
             return created
         }
 
-        var candidate = makeSession(resumeID: thread.providerSessionID)
+        var candidate = makeSession(resumeID: resumeSessionID)
         let sessionID: String
         var started = false
         var discardResumeAnchor = false
@@ -2073,16 +2150,21 @@ final class ThreadRuntime {
         try validateLaunchTarget()
         let principal: ProviderAccountPrincipal?
         if let codex = candidate as? CodexSession, account != nil, !legacyResume {
+            let generation = sessionEpoch
             principal = await currentPrincipal(codex)
-            guard session === candidate else { throw CancellationError() }
+            guard session === candidate, sessionEpoch == generation else { throw CancellationError() }
             try validateLaunchTarget()
-            if let expected = thread.providerAccountPrincipal, principal != expected {
+            if let expected = recovery?.principal ?? thread.providerAccountPrincipal, principal != expected {
                 throw ProviderError.failed("Sign in as the original account to continue this conversation.")
             }
         } else {
             principal = nil
         }
         started = true
+        if recovery != nil {
+            sessionIdentity = sessionID
+            return candidate
+        }
         let newAccountID = thread.providerSessionID == nil && thread.providerAccountID == nil ? account?.id : nil
         let mayBindPrincipal = principal != nil && thread.providerAccountPrincipal == nil
             && (thread.providerSessionID == nil || thread.providerSessionID == sessionID)
@@ -2094,7 +2176,6 @@ final class ThreadRuntime {
             }
         }
         recordSessionID(sessionID)
-        if let codex = candidate as? CodexSession { recoverCrashedCodexTurn(using: codex) }
         if thread.provider == .codex, thread.hydra?.kind == .ensembyte,
            thread.hydra?.tracksProviderHistory == true {
             app.updateHydraHead(threadID) {
@@ -2376,7 +2457,14 @@ final class ThreadRuntime {
     }
 
     func resolve(_ request: ApprovalRequest, option: ApprovalRequest.Option) {
-        guard requests.consume(request, option: option) else { return }
+        guard let turnID = currentTurnID, let session, session.isRunning, let thread else { return }
+        if let saved = providerInterruption(for: turnID)?.session {
+            guard let directory = providerWorkspace(for: thread),
+                  saved == ProviderInterruption.Session(thread: thread, directory: directory, sessionID: sessionIdentity)
+            else { return }
+        }
+        let generation = sessionEpoch
+        guard requests.consume(request, option: option, owner: .init(generation: generation, turnID: turnID)) else { return }
         if request.kind == .plan, let itemID = request.toolItemID,
            let entry = entryIndex[itemID], case .plan(var plan) = entry.item.content {
             plan.state = option.role == .approve ? .accepted : .dismissed
@@ -2384,9 +2472,12 @@ final class ThreadRuntime {
             saveRevision += 1
             scheduleSave()
         }
-        let delivered = answerDeliveryHandler()
-        guard let session else { delivered(false); return }
-        session.resolveApproval(request.id, optionID: option.id, delivered: delivered)
+        let reportDelivery = answerDeliveryHandler()
+        session.resolveApproval(request.id, optionID: option.id) { [weak self] delivered in
+            guard let self, sessionEpoch == generation, currentTurnID == turnID else { return }
+            if delivered { removeSavedProviderApproval(request.id, from: turnID) }
+            reportDelivery(delivered)
+        }
     }
 
     func answer(_ request: QuestionRequest, answers: [String: [String]]) {
@@ -2834,41 +2925,181 @@ final class ThreadRuntime {
         try await sessionCoordinator.waitForReplacedSessions()
     }
 
-    private func recoverCrashedCodexTurn(using codex: CodexSession) {
-        guard !attemptedCodexCrashRecovery else { return }
-        attemptedCodexCrashRecovery = true
-        // Reading provider history must never sit in front of the user's send.
-        Task { [weak self, weak codex] in
-            guard let self else { return }
-            await self.ensureLoaded()
-            guard let turn = self.turns.last(where: { self.crashInterruptedTurnIDs.contains($0.id) && $0.providerTurnID != nil }),
-                  let providerTurnID = turn.providerTurnID, let codex else { return }
-            let read: (status: TurnStatus, lastAgentMessage: String?)?
-            do { read = try await codex.readTurn(providerTurnID) } catch { return }
-            guard let result = read, result.status == .completed,
-                  let index = self.turns.firstIndex(where: { $0.id == turn.id && $0.status == .interrupted }),
-                  let endIndex = self.entries.lastIndex(where: { $0.turnID == turn.id && $0.kind == .turnEnd }),
-                  case .turnEnd(var summary) = self.entries[endIndex].item.content else { return }
-            self.turns[index].status = .completed
-            summary.status = .completed
-            self.entries[endIndex].item.content = .turnEnd(summary)
-            let turnEntries = self.entries[..<endIndex].filter { $0.turnID == turn.id }
-            let lastTool = turnEntries.lastIndex(where: { $0.kind == .tool })
-            let hasReply = turnEntries.enumerated().contains { offset, entry in
-                entry.kind == .assistant && (lastTool.map { offset > $0 } ?? true)
-            }
-            var recoveredItems = [TimelineItem(turnID: turn.id, content: .notice(Notice(level: .info, message: "Recovered how the last turn ended from Codex.")))]
-            if !hasReply, let text = result.lastAgentMessage, !text.trimmed.isEmpty {
-                recoveredItems.append(TimelineItem(turnID: turn.id, content: .assistant(AssistantMessage(text: TextCleanup.withoutEmDashes(text)))))
-            }
-            for (offset, item) in recoveredItems.enumerated() {
-                let entry = TimelineEntry(item)
-                self.entries.insert(entry, at: endIndex + offset)
-                self.entryIndex[item.id] = entry
-            }
-            self.saveRevision += 1
-            self.saveNow()
+    private var holdsFollowUpsForRecovery: Bool {
+        guard let turnID = turns.last?.id else { return false }
+        return crashInterruptedTurnIDs.contains(turnID)
+            || providerInterruption(for: turnID)?.isCrashRecovery == true
+            || (turns.last?.status == .interrupted && thread?.lastStatus == .running)
+    }
+
+    var interruptedProviderTurnID: UUID? {
+        guard !isLoadingHistory, let latest = turns.last, latest.status == .interrupted,
+              holdsFollowUpsForRecovery else { return nil }
+        return latest.id
+    }
+
+    private func providerWorkspace(for thread: ChatThread) -> String? {
+        guard let project = app?.project(thread.projectID) else { return nil }
+        let url = URL(fileURLWithPath: thread.worktreePath ?? project.path).resolvingSymlinksInPath()
+        guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return nil }
+        return url.path
+    }
+
+    private var providerRecoverySession: ProviderInterruption.Session? {
+        guard persistenceEnabled, !historyWriteBlocked, phase == .idle, !isReverting, let thread, !thread.isArchived,
+              thread.hydra?.codexHistoryArchived != true, let id = interruptedProviderTurnID,
+              turns.last?.providerTurnID?.isEmpty == false,
+              let evidence = providerInterruption(for: id), let saved = evidence.session,
+              turns.last?.providerInterruption == nil || evidence.process != nil,
+              saved.provider == .codex, saved.accountID != nil, saved.principal != nil,
+              let workspace = providerWorkspace(for: thread),
+              saved.matches(thread, directory: workspace, allowingMissingBinding: turns.last?.providerInterruption != nil)
+        else { return nil }
+        return saved
+    }
+
+    var canRecoverProviderTurn: Bool { !isRecoveringProviderTurn && providerRecoverySession != nil }
+
+    func recoveredProviderApprovals(for turnID: UUID) -> [SavedProviderApproval] {
+        guard currentTurnID != turnID else { return [] }
+        return providerInterruption(for: turnID)?.approvals ?? []
+    }
+
+    var recoveredProviderApprovals: [SavedProviderApproval] {
+        let legacy = thread?.providerInterruptions
+        let approvals = turns.compactMap { turn -> (UUID, [SavedProviderApproval])? in
+            guard turn.id != currentTurnID,
+                  let saved = (turn.providerInterruption ?? legacy?[turn.id])?.approvals, !saved.isEmpty else { return nil }
+            return (turn.id, saved)
         }
+        return approvals.sorted { $0.0.uuidString < $1.0.uuidString }.flatMap { $0.1 }
+    }
+
+    @discardableResult
+    private func checkpointProviderTurn(_ turnID: UUID, directory: String) -> ProviderInterruption {
+        var interruption = providerInterruption(for: turnID) ?? ProviderInterruption()
+        guard interruption.session == nil, let thread, let sessionIdentity, !sessionIdentity.isEmpty else {
+            return interruption
+        }
+        let workspace = URL(fileURLWithPath: directory).resolvingSymlinksInPath().path
+        interruption.session = .init(thread: thread, directory: workspace, sessionID: sessionIdentity)
+        interruption.process = session?.processFingerprint
+        setProviderInterruption(interruption, for: turnID)
+        return interruption
+    }
+
+    private func providerInterruption(for id: UUID) -> ProviderInterruption? {
+        turns.last(where: { $0.id == id })?.providerInterruption ?? thread?.providerInterruptions?[id]
+    }
+
+    private func setProviderInterruption(_ interruption: ProviderInterruption?, for id: UUID) {
+        guard interruption != nil || providerInterruption(for: id) != nil else { return }
+        var value = interruption ?? ProviderInterruption()
+        value.approvals = value.approvals.map(\.safeForTurn)
+        guard turns.last(where: { $0.id == id })?.providerInterruption != value else { return }
+        updateTurn(id) { $0.providerInterruption = value }
+    }
+
+    private func removeSavedProviderApproval(_ requestID: String, from turnID: UUID) {
+        guard var interruption = providerInterruption(for: turnID),
+              interruption.approvals.contains(where: { $0.id == requestID }) else { return }
+        interruption.approvals.removeAll { $0.id == requestID }
+        setProviderInterruption(interruption, for: turnID)
+        saveNow()
+    }
+
+    @discardableResult
+    func recoverInterruptedProviderTurn() async -> Bool {
+        guard !isRecoveringProviderTurn, let target = providerRecoverySession, let app,
+              let turnID = interruptedProviderTurnID, let upstreamTurnID = turns.last?.providerTurnID else { return false }
+        isRecoveringProviderTurn = true
+        providerRecoveryMessage = nil
+        defer { isRecoveringProviderTurn = false }
+
+        let fingerprint = providerInterruption(for: turnID)?.process
+        if StdioProcess.inspect(fingerprint) == .matches {
+            providerRecoveryMessage = "The original provider process is still running. Check again after it exits."
+            return false
+        }
+        do {
+            let candidate = try await ensureSession(directory: target.directory, allowNewSession: false, recovery: target)
+            let generation = sessionEpoch
+            defer {
+                if session === candidate, sessionEpoch == generation { releaseSession(stop: true) }
+            }
+            guard let codex = candidate as? CodexSession, sessionIdentity == target.sessionID else {
+                throw CancellationError()
+            }
+            let observation = try await sessionCoordinator.readInterruptedTurn(
+                using: candidate, generation: generation, turnID: upstreamTurnID
+            )
+            let principal = await currentPrincipal(codex)
+            guard !Task.isCancelled, session === candidate, sessionEpoch == generation, candidate.isRunning,
+                  sessionIdentity == target.sessionID, providerRecoverySession == target,
+                  interruptedProviderTurnID == turnID, turns.last?.providerTurnID == upstreamTurnID,
+                  let accountID = target.accountID, let account = app.providers.accounts.account(accountID),
+                  account.provider == target.provider, app.providers.isLiveAccount(account),
+                  app.providers.accountState(accountID).auth != .signedOut, principal == target.principal else {
+                throw CancellationError()
+            }
+            guard let observation, observation.status == .completed else {
+                providerRecoveryMessage = "Codex could not confirm that this turn completed."
+                return false
+            }
+            guard applyRecoveredCompletion(observation, turnID: turnID) else {
+                providerRecoveryMessage = "Ensembyte could not save the recovered turn."
+                return false
+            }
+            app.updateThread(threadID) {
+                $0.lastStatus = .completed
+                if $0.providerSessionID == nil { $0.providerSessionID = target.sessionID }
+                if $0.providerAccountID == nil { $0.providerAccountID = target.accountID }
+                if $0.providerAccountPrincipal == nil { $0.providerAccountPrincipal = target.principal }
+            }
+            if let previous = continuationCheckpoint, let owner = continuationOwner {
+                var checkpoint = previous
+                if checkpoint.complete(continuationTurnID: turnID, expectedOwner: owner) {
+                    _ = await writeContinuation(checkpoint, replacing: previous)
+                }
+            }
+            saveNow()
+            return true
+        } catch is CancellationError {
+            providerRecoveryMessage = "The conversation changed during recovery. Review the saved turn before trying again."
+        } catch {
+            providerRecoveryMessage = error.localizedDescription
+        }
+        return false
+    }
+
+    private func applyRecoveredCompletion(_ result: ProviderTurnObservation, turnID: UUID) -> Bool {
+        updateTurn(turnID) { $0.status = .completed }
+        let endIndex = entries.lastIndex(where: { $0.turnID == turnID && $0.kind == .turnEnd })
+        let endEntry = endIndex.map { entries[$0] }
+        let originalEnd = endEntry?.item
+        if let endIndex, case .turnEnd(var summary) = entries[endIndex].item.content {
+            summary.status = .completed
+            entries[endIndex].item.content = .turnEnd(summary)
+        }
+        let insertion = endIndex ?? entries.endIndex
+        let turnEntries = entries[..<insertion].filter { $0.turnID == turnID }
+        let lastTool = turnEntries.lastIndex(where: { $0.kind == .tool })
+        let hasReply = turnEntries.enumerated().contains { offset, entry in
+            entry.kind == .assistant && (lastTool.map { offset > $0 } ?? true)
+        }
+        var recoveredItems = [TimelineItem(turnID: turnID, content: .notice(Notice(level: .info, message: "Recovered how the last turn ended from Codex.")))]
+        if !hasReply, let text = result.lastAgentMessage, !text.trimmed.isEmpty {
+            recoveredItems.append(TimelineItem(turnID: turnID, content: .assistant(AssistantMessage(text: TextCleanup.withoutEmDashes(text)))))
+        }
+        let recoveredEntries = recoveredItems.map { TimelineEntry($0) }
+        for entry in recoveredEntries { entryIndex[entry.id] = entry }
+        entries.insert(contentsOf: recoveredEntries, at: insertion)
+        if commitProviderSnapshot() { return true }
+        entries.removeSubrange(insertion..<(insertion + recoveredEntries.count))
+        for entry in recoveredEntries { entryIndex[entry.id] = nil }
+        if let originalEnd { endEntry?.item = originalEnd }
+        updateTurn(turnID) { $0.status = .interrupted }
+        return false
     }
 
     func stopSession() {
@@ -2935,9 +3166,18 @@ final class ThreadRuntime {
             }
             if currentTurnID == nil { openBackgroundTurn() }
             phase = .running
-            if let currentTurnID, let providerTurnID {
-                updateTurn(currentTurnID) {
-                    if $0.providerTurnID == nil { $0.providerTurnID = providerTurnID }
+            if let currentTurnID {
+                if let thread, let directory = providerWorkspace(for: thread) {
+                    checkpointProviderTurn(currentTurnID, directory: directory)
+                }
+                if let providerTurnID {
+                    updateTurn(currentTurnID) {
+                        if $0.providerTurnID == nil { $0.providerTurnID = providerTurnID }
+                    }
+                    if let unsentSessionID {
+                        self.unsentSessionID = nil
+                        app?.updateThread(threadID) { $0.providerSessionID = unsentSessionID }
+                    }
                 }
             }
             saveNow()
@@ -2976,13 +3216,24 @@ final class ThreadRuntime {
         case .artifact(let artifact):
             upsertArtifact(artifact)
         case .approval(let request):
-            requests.publish(request)
+            guard phase == .running, let turnID = currentTurnID, session?.isRunning == true else { break }
+            var interruption = providerInterruption(for: turnID) ?? ProviderInterruption()
+            interruption.approvals.removeAll { $0.id == request.id }
+            interruption.approvals.append(SavedProviderApproval(id: request.id, kind: request.kind))
+            setProviderInterruption(interruption, for: turnID)
+            if persistenceEnabled, !commitProviderSnapshot() {
+                appendNotice(.error, "Ensembyte could not save the pending approval.")
+                stopSession()
+                break
+            }
+            requests.publish(request, owner: .init(generation: sessionEpoch, turnID: turnID))
             app?.threadNeedsAttention(threadID)
         case .question(let request):
             requests.publish(request)
             app?.threadNeedsAttention(threadID)
         case .requestResolved(let id):
             requests.remove(id)
+            if let currentTurnID { removeSavedProviderApproval(id, from: currentTurnID) }
         case .usage(let usage):
             self.usage = usage
             saveRevision += 1
@@ -3187,6 +3438,11 @@ final class ThreadRuntime {
             $0.completedAt = .now
             if let providerDiff { $0.providerDiff = providerDiff }
             if let providerAnchor { $0.providerAnchor = providerAnchor }
+        }
+        if let saved = providerInterruption(for: turnID), !saved.approvals.isEmpty {
+            setProviderInterruption(ProviderInterruption(approvals: saved.approvals), for: turnID)
+        } else {
+            setProviderInterruption(nil, for: turnID)
         }
         settleTodos(status, turnID: turnID)
         if status == .completed, let previous = continuationCheckpoint, let owner = continuationOwner {
@@ -5068,7 +5324,7 @@ final class ThreadRuntime {
     var continuationSourceTurnID: UUID? { currentTurnID }
 
     private func acceptsContinuation(_ id: UUID, starting: Bool = false) -> Bool {
-        guard hydraAllowsAutomaticContinuation,
+        guard hydraAllowsAutomaticContinuation, !holdsFollowUpsForRecovery, !isRecoveringProviderTurn,
               let checkpoint = continuationCheckpoint, checkpoint.state == .claimed(continuationTurnID: id),
               checkpoint.principal != nil, checkpoint.owner == continuationOwner, let app, app.settings.autoContinueAfterLimit,
               let accountID = checkpoint.accountID, let account = app.providers.accounts.account(accountID),
@@ -5161,6 +5417,22 @@ final class ThreadRuntime {
         }
     }
 
+    private func commitProviderSnapshot() -> Bool {
+        guard persistenceEnabled, !isLoadingHistory, !historyWriteBlocked else { return false }
+        let snapshot = snapshotForSave()
+        guard DiskWriter.shared.writeThreadSynchronously(snapshot) else { return false }
+        acknowledgeSave(snapshot)
+        return true
+    }
+
+    private func acknowledgeSave(_ snapshot: ThreadSave) {
+        guard let revision = snapshot.head.saveRevision else { return }
+        lastSavedRevision = max(lastSavedRevision, revision.sequence)
+        for reference in snapshot.head.turnIndex ?? [] {
+            savedTurnRevisions[reference.id] = max(savedTurnRevisions[reference.id] ?? 0, reference.revision)
+        }
+    }
+
     func saveNow() {
         // The timer that calls this is finished the moment it runs, so its handle goes
         // whatever happens below. Left standing across a skipped save, `scheduleSave` would
@@ -5176,17 +5448,14 @@ final class ThreadRuntime {
         // revision before the save below.
         guard saveRevision != lastSavedRevision else { return }
         let snapshot = snapshotForSave()
-        let revision = saveRevision
+        let revision = snapshot.head.saveRevision?.sequence ?? saveRevision
         let url = Storage.threadURL(threadID)
         DiskWriter.shared.writeThread(snapshot) { [weak self] success in
             let reason = DiskWriter.shared.lastWriteError(of: url) ?? "the disk write failed"
             Task { @MainActor [weak self] in
                 guard let self, self.persistenceEnabled else { return }
                 if success {
-                    self.lastSavedRevision = max(self.lastSavedRevision, revision)
-                    for reference in snapshot.head.turnIndex ?? [] {
-                        self.savedTurnRevisions[reference.id] = max(self.savedTurnRevisions[reference.id] ?? 0, reference.revision)
-                    }
+                    self.acknowledgeSave(snapshot)
                     self.saveFailures = 0
                     self.saveRetryTask?.cancel()
                     self.saveRetryTask = nil
@@ -5231,7 +5500,7 @@ final class ThreadRuntime {
     /// is at work, and `canArchiveCompletedHeadHistory` adds the user-authored queues
     /// and the working heads. A flag added here is picked up by all three at once.
     var isQuiescent: Bool {
-        phase == .idle && !isReverting && pendingSend == nil && !isLoadingHistory
+        phase == .idle && !isReverting && pendingSend == nil && !isLoadingHistory && !isRecoveringProviderTurn
             && hydraPendingReports.isEmpty && hydraBatches.isEmpty && hydraWaiting.isEmpty
             && !hydraFlushScheduled
     }
@@ -5299,7 +5568,8 @@ final class ThreadRuntime {
         head.handoffDraft = persistedHandoffDraft
         head.followUps = followUps
         head.hydraMerges = hydraMerges
-        return ThreadSave(head: head, dirtyTurns: dirty)
+        head.saveRevision = .init(writerID: saveWriterID, sequence: saveRevision)
+        return ThreadSave(head: head, dirtyTurns: dirty, baseRevision: baseSaveRevision)
     }
 
     func snapshotForPersistence() -> ThreadDocument {

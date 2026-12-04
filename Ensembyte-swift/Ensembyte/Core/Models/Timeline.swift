@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Core message, provider, and continuation checkpoint values.
- * [OUTPUT]: Defines transcript entries, turn records, and thread records with optional unsent handoff metadata.
+ * [OUTPUT]: Defines transcript entries, turn records, and thread records with recovery evidence and unsent handoff metadata.
  * [POS]: Supplies the conversation schema to runtime, storage, and timeline views.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -377,6 +377,7 @@ struct TurnRecord: Codable, Identifiable, Hashable, Sendable {
     var id = UUID()
     var index: Int
     var providerTurnID: String?
+    var providerInterruption: ProviderInterruption?
     var startedAt = Date.now
     var completedAt: Date?
     var status: TurnStatus = .running
@@ -407,6 +408,7 @@ extension TurnRecord {
         id = container.value(.id, default: UUID())
         index = container.value(.index, default: 0)
         providerTurnID = container.value(.providerTurnID, default: nil)
+        providerInterruption = try container.decodeIfPresent(ProviderInterruption.self, forKey: .providerInterruption)
         startedAt = container.value(.startedAt, default: Date.now)
         completedAt = container.value(.completedAt, default: nil)
         status = container.value(.status, default: .running)
@@ -436,14 +438,20 @@ struct ThreadTurnReference: Codable, Equatable, Sendable {
     var revision: UInt64
 }
 
+struct ThreadSaveRevision: Codable, Equatable, Sendable {
+    let writerID: UUID
+    let sequence: Int
+}
+
 /**
  * [INPUT]: Uses timeline records, forwarded context, continuation checkpoints, and approved handoff intents.
- * [OUTPUT]: Persists the thread transcript, source continuation state, and destination draft metadata.
+ * [OUTPUT]: Persists the transcript, save revision, continuation state, and destination draft metadata.
  * [POS]: Combines the readable transcript with optional state for thread storage.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 struct ThreadDocument: Codable, Equatable, Sendable {
     var threadID: UUID
+    var saveRevision: ThreadSaveRevision?
     /// Nil identifies the legacy, self-contained document format.
     var turnIndex: [ThreadTurnReference]? = nil
     var itemPositions: [String: Double]? = nil
@@ -465,6 +473,7 @@ struct ThreadDocument: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         threadID = try container.decode(UUID.self, forKey: .threadID)
+        saveRevision = try container.decodeIfPresent(ThreadSaveRevision.self, forKey: .saveRevision)
         turnIndex = try container.decodeIfPresent([ThreadTurnReference].self, forKey: .turnIndex)
         itemPositions = try container.decodeIfPresent([String: Double].self, forKey: .itemPositions)
         items = container.value(.items, default: [Lenient<TimelineItem>]()).compactMap(\.value)

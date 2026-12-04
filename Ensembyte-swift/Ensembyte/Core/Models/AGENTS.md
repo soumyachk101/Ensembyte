@@ -10,9 +10,9 @@
 - HydraCandidateVerification.swift binds locally approved commands and observed results to the exact candidate, target, and project.
 - HydraCookbook.swift defines provider and model recipes for Hydra pairs.
 - HydraDelegationStream.swift decodes legacy delegation entries as they arrive.
-- HydraGoalCheckpoint.swift records goal definitions, exact verification evidence, owned operations, and retained effect fences.
+- HydraGoalCheckpoint.swift records owned operations and exact verification evidence. Recovery retains a publication fence when a recorded request conflicts with the launch flag.
 - HydraTaskScheduler.swift validates dependencies and reserves capacity for live attempts.
-- Library.swift defines persistent projects, threads, and library metadata.
+- Library.swift defines persistent projects and threads. Legacy thread records can supply interruption evidence for older turns.
 - MCP.swift defines MCP transport, catalog, and connection models.
 - MCPCatalog.swift declares supported MCP server catalog entries.
 - MCPCustom.swift validates user-configured MCP servers.
@@ -24,7 +24,7 @@
 - Shortcuts.swift defines key chords and application shortcut configuration.
 - TestReport.swift parses test reports for the thread timeline.
 - ThreadContinuation.swift defines the context carried into a continuation.
-- Timeline.swift defines conversation rows, turn records, and persisted thread heads.
+- Timeline.swift defines conversation rows and versioned thread snapshots. Turn records retain provider recovery identity and minimal pending approval summaries.
 - TokenSpend.swift records provider-reported token usage.
 - Voice.swift defines voice roles, phases, captions, and speaker activity.
 

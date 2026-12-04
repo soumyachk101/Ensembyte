@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses local storage paths, LibraryStore, timeline values, attachment metadata, and Darwin file locks.
- * [OUTPUT]: Exposes library recovery, per-turn documents, attachment storage, and record locks for atomic transitions.
+ * [OUTPUT]: Exposes library recovery, versioned thread transactions, attachment storage, and record locks.
  * [POS]: Coordinates persistence for App without reading application state.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -22,6 +22,7 @@ private struct StoredContinuation: Decodable {
 
 private struct StoredContinuationCheckpoint: Decodable {
     let threadID: UUID
+    let saveRevision: ThreadSaveRevision?
     let continuationCheckpoint: ContinuationCheckpoint?
     let turnIndex: [ThreadTurnReference]?
     let handoffDraft: ContinuationHandoffIntent?
@@ -41,6 +42,7 @@ private struct StoredTurnFile: Codable {
 struct ThreadSave: Sendable {
     var head: ThreadDocument
     var dirtyTurns: [UUID: StoredTurn]
+    var baseRevision: ThreadSaveRevision? = nil
 }
 
 /// Where the app keeps its library, thread histories and attachments.
@@ -596,31 +598,47 @@ final class DiskWriter: Sendable {
     func writeThread(_ snapshot: ThreadSave, completion: @escaping @Sendable (Bool) -> Void) {
         let url = threadURL(snapshot.head.threadID)
         forgetPrefetchedThread(snapshot.head.threadID)
-        let queued = pendingThreads.withLock { pending in
-            let previous = pending[url]
+        let queued: Bool? = pendingThreads.withLock { pending in
+            guard let previous = pending[url] else {
+                pending[url] = PendingThread(snapshot: snapshot, completions: [completion])
+                return false
+            }
+            let prior = previous.snapshot.head.saveRevision
+            let next = snapshot.head.saveRevision
+            guard prior?.writerID == next?.writerID,
+                  (prior?.sequence ?? 0) <= (next?.sequence ?? 0) else { return nil }
             var newest = snapshot
-            newest.dirtyTurns = (previous?.snapshot.dirtyTurns ?? [:]).merging(snapshot.dirtyTurns) { _, new in new }
-            pending[url] = PendingThread(snapshot: newest, completions: (previous?.completions ?? []) + [completion])
-            return previous != nil
+            let oldReferences = Dictionary((previous.snapshot.head.turnIndex ?? []).map { ($0.id, $0.revision) },
+                                           uniquingKeysWith: { _, new in new })
+            let unchanged = Set((snapshot.head.turnIndex ?? []).filter { oldReferences[$0.id] == $0.revision }.map(\.id))
+            newest.dirtyTurns = previous.snapshot.dirtyTurns.filter { unchanged.contains($0.key) }
+                .merging(snapshot.dirtyTurns) { _, new in new }
+            pending[url] = PendingThread(snapshot: newest, completions: previous.completions + [completion])
+            return true
         }
-        guard !queued else { return }
-        queue.async { [self] in
-            guard let pending = pendingThreads.withLock({ $0.removeValue(forKey: url) }) else { return }
-            let success = writeThread(pending.snapshot)
-            for completion in pending.completions { completion(success) }
+        switch queued {
+        case .some(true):
+            return
+        case .some(false):
+            queue.async { [self] in
+                guard let pending = pendingThreads.withLock({ $0.removeValue(forKey: url) }) else { return }
+                let success = writeThread(pending.snapshot)
+                for completion in pending.completions { completion(success) }
+            }
+        case nil:
+            queue.async { [self] in completion(writeThread(snapshot)) }
         }
     }
 
     @discardableResult
     func writeThreadSynchronously(_ snapshot: ThreadSave) -> Bool {
-        let url = threadURL(snapshot.head.threadID)
-        let completions = pendingThreads.withLock { $0.removeValue(forKey: url)?.completions ?? [] }
         forgetPrefetchedThread(snapshot.head.threadID)
-        return queue.sync {
-            let success = writeThread(snapshot)
-            for completion in completions { completion(success) }
-            return success
-        }
+        return queue.sync { writeThread(snapshot) }
+    }
+
+    func writeThreadDurably(_ snapshot: ThreadSave) async -> Bool {
+        forgetPrefetchedThread(snapshot.head.threadID)
+        return await read { [self] in writeThread(snapshot) }
     }
 
     /// Pass the checkpoint decoded from storage and the intended snapshot after the transition.
@@ -738,6 +756,24 @@ final class DiskWriter: Sendable {
                     }
                 }
                 head.handoffDraft = stored?.handoffDraft
+                // A runtime advances its own revision or takes over the head it loaded.
+                if let intended = head.saveRevision {
+                    if let committed = stored?.saveRevision, committed.writerID == intended.writerID {
+                        guard committed.sequence <= intended.sequence else {
+                            errors.withLock { $0[url] = "The persisted thread revision is newer." }
+                            return false
+                        }
+                        if committed == intended {
+                            return head.continuationCheckpoint == stored?.continuationCheckpoint
+                        }
+                    } else if stored?.saveRevision != snapshot.baseRevision {
+                        errors.withLock { $0[url] = "The persisted thread revision belongs to another writer." }
+                        return false
+                    }
+                } else if stored?.saveRevision != nil {
+                    errors.withLock { $0[url] = "The thread snapshot has no save revision." }
+                    return false
+                }
                 try persistThread(head, dirtyTurns: snapshot.dirtyTurns, previousIndex: stored?.turnIndex ?? [], to: url)
                 preservedHeads.withLock { $0[id] = nil }
                 return true

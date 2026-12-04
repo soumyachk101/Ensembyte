@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation and the provider, interaction, and Hydra value models.
- * [OUTPUT]: Defines projects, conversation metadata with provider account ownership and login principals, and the library snapshot.
+ * [OUTPUT]: Defines projects, the library snapshot, and the ownership and approval evidence saved with turns.
  * [POS]: Supplies persisted library data to Storage and project state to App.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -124,6 +124,72 @@ struct ProjectScript: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+struct SavedProviderApproval: Codable, Hashable, Sendable, Identifiable {
+    let id: String
+    let title: String
+
+    init(id: String, title: String) {
+        self.id = id
+        self.title = title
+    }
+
+    init(id: String, kind: ApprovalRequest.Kind) {
+        self.init(id: id, title: Self.title(for: kind))
+    }
+
+    var safeForTurn: Self {
+        Self(id: id, title: Self.genericTitles.contains(title) ? title : "Provider approval")
+    }
+
+    private static let genericTitles = Set(
+        [ApprovalRequest.Kind.command, .fileChange, .tool, .permissions, .plan].map { title(for: $0) }
+    )
+
+    private static func title(for kind: ApprovalRequest.Kind) -> String {
+        switch kind {
+        case .command: "Command approval"
+        case .fileChange: "File change approval"
+        case .tool: "Tool approval"
+        case .permissions: "Permissions approval"
+        case .plan: "Plan approval"
+        }
+    }
+}
+
+struct ProviderInterruption: Codable, Hashable, Sendable {
+    struct Session: Codable, Hashable, Sendable {
+        let provider: ProviderKind
+        let projectID: UUID
+        let directory: String
+        let accountID: UUID?
+        let principal: ProviderAccountPrincipal?
+        let sessionID: String
+
+        init?(thread: ChatThread, directory: String, sessionID: String? = nil) {
+            guard let sessionID = sessionID ?? thread.providerSessionID, !sessionID.isEmpty else { return nil }
+            provider = thread.provider
+            projectID = thread.projectID
+            self.directory = directory
+            accountID = thread.providerAccountID
+            principal = thread.providerAccountPrincipal
+            self.sessionID = sessionID
+        }
+
+        func matches(_ thread: ChatThread, directory: String, allowingMissingBinding: Bool) -> Bool {
+            guard allowingMissingBinding else { return self == Session(thread: thread, directory: directory) }
+            return provider == thread.provider && projectID == thread.projectID && self.directory == directory
+                && (thread.providerSessionID == nil || sessionID == thread.providerSessionID)
+                && (thread.providerAccountID == nil || accountID == thread.providerAccountID)
+                && (thread.providerAccountPrincipal == nil || principal == thread.providerAccountPrincipal)
+        }
+    }
+
+    var session: Session?
+    var process: StdioProcess.Fingerprint?
+    var approvals: [SavedProviderApproval] = []
+    var isCrashRecovery: Bool?
+}
+
 struct ChatThread: Codable, Identifiable, Hashable, Sendable {
     static let untitled = "New thread"
 
@@ -155,6 +221,8 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
     /// The verified login that started this session, when the provider supplied a subject.
     var providerAccountPrincipal: ProviderAccountPrincipal?
     var providerResumeAt: String?
+    // Legacy recovery evidence. New interruption records are written with the turn.
+    var providerInterruptions: [UUID: ProviderInterruption]?
     var isPinned: Bool
     var isArchived: Bool
     /// Finished, as far as the sidebar is concerned: the thread sits at the bottom of its
@@ -288,6 +356,7 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
         providerAccountID = try container.decodeIfPresent(UUID.self, forKey: .providerAccountID)
         providerAccountPrincipal = container.value(.providerAccountPrincipal, default: nil)
         providerResumeAt = container.value(.providerResumeAt, default: nil)
+        providerInterruptions = container.value(.providerInterruptions, default: nil)
         isPinned = container.value(.isPinned, default: false)
         isArchived = container.value(.isArchived, default: false)
         isSettled = container.value(.isSettled, default: false)

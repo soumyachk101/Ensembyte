@@ -1,0 +1,25 @@
+# App/
+> L2 | Parent: ../../../AGENTS.md
+
+- AppCommands.swift connects native menu commands to the active workspace.
+- AppDelegate.swift routes macOS lifecycle events and starts isolated Debug fixtures before interactive services.
+- AppModel.swift owns the project library and reconciles Hydra journals before startup maintenance.
+- AppModel+Hydra.swift prepares head worktrees, records landing intent, and protects recovery-owned copies.
+- AppModel+HydraMerge.swift gates candidate publication and checks interrupted requests through the forge.
+- AppModel+HydraPairs.swift applies configured provider pairs to chat model selection.
+- AppSettings.swift stores app preferences and project-scoped verification approvals.
+- AppUpdater.swift verifies and stages release artifacts before sending them to the installer.
+- EnsembyteApp.swift selects the interactive scene or the isolated XCTest host.
+- GitHubConnection.swift coordinates GitHub credentials and connection state.
+- HydraCookbook+Resolve.swift resolves recipes against installed providers and model catalogs.
+- HydraProcessRestartFixture.swift writes synthetic checkpoints and reconciles them in fresh Debug children on a marked temporary profile.
+- LegacyMigration.swift copies settings and history from the earlier app name once.
+- Storage+Attachments.swift adds imported attachments to the SwiftUI composer binding.
+- UpdateChecker.swift discovers available stable release artifacts.
+- Browser/ owns the in-app browser state and presentation.
+- Captures/ supplies app capture modes and fixtures.
+- Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
+- Views/ presents workspace features and their actions.
+- Window/ coordinates native windows and window-owned state.
+
+[PROTOCOL]: Update this header on change, then check AGENTS.md

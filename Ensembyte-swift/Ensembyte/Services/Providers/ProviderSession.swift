@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider configuration, messages, local and upstream turn identities.
- * [OUTPUT]: Defines provider launch and resume configuration, turn input, and session events.
+ * [OUTPUT]: Defines provider launch configuration, interrupted turn observations, turn input, and session events.
  * [POS]: Connects App runtime state to CLI and native provider adapters.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -65,6 +65,13 @@ struct SessionConfiguration: Sendable {
     var isVoiceOrchestrator = false
     /// When false, startup must load the exact upstream ID.
     var allowNewSession = true
+    /// When set, startup verifies this principal before loading read-only recovery history.
+    var recoveryPrincipal: ProviderAccountPrincipal?
+}
+
+struct ProviderTurnObservation: Sendable {
+    let status: TurnStatus
+    let lastAgentMessage: String?
 }
 
 /// One exchange of a conversation, for replaying it into a session that starts over.
@@ -181,6 +188,9 @@ struct ToolUpdate: Sendable {
 protocol ProviderSession: AnyObject {
     var onEvent: ((ProviderEvent) -> Void)? { get set }
     var isRunning: Bool { get }
+    var processFingerprint: StdioProcess.Fingerprint? { get }
+
+    func readInterruptedTurn(_ turnID: String) async throws -> ProviderTurnObservation?
 
     /// Launches the provider and returns its session id.
     func start() async throws -> String
@@ -198,6 +208,10 @@ protocol ProviderSession: AnyObject {
 }
 
 extension ProviderSession {
+    var processFingerprint: StdioProcess.Fingerprint? { nil }
+
+    func readInterruptedTurn(_ turnID: String) async throws -> ProviderTurnObservation? { nil }
+
     func resolveApproval(_ requestID: String, optionID: String, delivered: @escaping @MainActor (Bool) -> Void) {
         resolveApproval(requestID, optionID: optionID)
         delivered(true)
