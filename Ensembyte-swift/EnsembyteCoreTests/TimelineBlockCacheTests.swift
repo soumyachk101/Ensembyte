@@ -10,6 +10,20 @@ import XCTest
 
 @MainActor
 final class TimelineBlockCacheTests: XCTestCase {
+    func testViewportSnapshotKeepsExactPositionsAcrossInsertionAndRepeatedIDs() {
+        let ids = ["first", "repeated", "second", "repeated", "last"]
+        let snapshot = TimelineBlockPositions(ids)
+        for start in 0...ids.count {
+            for id in ids + ["missing"] {
+                XCTAssertEqual(snapshot.firstIndex(of: id, atOrAfter: start), ids[start...].firstIndex(of: id))
+            }
+        }
+        let inserted = TimelineBlockPositions(["incoming"] + ids)
+        XCTAssertEqual(snapshot.firstIndex(of: "last"), 4)
+        XCTAssertEqual(inserted.firstIndex(of: "last"), 5)
+        XCTAssertNil(snapshot.firstIndex(of: "first", atOrAfter: 1))
+    }
+
     func testReleasingAnIdleRuntimeReleasesItsGroupedEntries() async throws {
         let model = AppModel()
         let thread = ChatThread(projectID: UUID(), provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
