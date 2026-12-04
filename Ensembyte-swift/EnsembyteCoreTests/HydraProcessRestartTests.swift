@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the Debug app host, HydraGoalStore, and temporary XCTest workspaces.
- * [OUTPUT]: Asserts persisted Hydra reconciliation after an owned child is killed at three durable boundaries.
+ * [OUTPUT]: Checks and measures persisted Hydra reconciliation across three owned-child interruption boundaries.
  * [POS]: Exercises startup across process lifetimes and inspects the journal and local artifacts from XCTest.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -98,6 +98,87 @@ final class HydraProcessRestartTests: XCTestCase {
         XCTAssertEqual(repeated, recovered)
     }
 
+    func testApplicationRecoveryRestoresTranscriptApprovalAndDirtyEditorTogether() async throws {
+        try await verifyApplicationRestart(messages: 1_000)
+    }
+
+    func testMeasureFullLocalApplicationRestart() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ENSEMBYTE_NATIVE_BENCHMARK"] == "1",
+                          "Use scripts/test_swift.sh --native-application-restart-benchmark.")
+        for messages in [1_000, 10_000] {
+            var samples: [Double] = []
+            for _ in 0..<20 {
+                samples.append(try await verifyApplicationRestart(messages: messages))
+            }
+            let metric = RestartMetric(measurement: "application-restart-\(messages)", samples: samples)
+            let attachment = XCTAttachment(data: try JSONEncoder().encode(metric), uniformTypeIdentifier: "public.json")
+            attachment.name = metric.measurement
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    @discardableResult
+    private func verifyApplicationRestart(messages: Int) async throws -> Double {
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let root = workspace.directory.resolvingSymlinksInPath()
+        let interrupted = try await interrupt(.dirtyWorktree, in: root, applicationMessages: messages) { _ in }
+        let result = try await observeRecovery(in: root, applicationMessages: messages)
+        try assertInterruptedTask(result.checkpoint, previous: interrupted, kind: .dispatch)
+        XCTAssertTrue(result.startup.fenced)
+        XCTAssertEqual(result.startup.application, .init(messages: messages, pendingApprovals: 1,
+                                                         providerProcessRetired: true, dirtyEditorRestored: true))
+        XCTAssertEqual(try contents(in: root.appending(path: "owned-worktree")), "uncommitted fixture edit\n")
+        return result.elapsed
+    }
+
+    func testMeasureRestartToReconciledCheckpoint() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["ENSEMBYTE_NATIVE_BENCHMARK"] == "1" && EnsembyteApp.isUnitTestHost,
+                          "Use scripts/test_swift.sh --native-hydra-restart-benchmark.")
+        for scenario in Fixture.Scenario.allCases {
+            var samples: [Double] = []
+            for _ in 0..<20 {
+                let workspace = try TemporaryTestWorkspace()
+                defer { workspace.cleanUp() }
+                let root = workspace.directory.resolvingSymlinksInPath()
+                let interrupted = try await interrupt(scenario, in: root) { _ in }
+                let result = try await observeRecovery(in: root)
+                XCTAssertEqual(result.checkpoint.id, interrupted.id)
+                XCTAssertEqual(result.checkpoint.revision, interrupted.revision + 1)
+                XCTAssertTrue(result.checkpoint.isPaused)
+                XCTAssertTrue(result.checkpoint.requiresRecovery)
+                XCTAssertTrue(result.startup.fenced)
+                XCTAssertTrue(result.startup.allowsMaintenance)
+                samples.append(result.elapsed)
+            }
+            let metric = RestartMetric(measurement: "hydra-restart-\(scenario.rawValue)", samples: samples)
+            let attachment = XCTAttachment(data: try JSONEncoder().encode(metric), uniformTypeIdentifier: "public.json")
+            attachment.name = metric.measurement
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    private struct RestartMetric: Encodable {
+        var schemaVersion = 1
+        let measurement: String
+        var unit = "seconds"
+        let samples: [Double]
+        let median: Double
+        let p95: Double
+
+        init(measurement: String, samples: [Double]) {
+            self.measurement = measurement
+            self.samples = samples
+            let ordered = samples.sorted()
+            let middle = ordered.count / 2
+            median = (ordered[middle - 1] + ordered[middle]) / 2
+            p95 = ordered[Int(ceil(Double(ordered.count) * 0.95)) - 1]
+        }
+    }
+
     func testFixtureRejectsUnmarkedTemporaryRoot() async throws {
         let workspace = try TemporaryTestWorkspace()
         defer { workspace.cleanUp() }
@@ -115,10 +196,10 @@ final class HydraProcessRestartTests: XCTestCase {
     }
 
     private func interrupt(
-        _ scenario: Fixture.Scenario, in root: URL,
+        _ scenario: Fixture.Scenario, in root: URL, applicationMessages: Int? = nil,
         inspect: @MainActor (HydraGoalCheckpoint) async throws -> Void
     ) async throws -> HydraGoalCheckpoint {
-        let child = try Child(.hold(scenario), in: root)
+        let child = try Child(.hold(scenario), in: root, applicationMessages: applicationMessages)
         defer { child.closeInput() }
         let reply = try await child.receive()
         guard case .committed(let identity) = reply else { throw unexpected(reply) }
@@ -139,12 +220,24 @@ final class HydraProcessRestartTests: XCTestCase {
     }
 
     private func recover(in root: URL) async throws -> (HydraGoalCheckpoint, Fixture.Startup) {
-        let child = try Child(.recover, in: root)
+        let recovery = try await observeRecovery(in: root)
+        return (recovery.checkpoint, recovery.startup)
+    }
+
+    private func observeRecovery(in root: URL, applicationMessages: Int? = nil) async throws -> (
+        checkpoint: HydraGoalCheckpoint, startup: Fixture.Startup, elapsed: Double
+    ) {
+        let started = ProcessInfo.processInfo.systemUptime
+        let child = try Child(.recover, in: root, applicationMessages: applicationMessages)
         defer { child.closeInput() }
         let reply = try await child.receive()
         guard case .recovered(let identity, let startup) = reply else { throw unexpected(reply) }
+        let emitted = try XCTUnwrap(child.emittedUptime)
+        guard emitted >= started, emitted <= ProcessInfo.processInfo.systemUptime else {
+            throw FixtureTestError(message: "Fixture reply fell outside the child lifetime.")
+        }
         try await child.waitForExit(reason: .exit, status: EXIT_SUCCESS)
-        return (try await load(identity, in: root), startup)
+        return (try await load(identity, in: root), startup, emitted - started)
     }
 
     private func load(_ identity: Fixture.Identity, in root: URL) async throws -> HydraGoalCheckpoint {
@@ -200,9 +293,10 @@ final class HydraProcessRestartTests: XCTestCase {
         private let output = Pipe()
         private let finished = XCTestExpectation(description: "Owned Hydra fixture child exited")
         private let request: Fixture.Request
+        private(set) var emittedUptime: TimeInterval?
 
-        init(_ mode: Fixture.Mode, in root: URL) throws {
-            request = Fixture.Request(invocationID: UUID(), mode: mode)
+        init(_ mode: Fixture.Mode, in root: URL, applicationMessages: Int? = nil) throws {
+            request = Fixture.Request(invocationID: UUID(), mode: mode, applicationMessages: applicationMessages)
             let encoded = try JSONEncoder().encode(request).base64EncodedString()
             process.executableURL = try XCTUnwrap(Bundle.main.executableURL)
             process.currentDirectoryURL = root
@@ -226,6 +320,7 @@ final class HydraProcessRestartTests: XCTestCase {
             guard response.pid == process.processIdentifier, response.invocationID == request.invocationID else {
                 throw FixtureTestError(message: "Fixture reply did not belong to the launched child.")
             }
+            emittedUptime = response.emittedUptime
             return response.event
         }
 

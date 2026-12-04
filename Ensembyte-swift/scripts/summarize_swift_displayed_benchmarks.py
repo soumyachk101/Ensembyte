@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""[INPUT]: Reads raw displayed-window XCTest attachments and native verification metadata.
+[OUTPUT]: Reports grouped latency distributions, frame coverage, and missing reasons.
+[POS]: Summarizes actual compositor observations for repeatable, same-machine comparisons.
+[PROTOCOL]: Update this header on change, then check AGENTS.md
+"""
+import argparse
+from collections import Counter
+import json
+import math
+from pathlib import Path
+from statistics import median
+
+from compare_swift_native_benchmarks import toolchain
+
+
+def distribution(values):
+    if not values:
+        return {"count": 0, "median": None, "p95": None}
+    if any(type(value) not in (float, int) or not math.isfinite(value) or value < 0 for value in values):
+        raise ValueError("nonfinite or negative benchmark value")
+    ordered = sorted(values)
+    return {"count": len(values), "median": median(ordered), "p95": ordered[math.ceil(0.95 * len(values)) - 1]}
+
+
+def summarize(records):
+    groups = {}
+    seen = set()
+    for record in records:
+        receipt = record["receipt"]
+        request = receipt["request"]
+        workers = request.get("streamWorkers") or 0
+        messages = request["messageCount"]
+        identity = request["launchID"]
+        if receipt["schemaVersion"] != 1 or messages not in (1000, 10000) or workers not in (0, 1, 4, 8):
+            raise ValueError("unexpected displayed benchmark workload")
+        if identity in seen:
+            raise ValueError(f"duplicate displayed benchmark launch {identity}")
+        seen.add(identity)
+        groups.setdefault((messages, workers), []).append(record)
+    if not groups:
+        raise ValueError("no displayed benchmark receipts")
+    return {f"messages-{m}-workers-{w}": summarize_workload(group, w) for (m, w), group in sorted(groups.items())}
+
+
+def summarize_workload(group, workers):
+    receipts = [row["receipt"] for row in group]
+    fragments = [row.get("streamDeltasDuringScroll", []) for row in receipts]
+    if any(len(counts) != workers or any(type(n) is not int or n <= 0 for n in counts) for counts in fragments):
+        raise ValueError("missing mock worker stream coverage")
+    samples = [sample for row in receipts for sample in row["samples"]]
+    result = {
+        "launches": len(group),
+        "startup_seconds": distribution([row["readinessSeconds"] for row in group]),
+        "first_observed_frame_seconds": distribution([row["firstObservedFrameFromSpawnSeconds"] for row in group
+                                                       if row.get("firstObservedFrameFromSpawnSeconds") is not None]),
+        "idle_cpu_percent": distribution([row["idleCPUPercent"] for row in receipts]),
+        "idle_resident_bytes": distribution([row["idleResidentBytes"] for row in receipts]),
+        "scroll_observed_intervals_seconds": distribution([interval for row in receipts
+                                                            for interval in row["scrollFrameIntervals"]]),
+        "stream_deltas_per_worker": distribution([count for row in fragments for count in row]),
+    }
+    for kind in ("firstFrame", "threadSwitch", "scroll"):
+        matches = [sample for sample in samples if sample["kind"] == kind]
+        latencies = []
+        reasons = Counter()
+        for sample in matches:
+            presented = sample.get("presentedAt")
+            reason = sample.get("missingReason")
+            if (presented is None) == (not reason):
+                raise ValueError("a sample requires one presentation or missing reason")
+            if presented is None:
+                reasons[reason] += 1
+            else:
+                latencies.append(presented - sample["startedAt"])
+        result[kind] = {"requested": len(matches), "observed": len(latencies),
+                        "missing_reasons": dict(sorted(reasons.items())), "latency_seconds": distribution(latencies)}
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("profile", type=Path, help="benchmark result directory with exported Attachments")
+    args = parser.parse_args()
+    try:
+        sha, source_state, environment = toolchain(args.profile)
+        records = []
+        for path in sorted((args.profile / "Attachments").glob("*.json")):
+            if path.name == "manifest.json":
+                continue
+            with path.open("rb") as stream:
+                payload = stream.read(196609)
+            if len(payload) > 196608:
+                raise ValueError(f"{path}: receipt exceeds 192 KiB")
+            records.append(json.loads(payload))
+        print(json.dumps({"revision": sha, "source_state": source_state, "environment": environment,
+                          "workloads": summarize(records)}, indent=2))
+    except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

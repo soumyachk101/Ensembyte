@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses provider settings, account environments, and CLI and API readers.
+ * [INPUT]: Uses provider settings, account environments, CLI and API readers, and the isolated Debug profile.
  * [OUTPUT]: Provides provider status, catalogs, limits, balances, and account observations.
  * [POS]: Projects the selected account's observations into provider-wide views.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -696,7 +696,17 @@ final class ProviderRegistry {
         return version.isEmpty ? nil : version
     }
 
+    #if DEBUG
+    func loadBenchmarkCatalog(executable: URL, environment: [String: String]) async throws {
+        precondition(InteractiveBenchmarkProfile.current != nil)
+        catalogs[.codex] = try await CodexSession.listModels(executable: executable, environment: environment)
+    }
+    #endif
+
     func loadCatalog(_ provider: ProviderKind, force: Bool = false) async {
+        #if DEBUG
+        guard InteractiveBenchmarkProfile.current == nil else { return }
+        #endif
         guard !loadingCatalogs.contains(provider) else { return }
         guard force || !attemptedCatalogs.contains(provider) else { return }
         if provider.isAPIKeyBased {
