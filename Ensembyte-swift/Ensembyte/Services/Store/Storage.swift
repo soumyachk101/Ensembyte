@@ -1,10 +1,11 @@
 /**
  * [INPUT]: Uses local storage paths, LibraryStore, timeline values, attachment metadata, and Darwin file locks.
- * [OUTPUT]: Exposes library recovery, versioned thread transactions, attachment storage, and record locks.
+ * [OUTPUT]: Exposes library recovery, versioned thread transactions, committed search snapshots, attachment storage, and record locks.
  * [POS]: Coordinates persistence for App without reading application state.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
+import CryptoKit
 import Darwin
 import ImageIO
 import Synchronization
@@ -48,6 +49,7 @@ struct ThreadSave: Sendable {
 /// Where the app keeps its library, thread histories and attachments.
 enum Storage {
     static let root: URL = StoragePaths.root
+    static let searchSourceDidChange = Notification.Name("EnsembyteSearchSourceDidChange")
 
     static let libraryURL: URL = root.appendingPathComponent("library.json")
 
@@ -148,17 +150,57 @@ enum Storage {
         }
     }
 
+    struct SearchSnapshot: Sendable {
+        let stamp: String
+        let entries: [LocalSearchIndex.Entry]
+    }
+
+    nonisolated static func searchSourceStamp(_ id: UUID, roots: [String]) async throws -> String? {
+        let result = await DiskWriter.shared.read { Result { try searchSourceStamp(head: threadURL(id), roots: roots) } }
+        try Task.checkCancellation()
+        return try result.get()
+    }
+
     /// Reads only revisions named by the committed head. The index never owns the source transcript.
-    nonisolated static func readSearchCorpus(_ id: UUID, roots: [String]) async throws -> [LocalSearchIndex.Entry] {
+    nonisolated static func readSearchSnapshot(_ id: UUID, roots: [String]) async throws -> SearchSnapshot? {
         let result = await DiskWriter.shared.read {
             Result {
                 try DiskWriter.withRecordLock(id, in: threadsDirectory) {
-                    try readSearchCorpus(id, head: threadURL(id), turns: turnsURL(id), roots: roots)
+                    try readSearchSnapshot(id, head: threadURL(id), turns: turnsURL(id), roots: roots)
                 }
             }
         }
         try Task.checkCancellation()
         return try result.get()
+    }
+
+    nonisolated static func readSearchSnapshot(_ id: UUID, head: URL, turns: URL,
+                                              roots: [String]) throws -> SearchSnapshot? {
+        guard let stamp = try searchSourceStamp(head: head, roots: roots) else { return nil }
+        let entries = try readSearchCorpus(id, head: head, turns: turns, roots: roots)
+        guard stamp == (try searchSourceStamp(head: head, roots: roots)) else {
+            throw LocalSearchIndex.Failure.indexUnavailable
+        }
+        return SearchSnapshot(stamp: stamp, entries: entries)
+    }
+
+    private nonisolated static func searchSourceStamp(head: URL, roots: [String]) throws -> String? {
+        var info = stat()
+        guard lstat(head.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw LocalSearchIndex.Failure.indexUnavailable
+        }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_nlink == 1 else {
+            throw LocalSearchIndex.Failure.indexUnavailable
+        }
+        let metadata = [
+            String(info.st_dev), String(info.st_ino), String(info.st_size),
+            String(info.st_mtimespec.tv_sec), String(info.st_mtimespec.tv_nsec),
+            String(info.st_ctimespec.tv_sec), String(info.st_ctimespec.tv_nsec),
+        ]
+        // Bind an index revision to both the committed head and the current redaction scope.
+        let encoded = try JSONEncoder().encode(["v1"] + metadata + roots)
+        return SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
     }
 
     nonisolated static func readSearchCorpus(_ id: UUID, head: URL, turns: URL,
@@ -325,6 +367,7 @@ enum Storage {
         guard !ids.isEmpty else { return }
         for id in ids { DocumentPrefetch.shared.forget(id) }
         DiskWriter.shared.removeSynchronously(ids.flatMap { [threadURL($0), turnsURL($0)] })
+        NotificationCenter.default.post(name: searchSourceDidChange, object: nil)
     }
 
     /// The awaited twin of `deleteDocuments(_:)`: it queues the removal behind in-flight
@@ -333,6 +376,7 @@ enum Storage {
         guard !ids.isEmpty else { return }
         for id in ids { DocumentPrefetch.shared.forget(id) }
         await DiskWriter.shared.remove(ids.flatMap { [threadURL($0), turnsURL($0)] })
+        NotificationCenter.default.post(name: searchSourceDidChange, object: nil)
     }
 
     /// Copies a file into app storage so a message keeps its attachment after the original moves.
@@ -924,6 +968,7 @@ final class DiskWriter: Sendable {
         }
         let data = try JSONEncoder.storage.encode(head)
         try data.write(to: url, options: .atomic)
+        NotificationCenter.default.post(name: Storage.searchSourceDidChange, object: nil)
         sizes.withLock { $0[url] = data.count }
         errors.withLock { $0[url] = nil }
         let live = Set(index.map { "\($0.id.uuidString).json" })

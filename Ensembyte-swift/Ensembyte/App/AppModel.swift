@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host modes.
- * [OUTPUT]: Coordinates projects, threads, startup, persistence, and recovery for library and orphaned Hydra journals.
+ * [OUTPUT]: Coordinates projects, threads, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision. Startup and refresh reconcile the Hydra inventory before maintenance.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -30,6 +30,7 @@ final class AppModel {
     /// The user's MCP connections, handed to every provider session at launch.
     let mcp: MCPStore
     let terminals: TerminalStore
+    let localSearch = LocalSearchService(storageRoot: Storage.root)
     /// The app's browser: its open tabs, which one is front, and the commands that move them.
     let browser: BrowserStore
     let sidebar: SidebarLayout
@@ -779,6 +780,17 @@ final class AppModel {
     /// One thread, observed on its own: only a change to this thread re-renders the caller.
     func thread(_ id: UUID) -> ChatThread? {
         threadCells[id]?.value ?? nil
+    }
+
+    var localSearchScope: [UUID: LocalSearchService.Scope] {
+        guard isLibraryLoaded, !isTransferringWorkspace else { return [:] }
+        let projectPaths = Dictionary(projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
+        return threads.reduce(into: [:]) { scope, thread in
+            guard !thread.isArchived, !thread.isInPanel, !thread.isVoiceSession,
+                  let path = projectPaths[thread.projectID] else { return }
+            let roots = [path] + (thread.worktreePath.map { [$0] } ?? [])
+            scope[thread.id] = .init(projectID: thread.projectID, roots: roots)
+        }
     }
 
     var selectedThread: ChatThread? {

@@ -14,7 +14,7 @@ actor LocalSearchIndex {
         let text: String
     }
 
-    struct Hit: Equatable, Sendable {
+    struct Hit: Hashable, Sendable {
         let threadID: UUID
         let entryID: String
     }
@@ -33,14 +33,16 @@ actor LocalSearchIndex {
 
     private let storageRoot: URL
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    private static let pageSize = 20
+    static let pageSize = 20
+    static let pageLimit = 5
 
     init(storageRoot: URL) {
         self.storageRoot = storageRoot
     }
 
-    func replaceThread(_ threadID: UUID, entries: [Entry]) throws {
+    func replaceThread(_ threadID: UUID, entries: [Entry], sourceStamp: String? = nil) throws {
         guard entries.count <= 10_000 else { throw Failure.workloadTooLarge }
+        if let sourceStamp, sourceStamp.utf8.count > 128 { throw Failure.workloadTooLarge }
         var remaining = 4 * 1024 * 1024
         for entry in entries {
             let count = entry.text.utf8.count
@@ -62,7 +64,49 @@ actor LocalSearchIndex {
                         sqlite3_reset(command)
                     }
                 }
+                if let sourceStamp {
+                    try statement(database, "INSERT INTO thread_sources(thread_id, stamp) VALUES (?, ?)") { command in
+                        try bind(threadID.uuidString, to: command, slot: 1)
+                        try bind(sourceStamp, to: command, slot: 2)
+                        try done(command)
+                    }
+                }
             }
+        }
+    }
+
+    func sourceStamps(retaining threadIDs: Set<UUID>) throws -> [UUID: String] {
+        guard threadIDs.count <= 4_096 else { throw Failure.workloadTooLarge }
+        return try withDatabase { database in
+            var stamps: [UUID: String] = [:]
+            var obsolete: Set<UUID> = []
+            try transaction(database) {
+                try statement(database, """
+                    SELECT thread_id, stamp FROM thread_sources
+                    UNION ALL
+                    SELECT DISTINCT thread_id, NULL FROM documents
+                    WHERE thread_id NOT IN (SELECT thread_id FROM thread_sources)
+                    """) { command in
+                    while true {
+                        try Task.checkCancellation()
+                        switch sqlite3_step(command) {
+                        case SQLITE_DONE: return
+                        case SQLITE_ROW:
+                            guard let value = sqlite3_column_text(command, 0),
+                                  let id = UUID(uuidString: String(cString: value)) else { throw Failure.indexUnavailable }
+                            if !threadIDs.contains(id) {
+                                obsolete.insert(id)
+                            } else if let stamp = sqlite3_column_text(command, 1) {
+                                stamps[id] = String(cString: stamp)
+                            }
+                        case SQLITE_INTERRUPT: throw CancellationError()
+                        default: throw Failure.indexUnavailable
+                        }
+                    }
+                }
+                try removeThreads(obsolete, from: database)
+            }
+            return stamps
         }
     }
 
@@ -74,7 +118,7 @@ actor LocalSearchIndex {
     }
 
     func search(_ input: String, within threadIDs: Set<UUID>, page: Int = 0) throws -> [Hit] {
-        guard !threadIDs.isEmpty, (0..<5).contains(page), let query = Self.literalQuery(input) else { return [] }
+        guard !threadIDs.isEmpty, (0..<Self.pageLimit).contains(page), let query = Self.literalQuery(input) else { return [] }
         guard threadIDs.count <= 4_096 else { throw Failure.workloadTooLarge }
         let arguments = Array(repeating: "?", count: threadIDs.count).joined(separator: ", ")
         let sql = """
@@ -180,6 +224,9 @@ actor LocalSearchIndex {
                 thread_id TEXT NOT NULL, entry_id TEXT NOT NULL, ordinal INTEGER NOT NULL, body TEXT NOT NULL,
                 UNIQUE(thread_id, entry_id)
             );
+            CREATE TABLE IF NOT EXISTS thread_sources (
+                thread_id TEXT PRIMARY KEY, stamp TEXT NOT NULL
+            ) WITHOUT ROWID;
             CREATE VIRTUAL TABLE IF NOT EXISTS searchable USING fts5(
                 body, content='documents', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
             );
@@ -194,12 +241,15 @@ actor LocalSearchIndex {
     }
 
     private func removeThreads(_ ids: Set<UUID>, from database: OpaquePointer) throws {
-        try statement(database, "DELETE FROM documents WHERE thread_id = ?") { command in
-            for id in ids {
-                try Task.checkCancellation()
-                try bind(id.uuidString, to: command, slot: 1)
-                try done(command)
-                sqlite3_reset(command)
+        guard !ids.isEmpty else { return }
+        for sql in ["DELETE FROM documents WHERE thread_id = ?", "DELETE FROM thread_sources WHERE thread_id = ?"] {
+            try statement(database, sql) { command in
+                for id in ids {
+                    try Task.checkCancellation()
+                    try bind(id.uuidString, to: command, slot: 1)
+                    try done(command)
+                    sqlite3_reset(command)
+                }
             }
         }
     }

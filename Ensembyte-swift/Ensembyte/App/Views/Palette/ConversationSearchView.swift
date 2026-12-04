@@ -1,0 +1,201 @@
+/**
+ * [INPUT]: Receives the palette query and authorized library scope from AppModel.
+ * [OUTPUT]: Presents local conversation matches, paging, project filters, and cache controls.
+ * [POS]: Revalidates scope before presenting excerpts or activating a matching conversation.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+import SwiftUI
+
+struct ConversationSearchView: View {
+    @Environment(AppModel.self) private var model
+    @Binding var query: String
+    let showCommands: () -> Void
+    let close: () -> Void
+
+    @State private var projectID: UUID?
+    @State private var page = 0
+    @State private var selection = 0
+    @State private var revision = 0
+    @State private var changingCache = false
+    @State private var indexDeleted = false
+    @State private var response: (Request, LocalSearchService.Results)?
+    @State private var failure: (Request, String)?
+    @FocusState private var queryFocused: Bool
+
+    private struct Request: Equatable {
+        let query: String
+        let scope: [UUID: LocalSearchService.Scope]
+        let projectID: UUID?
+        let page: Int
+        let revision: Int
+        let isReady: Bool
+    }
+
+    private var request: Request {
+        Request(
+            query: query.trimmingCharacters(in: .whitespacesAndNewlines),
+            scope: model.localSearchScope,
+            projectID: projectID, page: page, revision: revision,
+            isReady: model.isLibraryLoaded && !model.isTransferringWorkspace && !changingCache && !indexDeleted
+        )
+    }
+
+    var body: some View {
+        let current = request
+        let result = response.flatMap { $0.0 == current ? $0.1 : nil }
+        let rows = result?.matches ?? []
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Search conversation text", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.title3)
+                    .focused($queryFocused)
+                    .onSubmit {
+                        if rows.indices.contains(selection) { open(rows[selection], for: current) }
+                    }
+                    .onKeyPress(.upArrow) {
+                        selection = max(0, selection - 1)
+                        return .handled
+                    }
+                    .onKeyPress(.downArrow) {
+                        selection = min(max(0, rows.count - 1), selection + 1)
+                        return .handled
+                    }
+                    .onKeyPress(.escape) {
+                        close()
+                        return .handled
+                    }
+                Button("Commands", action: showCommands)
+            }
+
+            HStack {
+                Picker("Project", selection: $projectID) {
+                    Text("All projects").tag(UUID?.none)
+                    ForEach(model.projects) { project in
+                        Text(project.name).tag(Optional(project.id))
+                    }
+                }
+                .fixedSize()
+                Spacer()
+                Menu("Search Index") {
+                    Button("Rebuild Search Index") { clear(rebuild: true) }
+                    Button("Delete Search Index") { clear(rebuild: false) }
+                }
+                .fixedSize()
+                .disabled(changingCache || !model.isLibraryLoaded || model.isTransferringWorkspace)
+            }
+
+            if !rows.isEmpty {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(rows.enumerated()), id: \.element.id) { offset, match in
+                                Button { open(match, for: current) } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(model.thread(match.threadID)?.title ?? ChatThread.untitled).lineLimit(1)
+                                        Text(match.excerpt).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(8)
+                                    .background(
+                                        offset == selection ? Color.accentColor.opacity(0.16) : .clear,
+                                        in: .rect(cornerRadius: 8)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(offset == selection ? .isSelected : [])
+                                .id(match.id)
+                                .onHover { if $0 { selection = offset } }
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 360)
+                    .onChange(of: selection) { _, offset in
+                        if rows.indices.contains(offset) { proxy.scrollTo(rows[offset].id) }
+                    }
+                }
+            } else {
+                Text(status(current, result: result)).foregroundStyle(.secondary)
+            }
+
+            if let result, page > 0 || result.hasNextPage {
+                HStack {
+                    Button("Previous Page") { page -= 1 }.disabled(page == 0)
+                    Text("Page \(page + 1)").foregroundStyle(.secondary)
+                    Button("Next Page") { page += 1 }.disabled(!result.hasNextPage)
+                }
+            }
+            if let omitted = result?.omittedThreads, omitted > 0 {
+                Text("\(omitted) conversations could not be indexed.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .onAppear { queryFocused = true }
+        .onChange(of: query) { page = 0; indexDeleted = false }
+        .onChange(of: projectID) { page = 0 }
+        .onChange(of: model.projects.map(\.id)) {
+            if let projectID, model.project(projectID) == nil { self.projectID = nil }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Storage.searchSourceDidChange).receive(on: RunLoop.main)) { _ in
+            revision &+= 1
+        }
+        .task(id: current) {
+            selection = 0
+            guard current.isReady, !current.query.isEmpty else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(175))
+                let result = try await model.localSearch.search(
+                    current.query, scope: current.scope, projectID: current.projectID, page: current.page
+                )
+                try Task.checkCancellation()
+                guard request == current else { return }
+                response = (current, result)
+                failure = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard request == current else { return }
+                failure = (current, error.localizedDescription)
+            }
+        }
+    }
+
+    private func status(_ current: Request, result: LocalSearchService.Results?) -> String {
+        if let failure, failure.0 == current { return failure.1 }
+        if changingCache { return "Updating the search index…" }
+        if indexDeleted { return "Search index deleted. Enter a new query to rebuild it." }
+        if !current.isReady { return "Search is available after the workspace library loads." }
+        if current.query.isEmpty { return "Enter text to search local conversations." }
+        if result != nil { return "No matching conversations." }
+        return "Searching local conversations…"
+    }
+
+    private func open(_ match: LocalSearchService.Match, for current: Request) {
+        guard request == current, current.isReady, current.scope[match.threadID] == match.scope else { return }
+        WindowManager.shared.hideSettings()
+        model.selectedThreadID = match.threadID
+        close()
+    }
+
+    private func clear(rebuild: Bool) {
+        changingCache = true
+        response = nil
+        failure = nil
+        Task {
+            do {
+                try await model.localSearch.clearCache()
+                indexDeleted = !rebuild
+                page = 0
+                revision &+= 1
+                changingCache = false
+            } catch {
+                changingCache = false
+                failure = (request, error.localizedDescription)
+            }
+        }
+    }
+}

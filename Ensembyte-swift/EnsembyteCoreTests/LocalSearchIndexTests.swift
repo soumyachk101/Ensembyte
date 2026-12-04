@@ -62,8 +62,13 @@ final class LocalSearchIndexTests: XCTestCase {
 
         let indexed = try Storage.readSearchCorpus(id, head: headURL, turns: fixture.directory, roots: [])
         XCTAssertEqual(indexed.map(\.id), ["committed", "inline"])
+        let committedSnapshot = try XCTUnwrap(Storage.readSearchSnapshot(id, head: headURL, turns: fixture.directory, roots: []))
+        let changedScope = try XCTUnwrap(Storage.readSearchSnapshot(id, head: headURL, turns: fixture.directory, roots: ["/fixture"]))
+        XCTAssertNotEqual(committedSnapshot.stamp, changedScope.stamp)
         head.turnIndex = nil
-        try JSONEncoder.storage.encode(head).write(to: headURL)
+        try JSONEncoder.storage.encode(head).write(to: headURL, options: .atomic)
+        let rewrittenSnapshot = try XCTUnwrap(Storage.readSearchSnapshot(id, head: headURL, turns: fixture.directory, roots: []))
+        XCTAssertNotEqual(committedSnapshot.stamp, rewrittenSnapshot.stamp)
         XCTAssertEqual(try Storage.readSearchCorpus(id, head: headURL, turns: fixture.directory, roots: [])
             .map(\.id), ["inline"])
     }
@@ -93,6 +98,78 @@ final class LocalSearchIndexTests: XCTestCase {
         let retained = try await index.search("inventory", within: [first, second])
         XCTAssertTrue(deleted.isEmpty)
         XCTAssertEqual(retained.map(\.entryID), ["other"])
+    }
+
+    func testCommittedSourceStampsFollowSuccessfulReplacementAndPruning() async throws {
+        let fixture = try TemporaryTestWorkspace()
+        defer { fixture.cleanUp() }
+        let index = LocalSearchIndex(storageRoot: fixture.directory)
+        let first = UUID()
+        let second = UUID()
+        try await index.replaceThread(first, entries: [], sourceStamp: "revision-a")
+        try await index.replaceThread(second, entries: [.init(id: "one", text: "Inventory")], sourceStamp: "revision-b")
+        let stamps = try await index.sourceStamps(retaining: [first, second])
+        XCTAssertEqual(stamps, [
+            first: "revision-a", second: "revision-b",
+        ])
+        let duplicate: LocalSearchIndex.Entry = .init(id: "duplicate", text: "Inventory")
+        do {
+            try await index.replaceThread(second, entries: [duplicate, duplicate], sourceStamp: "uncommitted")
+            XCTFail("An unsuccessful replacement must retain its committed source stamp.")
+        } catch LocalSearchIndex.Failure.indexUnavailable {}
+        let retained = try await index.sourceStamps(retaining: [second])
+        XCTAssertEqual(retained, [second: "revision-b"])
+        try await index.removeThreads([second])
+        let removed = try await index.sourceStamps(retaining: [first, second])
+        XCTAssertTrue(removed.isEmpty)
+    }
+
+    func testConversationSearchRefreshesCommittedTextAndRechecksScope() async throws {
+        let fixture = try TemporaryTestWorkspace()
+        defer { fixture.cleanUp() }
+        let service = LocalSearchService(storageRoot: fixture.directory)
+        let first = UUID()
+        let second = UUID()
+        let firstProject = UUID()
+        let secondProject = UUID()
+        let firstScope = LocalSearchService.Scope(projectID: firstProject, roots: ["/fixture/workspace"])
+        let secondScope = LocalSearchService.Scope(projectID: secondProject, roots: ["/fixture/other"])
+        defer {
+            for id in [first, second] {
+                try? FileManager.default.removeItem(at: Storage.threadURL(id))
+                try? FileManager.default.removeItem(at: Storage.turnsURL(id))
+            }
+        }
+        func persist(_ id: UUID, _ value: String) async throws {
+            var head = ThreadDocument(threadID: id)
+            head.items = [.init(id: "fixture-message", turnID: nil, content: .user(UserMessage(text: value)))]
+            let saved = await DiskWriter.shared.writeThreadDurably(ThreadSave(head: head, dirtyTurns: [:]))
+            XCTAssertTrue(saved)
+        }
+        try await persist(first, String(repeating: "long lead ", count: 35) + "Café inventory token: synthetic-credential")
+        try await persist(second, "Café inventory")
+        let scoped = try await service.search("cafe", scope: [first: firstScope, second: secondScope], projectID: firstProject, page: 0)
+        XCTAssertEqual(scoped.matches.map(\.threadID), [first])
+        let excerpt = try XCTUnwrap(scoped.matches.first?.excerpt)
+        XCTAssertTrue(excerpt.hasPrefix("…"))
+        XCTAssertTrue(excerpt.contains("Café inventory [credential redacted]"))
+        XCTAssertFalse(excerpt.contains("synthetic-credential"))
+
+        try await persist(first, "Updated transcript")
+        let older = try await service.search("cafe", scope: [first: firstScope, second: secondScope], projectID: nil, page: 0)
+        XCTAssertEqual(older.matches.map(\.threadID), [second])
+        let pruned = try await service.search("cafe", scope: [first: firstScope], projectID: nil, page: 0)
+        XCTAssertTrue(pruned.matches.isEmpty)
+        let index = LocalSearchIndex(storageRoot: fixture.directory)
+        let removed = try await index.search("cafe", within: [second])
+        XCTAssertTrue(removed.isEmpty)
+
+        try await service.clearCache()
+        let recovered = try await service.search("updated", scope: [first: firstScope], projectID: nil, page: 0)
+        XCTAssertEqual(recovered.matches.map(\.threadID), [first])
+        await Storage.deleteDocuments([first])
+        let deleted = try await service.search("updated", scope: [first: firstScope], projectID: nil, page: 0)
+        XCTAssertTrue(deleted.matches.isEmpty)
     }
 
     func testSearchRefusesAnIndexFileThatAliasesAuthoritativeData() async throws {
