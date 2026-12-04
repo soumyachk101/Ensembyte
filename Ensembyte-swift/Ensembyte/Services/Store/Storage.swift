@@ -148,6 +148,62 @@ enum Storage {
         }
     }
 
+    /// Reads only revisions named by the committed head. The index never owns the source transcript.
+    nonisolated static func readSearchCorpus(_ id: UUID, roots: [String]) async throws -> [LocalSearchIndex.Entry] {
+        let result = await DiskWriter.shared.read {
+            Result {
+                try DiskWriter.withRecordLock(id, in: threadsDirectory) {
+                    try readSearchCorpus(id, head: threadURL(id), turns: turnsURL(id), roots: roots)
+                }
+            }
+        }
+        try Task.checkCancellation()
+        return try result.get()
+    }
+
+    nonisolated static func readSearchCorpus(_ id: UUID, head: URL, turns: URL,
+                                             roots: [String]) throws -> [LocalSearchIndex.Entry] {
+        var diskBudget = 16 * 1024 * 1024
+        var textBudget = 4 * 1024 * 1024
+        var entries: [LocalSearchIndex.Entry] = []
+        var entryIDs: Set<String> = []
+
+        func read(_ url: URL) throws -> Data {
+            guard let data = try LibraryStore.readRegularFile(url, maximumBytes: diskBudget) else {
+                throw LocalSearchIndex.Failure.indexUnavailable
+            }
+            diskBudget -= data.count
+            return data
+        }
+
+        func append(_ rows: [TimelineItem]) throws {
+            for entry in try LocalSearchCorpus.entries(rows, roots: roots) {
+                guard entryIDs.insert(entry.id).inserted else { continue }
+                let count = entry.text.utf8.count
+                guard count <= textBudget, entries.count < 10_000 else {
+                    throw LocalSearchIndex.Failure.workloadTooLarge
+                }
+                textBudget -= count
+                entries.append(entry)
+            }
+        }
+
+        let document = try JSONDecoder.storage.decode(ThreadDocument.self, from: read(head))
+        guard document.threadID == id else { throw LocalSearchIndex.Failure.indexUnavailable }
+        let references = document.turnIndex ?? []
+        guard references.count <= 10_000 else { throw LocalSearchIndex.Failure.workloadTooLarge }
+        for reference in references {
+            let url = turns.appending(path: "\(reference.id.uuidString).json")
+            let file = try JSONDecoder.storage.decode(StoredTurnFile.self, from: read(url))
+            guard let stored = file.revisions[String(reference.revision)], stored.turn.id == reference.id else {
+                throw LocalSearchIndex.Failure.indexUnavailable
+            }
+            try append(stored.items)
+        }
+        try append(document.items)
+        return entries
+    }
+
     private static func readDocumentUnlocked(_ id: UUID, recentOnly: Bool) -> (document: ThreadDocument, cost: Int)? {
         guard let data = try? LibraryStore.readRegularFile(threadURL(id)),
               var document = try? JSONDecoder.storage.decode(ThreadDocument.self, from: data),

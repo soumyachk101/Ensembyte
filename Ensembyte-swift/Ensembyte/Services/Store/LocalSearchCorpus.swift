@@ -20,12 +20,12 @@ enum LocalSearchCorpus {
     static func text(for item: TimelineItem, roots: [String]) -> String? {
         let original: String
         switch item.content {
-        case .user(let message): original = message.text
+        case .user(let message) where !message.isFromHydra && !message.isHydraBrief: original = message.text
         case .assistant(let message) where !message.isStreaming: original = message.text
         default: return nil
         }
         guard !original.isEmpty, original.utf8.count <= 256 * 1024 else { return nil }
-        let clean = WorkspaceArchive.redacted(original, roots: roots)
+        let clean = WorkspaceArchive.redacted(HydraPrompts.withoutDelegationBlock(original), roots: roots)
         var bytes = clean.utf8.prefix(16_384)
         for _ in 0..<4 {
             if let bounded = String(validating: bytes, as: UTF8.self) {

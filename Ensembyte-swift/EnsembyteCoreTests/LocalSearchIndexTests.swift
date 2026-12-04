@@ -39,6 +39,35 @@ final class LocalSearchIndexTests: XCTestCase {
         XCTAssertEqual(entries.last?.text, "Completed inventory")
     }
 
+    func testReadsOnlyCommittedTurnRevisionAndLegacyInlineRows() throws {
+        let fixture = try TemporaryTestWorkspace()
+        defer { fixture.cleanUp() }
+        let id = UUID()
+        let turnID = UUID()
+        var turn = TurnRecord(index: 0)
+        turn.id = turnID
+        let headURL = fixture.directory.appending(path: "head.json")
+        let turnURL = fixture.directory.appending(path: "\(turnID.uuidString).json")
+        let committed = StoredTurn(turn: turn, items: [
+            .init(id: "committed", turnID: turnID, content: .assistant(AssistantMessage(text: "Current inventory")))
+        ], itemPositions: [:])
+        let newer = StoredTurn(turn: turn, items: [
+            .init(id: "future", turnID: turnID, content: .assistant(AssistantMessage(text: "Uncommitted inventory")))
+        ], itemPositions: [:])
+        try JSONEncoder.storage.encode(["revisions": ["1": committed, "2": newer]]).write(to: turnURL)
+        var head = ThreadDocument(threadID: id)
+        head.items = [.init(id: "inline", turnID: nil, content: .user(UserMessage(text: "User inventory")))]
+        head.turnIndex = [.init(id: turnID, revision: 1)]
+        try JSONEncoder.storage.encode(head).write(to: headURL)
+
+        let indexed = try Storage.readSearchCorpus(id, head: headURL, turns: fixture.directory, roots: [])
+        XCTAssertEqual(indexed.map(\.id), ["committed", "inline"])
+        head.turnIndex = nil
+        try JSONEncoder.storage.encode(head).write(to: headURL)
+        XCTAssertEqual(try Storage.readSearchCorpus(id, head: headURL, turns: fixture.directory, roots: [])
+            .map(\.id), ["inline"])
+    }
+
     func testFailedReplacementAndDeletionPreserveUnrelatedRows() async throws {
         let fixture = try TemporaryTestWorkspace()
         defer { fixture.cleanUp() }
