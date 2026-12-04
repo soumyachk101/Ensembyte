@@ -511,6 +511,45 @@ final class NativeRuntimeBenchmarkTests: XCTestCase {
         try attach("synthetic-provider-stop-to-exit", unit: "seconds", samples: samples)
     }
 
+    @MainActor
+    func testWarmTimelineGroupingByEntryVersion() throws {
+        try requireBenchmark()
+        for count in [1_000, 10_000] {
+            let entries = (0..<count).map { index in
+                TimelineEntry(.init(id: "fixture-\(index)", turnID: nil, content: .assistant(.init(text: "Synthetic reply"))))
+            }
+            let version = TimelineEntriesVersion(runtimeID: UUID(), revision: 1, summaryRevision: 0)
+            let legacy = TimelineBlockCache()
+            let versioned = TimelineBlockCache()
+            let expected = legacy.blocks(for: entries, showReasoning: false, isRunning: false, hydraMergeID: nil)
+            XCTAssertEqual(expected, versioned.blocks(
+                for: entries, showReasoning: false, isRunning: false, hydraMergeID: nil, version: version
+            ))
+            let calls = 200
+            var baseline: [Double] = []
+            var candidate: [Double] = []
+            func time(_ cache: TimelineBlockCache, version: TimelineEntriesVersion?) -> Double {
+                let start = ProcessInfo.processInfo.systemUptime
+                for _ in 0..<calls {
+                    _ = cache.blocks(for: entries, showReasoning: false, isRunning: false, hydraMergeID: nil, version: version)
+                }
+                return (ProcessInfo.processInfo.systemUptime - start) / Double(calls)
+            }
+            for index in 0..<20 {
+                if index.isMultiple(of: 2) {
+                    baseline.append(time(legacy, version: nil))
+                    candidate.append(time(versioned, version: version))
+                } else {
+                    candidate.append(time(versioned, version: version))
+                    baseline.append(time(legacy, version: nil))
+                }
+            }
+            try attach("warm-timeline-grouping-scan-\(count)", unit: "seconds", samples: baseline)
+            try attach("warm-timeline-grouping-version-\(count)", unit: "seconds", samples: candidate)
+            XCTAssertLessThan(candidate.sorted()[18], baseline.sorted()[18] * 0.25)
+        }
+    }
+
     private func requireBenchmark() throws {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["ENSEMBYTE_NATIVE_BENCHMARK"] == "1",

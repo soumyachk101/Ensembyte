@@ -13,6 +13,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
 - GitHubCredentialPolicyTests.swift tests source and bundle packaging policy, credential helper selection, expiry, and redaction.
 - GitSafetyTests.swift checks leased pushes, including remote launch authorization, exact checkout and landing identity, and forge request and merge identity with local fixtures.
+- TimelineBlockCacheTests.swift verifies warm grouping against runtime replacement, summary edits, and display option changes.
 - IDEConflictOverwriteTests.swift checks byte-for-byte backups, review revisions, and editor state after an approved overwrite.
 - IDESaveAsTests.swift checks exclusive file creation, source preservation, and workspace boundaries.
 - Issue66Tests.swift tests draft recovery, workspace scope, rename and encoding handling, and native editor undo and redo around a concurrent disk edit.
@@ -41,7 +42,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ReleaseManifestTests.swift tests Ed25519 trust, release binding, file verification, download isolation, and redirect policy with synthetic data.
 - ReleaseRollbackTests.swift exercises install failure rollback and cleanup in a temporary directory.
 - NativeStorageBenchmarkTests.swift measures isolated turn loading and partial salvage with synthetic transcripts.
-- NativeRuntimeBenchmarkTests.swift measures isolated host resources, timeline grouping and assistant-row rasterization, transcript selection, library recovery, two-process persistence restart, stream layout, and provider shutdown.
+- NativeRuntimeBenchmarkTests.swift measures app resources, warm grouping with identity scan and exact versions, offscreen row rasterization, transcript selection, recovery, stream layout, and provider shutdown.
 - NativeDisplayedBenchmarkTests.swift checks the disposable profile and correlates startup and input samples with compositor frames and tests scroll geometry attribution.
 - NativeProviderWorkloadBenchmarkTests.swift checks fixture ownership and records opt-in resource and cancellation distributions across six native workloads.
 - ProviderWorkloadFixture.swift drives synthetic Codex children through the production adapter and reads resource counters for the owned children.

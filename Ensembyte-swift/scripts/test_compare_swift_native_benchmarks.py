@@ -109,6 +109,19 @@ class NativeBenchmarkComparisonTests(unittest.TestCase):
             self.assertTrue(report["passed"])
             self.assertEqual(len(report["metrics"]), 20)
 
+    def test_warm_grouping_metrics_are_optional_for_legacy_exports_and_must_be_complete(self):
+        for messages in (1000, 10000):
+            for path in ("scan", "version"):
+                metric = f"warm-timeline-grouping-{path}-{messages}"
+                self.write_metric(self.candidate, metric, metric, "seconds")
+        report = compare(self.baseline, self.candidate, 10)
+        self.assertTrue(report["passed"])
+        self.assertEqual(len(report["metrics"]), 20)
+        missing = "warm-timeline-grouping-version-10000"
+        (self.candidate / "Attachments" / f"{missing}.json").unlink()
+        with self.assertRaisesRegex(ValueError, missing):
+            compare(self.baseline, self.candidate, 10)
+
     def test_complete_restart_profiles_compare_both_sizes_and_report_regressions(self):
         self.write_persistence_metrics(self.baseline)
         self.write_persistence_metrics(self.candidate, [1] * 18 + [1.2, 99])

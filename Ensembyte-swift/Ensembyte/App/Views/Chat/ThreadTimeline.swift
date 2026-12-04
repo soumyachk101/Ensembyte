@@ -136,12 +136,13 @@ struct ThreadTimeline: View, Equatable {
         // so the row comes and goes with the list.
         let waiting: [DisplayBlock] = !runtime.isRunning && !runtime.isHydraMerging && !runtime.backgroundTasks.isEmpty
             ? [.backgroundTasks(runtime.backgroundTasks)] : []
-        let blocks = blockCache.blocks(
+        let groupedBlocks = blockCache.blocks(
             for: entries,
             showReasoning: model.settings.showReasoning, isRunning: runtime.isRunning,
             hydraMergeID: runtime.isHydraMerging ? (runtime.hydraMergeNoteID ?? "hydra-merging") : nil,
-            pills: pills
-        ) + waiting
+            pills: pills, version: runtime.timelineEntriesVersion
+        )
+        let blocks = waiting.isEmpty ? groupedBlocks : groupedBlocks + waiting
         // Every head the chat ever sent out, not only those still in the panel: a head that
         // finished and left for the sidebar is still named in the prose above, and keeps its
         // glyph and colour there rather than falling back to plain text as it clears. With
@@ -2329,31 +2330,27 @@ final class TimelineBlockCache {
         return created
     }
 
-    private struct Key: Equatable {
-        var entries: [ObjectIdentifier]
-        /// The fold: a turn's block folds the moment its end marker lands. The marker is an
-        /// entry of its own, so the identities say so already; the count says so again for
-        /// the price of one integer, should a marker ever be written into a row in place.
-        var turnEnds: Int
+    private struct DisplayOptions: Equatable {
         var isRunning: Bool
-        /// The merge's row comes and goes on this alone; no entry changes for it.
         var hydraMergeID: String?
-        /// The heads' row likewise: it comes and goes as heads start and finish.
         var pills: HeadPills
         var showReasoning: Bool
+    }
+
+    private struct Key: Equatable {
+        var entries: [ObjectIdentifier]
+        var options: DisplayOptions
 
         /// Whether this key is `old` with entries appended and nothing else changed.
         func extends(_ old: Key) -> Bool {
             entries.count > old.entries.count
-                && isRunning == old.isRunning
-                && hydraMergeID == old.hydraMergeID
-                && pills == old.pills
-                && showReasoning == old.showReasoning
+                && options == old.options
                 && entries.starts(with: old.entries)
         }
     }
 
     private var key: Key?
+    private var version: TimelineEntriesVersion?
     private var built = DisplayBlock.Built(blocks: [], stableCount: 0, lastRunStart: 0)
     private var meta = TimelineMeta()
     /// The mention list, once per roster of heads: heads come and go far more rarely
@@ -2365,24 +2362,21 @@ final class TimelineBlockCache {
     private var tailBuilds = 0
     #endif
 
-    func blocks(for entries: [TimelineEntry], showReasoning: Bool, isRunning: Bool, hydraMergeID: String?, pills: HeadPills = HeadPills()) -> [DisplayBlock] {
-        var identities: [ObjectIdentifier] = []
-        identities.reserveCapacity(entries.count)
-        var turnEnds = 0
-        for entry in entries {
-            identities.append(ObjectIdentifier(entry))
-            if entry.kind == .turnEnd { turnEnds += 1 }
-        }
-        let wanted = Key(
-            entries: identities,
-            turnEnds: turnEnds,
+    func blocks(for entries: [TimelineEntry], showReasoning: Bool, isRunning: Bool, hydraMergeID: String?,
+                pills: HeadPills = HeadPills(), version: TimelineEntriesVersion? = nil) -> [DisplayBlock] {
+        let options = DisplayOptions(
             isRunning: isRunning,
             hydraMergeID: hydraMergeID,
             pills: pills,
             showReasoning: showReasoning
         )
-        if wanted == key { return built.blocks }
-        if let key, wanted.extends(key),
+        if let version, version == self.version, options == key?.options { return built.blocks }
+        let sameSummarySource = version?.runtimeID == self.version?.runtimeID
+            && version?.summaryRevision == self.version?.summaryRevision
+        let wanted = Key(entries: entries.map(ObjectIdentifier.init), options: options)
+        self.version = version
+        if sameSummarySource, wanted == key { return built.blocks }
+        if sameSummarySource, let key, wanted.extends(key),
            let tail = buildTail(entries, appendedFrom: key.entries.count, showReasoning: showReasoning, isRunning: isRunning, hydraMergeID: hydraMergeID, pills: pills) {
             built = tail
         } else {
