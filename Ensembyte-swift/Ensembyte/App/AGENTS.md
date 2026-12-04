@@ -25,7 +25,7 @@
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
 - Views/ presents workspace features and their actions.
 - Views/Palette/CommandPalette.swift routes commands and switches to explicit conversation search.
-- Views/Palette/ConversationSearchView.swift filters and pages redacted excerpts, rechecks library scope, and controls the rebuildable search cache.
+- Views/Palette/ConversationSearchView.swift filters and pages redacted conversation and artifact excerpts, rechecks library scope, and controls the rebuildable search cache.
 - Window/ coordinates native windows and window-owned state.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

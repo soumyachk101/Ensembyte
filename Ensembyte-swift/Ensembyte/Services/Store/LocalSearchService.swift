@@ -1,12 +1,15 @@
 /**
  * [INPUT]: Receives a current library scope and reads committed transcript revisions from Storage.
- * [OUTPUT]: Returns bounded, redacted conversation excerpts and supports clearing the search cache.
+ * [OUTPUT]: Returns redacted conversation and artifact excerpts from a rebuildable search cache.
  * [POS]: Refreshes changed index rows and verifies matching source revisions before reading excerpts.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
+import OSLog
 
 actor LocalSearchService {
+    static let shared = LocalSearchService(storageRoot: Storage.root)
+    private static let log = Logger(subsystem: "org.ensembyte.desktop", category: "local-search")
     struct Scope: Equatable, Sendable {
         let projectID: UUID
         let roots: [String]
@@ -18,6 +21,7 @@ actor LocalSearchService {
         let entryID: String
         let scope: Scope
         let excerpt: String
+        let artifact: LocalSearchCorpus.ArtifactTarget?
     }
 
     struct Results: Sendable {
@@ -28,6 +32,7 @@ actor LocalSearchService {
 
     private let index: LocalSearchIndex
     private var generation: UInt64 = 0
+    private static let maximumArtifactsPerRequest = 128
 
     init(storageRoot: URL) {
         index = LocalSearchIndex(storageRoot: storageRoot)
@@ -38,12 +43,28 @@ actor LocalSearchService {
         try await index.reset()
     }
 
+    func forgetThreads(_ ids: Set<UUID>) async {
+        guard !ids.isEmpty else { return }
+        generation &+= 1
+        do {
+            try await index.removeCachedThreads(ids)
+        } catch {
+            Self.log.error("Unable to remove obsolete local search entries.")
+        }
+    }
+
+    func currentArtifactURL(_ artifact: LocalSearchCorpus.ArtifactTarget) -> URL? {
+        LocalSearchCorpus.currentArtifactURL(artifact)
+    }
+
     func search(_ query: String, scope: [UUID: Scope], projectID: UUID?, page: Int) async throws -> Results {
         generation &+= 1
         let ticket = generation
         let cached = try await index.sourceStamps(retaining: Set(scope.keys))
         let scopeForQuery = scope.filter { projectID == nil || $0.value.projectID == projectID }
         var current: [UUID: String] = [:]
+        var artifactTargets: [LocalSearchIndex.Hit: LocalSearchCorpus.ArtifactTarget] = [:]
+        var remainingArtifacts = Self.maximumArtifactsPerRequest
         var omitted = 0
         for (id, source) in scopeForQuery.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
             try check(ticket)
@@ -76,7 +97,30 @@ actor LocalSearchService {
             }
             try check(ticket)
             if let snapshot {
-                try await index.replaceThread(id, entries: snapshot.entries, sourceStamp: snapshot.stamp)
+                var entries = snapshot.entries
+                var remainingText = 4 * 1024 * 1024 - entries.reduce(0) { $0 + $1.text.utf8.count }
+                var artifactLimitReached = false
+                for reference in snapshot.artifacts {
+                    try check(ticket)
+                    guard remainingArtifacts > 0, entries.count < 10_000 else {
+                        artifactLimitReached = true
+                        break
+                    }
+                    remainingArtifacts -= 1
+                    guard let (entry, target) = LocalSearchCorpus.readArtifact(reference, roots: source.roots) else { continue }
+                    let bytes = entry.text.utf8.count
+                    guard bytes <= remainingText else {
+                        artifactLimitReached = true
+                        break
+                    }
+                    remainingText -= bytes
+                    entries.append(entry)
+                    artifactTargets[.init(threadID: id, entryID: entry.id)] = target
+                }
+                if artifactLimitReached { omitted += 1 }
+                // Artifact files change independently of their transcript. Recheck them on the next query.
+                let indexStamp = snapshot.artifacts.isEmpty ? snapshot.stamp : "artifact:\(snapshot.stamp)"
+                try await index.replaceThread(id, entries: entries, sourceStamp: indexStamp)
                 current[id] = snapshot.stamp
                 try await Task.sleep(for: .milliseconds(8))
             } else {
@@ -86,8 +130,9 @@ actor LocalSearchService {
 
         try check(ticket)
         let ids = Set(current.keys)
-        let hits = try await index.search(query, within: ids, page: page)
-        let next = hits.count == LocalSearchIndex.pageSize && (page + 1) < LocalSearchIndex.pageLimit
+        let partial = try await index.search(query, within: ids, page: page, includeLookahead: true)
+        let next = partial.count > LocalSearchIndex.pageSize
+        let hits = partial.prefix(LocalSearchIndex.pageSize)
         var previews: [LocalSearchIndex.Hit: Match] = [:]
         for (threadID, entries) in Dictionary(grouping: hits, by: \.threadID) {
             try check(ticket)
@@ -104,7 +149,18 @@ actor LocalSearchService {
             for entry in snapshot.entries where keys.contains(entry.id) {
                 previews[.init(threadID: threadID, entryID: entry.id)] = Match(
                     threadID: threadID, entryID: entry.id, scope: source,
-                    excerpt: Self.excerpt(entry.text, query: query)
+                    excerpt: Self.excerpt(entry.text, query: query), artifact: nil
+                )
+            }
+            for reference in snapshot.artifacts where keys.contains(reference.id) {
+                try check(ticket)
+                let hit = LocalSearchIndex.Hit(threadID: threadID, entryID: reference.id)
+                guard let expected = artifactTargets[hit],
+                      let (entry, target) = LocalSearchCorpus.readArtifact(reference, roots: source.roots),
+                      target.revision == expected.revision else { continue }
+                previews[hit] = Match(
+                    threadID: threadID, entryID: entry.id, scope: source,
+                    excerpt: Self.excerpt(entry.text, query: query), artifact: target
                 )
             }
         }

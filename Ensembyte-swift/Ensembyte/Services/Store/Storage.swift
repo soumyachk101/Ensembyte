@@ -153,6 +153,7 @@ enum Storage {
     struct SearchSnapshot: Sendable {
         let stamp: String
         let entries: [LocalSearchIndex.Entry]
+        let artifacts: [LocalSearchCorpus.ArtifactReference]
     }
 
     nonisolated static func searchSourceStamp(_ id: UUID, roots: [String]) async throws -> String? {
@@ -177,11 +178,11 @@ enum Storage {
     nonisolated static func readSearchSnapshot(_ id: UUID, head: URL, turns: URL,
                                               roots: [String]) throws -> SearchSnapshot? {
         guard let stamp = try searchSourceStamp(head: head, roots: roots) else { return nil }
-        let entries = try readSearchCorpus(id, head: head, turns: turns, roots: roots)
+        let (entries, artifacts) = try readSearchContent(id, head: head, turns: turns, roots: roots)
         guard stamp == (try searchSourceStamp(head: head, roots: roots)) else {
             throw LocalSearchIndex.Failure.indexUnavailable
         }
-        return SearchSnapshot(stamp: stamp, entries: entries)
+        return SearchSnapshot(stamp: stamp, entries: entries, artifacts: artifacts)
     }
 
     private nonisolated static func searchSourceStamp(head: URL, roots: [String]) throws -> String? {
@@ -205,10 +206,17 @@ enum Storage {
 
     nonisolated static func readSearchCorpus(_ id: UUID, head: URL, turns: URL,
                                              roots: [String]) throws -> [LocalSearchIndex.Entry] {
+        try readSearchContent(id, head: head, turns: turns, roots: roots).0
+    }
+
+    private nonisolated static func readSearchContent(_ id: UUID, head: URL, turns: URL, roots: [String]) throws
+        -> ([LocalSearchIndex.Entry], [LocalSearchCorpus.ArtifactReference]) {
         var diskBudget = 16 * 1024 * 1024
         var textBudget = 4 * 1024 * 1024
         var entries: [LocalSearchIndex.Entry] = []
         var entryIDs: Set<String> = []
+        var artifacts: [LocalSearchCorpus.ArtifactReference] = []
+        var artifactIDs: Set<String> = []
 
         func read(_ url: URL) throws -> Data {
             guard let data = try LibraryStore.readRegularFile(url, maximumBytes: diskBudget) else {
@@ -228,6 +236,12 @@ enum Storage {
                 textBudget -= count
                 entries.append(entry)
             }
+            for row in rows {
+                guard artifacts.count < LocalSearchCorpus.artifactLimit else { break }
+                if let artifact = LocalSearchCorpus.artifactReference(for: row), artifactIDs.insert(artifact.id).inserted {
+                    artifacts.append(artifact)
+                }
+            }
         }
 
         let document = try JSONDecoder.storage.decode(ThreadDocument.self, from: read(head))
@@ -243,7 +257,7 @@ enum Storage {
             try append(stored.items)
         }
         try append(document.items)
-        return entries
+        return (entries, artifacts.filter { !entryIDs.contains($0.id) })
     }
 
     private static func readDocumentUnlocked(_ id: UUID, recentOnly: Bool) -> (document: ThreadDocument, cost: Int)? {
@@ -367,7 +381,10 @@ enum Storage {
         guard !ids.isEmpty else { return }
         for id in ids { DocumentPrefetch.shared.forget(id) }
         DiskWriter.shared.removeSynchronously(ids.flatMap { [threadURL($0), turnsURL($0)] })
-        NotificationCenter.default.post(name: searchSourceDidChange, object: nil)
+        Task {
+            await LocalSearchService.shared.forgetThreads(Set(ids))
+            NotificationCenter.default.post(name: searchSourceDidChange, object: nil)
+        }
     }
 
     /// The awaited twin of `deleteDocuments(_:)`: it queues the removal behind in-flight
@@ -376,6 +393,7 @@ enum Storage {
         guard !ids.isEmpty else { return }
         for id in ids { DocumentPrefetch.shared.forget(id) }
         await DiskWriter.shared.remove(ids.flatMap { [threadURL($0), turnsURL($0)] })
+        await LocalSearchService.shared.forgetThreads(Set(ids))
         NotificationCenter.default.post(name: searchSourceDidChange, object: nil)
     }
 
@@ -968,7 +986,9 @@ final class DiskWriter: Sendable {
         }
         let data = try JSONEncoder.storage.encode(head)
         try data.write(to: url, options: .atomic)
-        NotificationCenter.default.post(name: Storage.searchSourceDidChange, object: nil)
+        if threadsDirectory == nil {
+            NotificationCenter.default.post(name: Storage.searchSourceDidChange, object: nil)
+        }
         sizes.withLock { $0[url] = data.count }
         errors.withLock { $0[url] = nil }
         let live = Set(index.map { "\($0.id.uuidString).json" })

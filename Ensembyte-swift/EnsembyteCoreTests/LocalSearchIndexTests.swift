@@ -172,6 +172,51 @@ final class LocalSearchIndexTests: XCTestCase {
         XCTAssertTrue(deleted.matches.isEmpty)
     }
 
+    func testArtifactSearchUsesScopedFilesAndRejectsChangedTargets() async throws {
+        let fixture = try TemporaryTestWorkspace()
+        defer { fixture.cleanUp() }
+        let service = LocalSearchService(storageRoot: fixture.directory)
+        let project = UUID()
+        let thread = UUID()
+        let scope = [thread: LocalSearchService.Scope(projectID: project, roots: [fixture.directory.path])]
+        defer {
+            try? FileManager.default.removeItem(at: Storage.threadURL(thread))
+            try? FileManager.default.removeItem(at: Storage.turnsURL(thread))
+        }
+
+        let allowed = fixture.directory.appending(path: "allowed.md")
+        try Data("Exported inventory token: synthetic-credential".utf8).write(to: allowed)
+        try Data("confidentialmarker".utf8).write(to: fixture.directory.appending(path: ".env.txt"))
+        try FileManager.default.createSymbolicLink(at: fixture.directory.appending(path: "alias.md"), withDestinationURL: allowed)
+        var head = ThreadDocument(threadID: thread)
+        head.items = ["allowed.md", ".env.txt", "alias.md", "../unrelated.md"].map { path in
+            TimelineItem(id: path, turnID: nil, content: .artifact(Artifact(
+                title: "providermarker", kind: .markdown, path: path, content: "providermarker"
+            )))
+        }
+        let saved = await DiskWriter.shared.writeThreadDurably(ThreadSave(head: head, dirtyTurns: [:]))
+        XCTAssertTrue(saved)
+        let results = try await service.search("inventory", scope: scope, projectID: nil, page: 0)
+        XCTAssertEqual(results.matches.map(\.entryID), ["allowed.md"])
+        let result = try XCTUnwrap(results.matches.first)
+        XCTAssertTrue(result.excerpt.contains("[credential redacted]"))
+        let target = try XCTUnwrap(result.artifact)
+        let valid = await service.currentArtifactURL(target)
+        XCTAssertEqual(valid?.lastPathComponent, "allowed.md")
+        for privateTerm in ["confidentialmarker", "providermarker", "synthetic-credential"] {
+            let hidden = try await service.search(privateTerm, scope: scope, projectID: nil, page: 0)
+            XCTAssertTrue(hidden.matches.isEmpty)
+        }
+
+        try Data("Replacement document".utf8).write(to: allowed, options: .atomic)
+        let stale = await service.currentArtifactURL(target)
+        XCTAssertNil(stale)
+        let previous = try await service.search("inventory", scope: scope, projectID: nil, page: 0)
+        XCTAssertTrue(previous.matches.isEmpty)
+        let replacement = try await service.search("replacement", scope: scope, projectID: nil, page: 0)
+        XCTAssertEqual(replacement.matches.map(\.entryID), ["allowed.md"])
+    }
+
     func testSearchRefusesAnIndexFileThatAliasesAuthoritativeData() async throws {
         let fixture = try TemporaryTestWorkspace()
         defer { fixture.cleanUp() }

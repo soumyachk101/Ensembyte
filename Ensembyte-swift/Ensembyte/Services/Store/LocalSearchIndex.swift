@@ -117,16 +117,24 @@ actor LocalSearchIndex {
         }
     }
 
-    func search(_ input: String, within threadIDs: Set<UUID>, page: Int = 0) throws -> [Hit] {
+    func removeCachedThreads(_ ids: Set<UUID>) throws {
+        let path = storageRoot.appending(path: "search-index/local.sqlite3").path
+        var info = stat()
+        if lstat(path, &info) != 0, errno == ENOENT { return }
+        try removeThreads(ids)
+    }
+
+    func search(_ input: String, within threadIDs: Set<UUID>, page: Int = 0, includeLookahead: Bool = false) throws -> [Hit] {
         guard !threadIDs.isEmpty, (0..<Self.pageLimit).contains(page), let query = Self.literalQuery(input) else { return [] }
         guard threadIDs.count <= 4_096 else { throw Failure.workloadTooLarge }
+        let limit = Self.pageSize + (includeLookahead && page < Self.pageLimit - 1 ? 1 : 0)
         let arguments = Array(repeating: "?", count: threadIDs.count).joined(separator: ", ")
         let sql = """
             SELECT d.thread_id, d.entry_id FROM searchable
             JOIN documents AS d ON d.rowid = searchable.rowid
             WHERE searchable MATCH ? AND d.thread_id IN (\(arguments))
             ORDER BY searchable.rank, d.thread_id, d.ordinal, d.entry_id
-            LIMIT \(Self.pageSize) OFFSET \(page * Self.pageSize)
+            LIMIT \(limit) OFFSET \(page * Self.pageSize)
             """
         return try withDatabase { database in
             guard threadIDs.count + 1 <= Int(sqlite3_limit(database, SQLITE_LIMIT_VARIABLE_NUMBER, -1)) else {

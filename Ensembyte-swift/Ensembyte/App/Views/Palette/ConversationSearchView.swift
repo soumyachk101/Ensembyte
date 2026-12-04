@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Receives the palette query and authorized library scope from AppModel.
- * [OUTPUT]: Presents local conversation matches, paging, project filters, and cache controls.
+ * [OUTPUT]: Presents local conversation and artifact matches, project filters, paging, and cache controls.
  * [POS]: Revalidates scope before presenting excerpts or activating a matching conversation.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -48,7 +48,7 @@ struct ConversationSearchView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search conversation text", text: $query)
+                TextField("Search conversations and artifacts", text: $query)
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($queryFocused)
@@ -94,7 +94,11 @@ struct ConversationSearchView: View {
                             ForEach(Array(rows.enumerated()), id: \.element.id) { offset, match in
                                 Button { open(match, for: current) } label: {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(model.thread(match.threadID)?.title ?? ChatThread.untitled).lineLimit(1)
+                                        Label(
+                                            match.artifact?.displayName ?? model.thread(match.threadID)?.title ?? ChatThread.untitled,
+                                            systemImage: match.artifact == nil ? "bubble.left" : "doc.text"
+                                        )
+                                        .lineLimit(1)
                                         Text(match.excerpt).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -135,7 +139,10 @@ struct ConversationSearchView: View {
         }
         .padding(16)
         .onAppear { queryFocused = true }
-        .onChange(of: query) { page = 0; indexDeleted = false }
+        .onChange(of: query) {
+            page = 0
+            indexDeleted = false
+        }
         .onChange(of: projectID) { page = 0 }
         .onChange(of: model.projects.map(\.id)) {
             if let projectID, model.project(projectID) == nil { self.projectID = nil }
@@ -169,16 +176,14 @@ struct ConversationSearchView: View {
         if changingCache { return "Updating the search index…" }
         if indexDeleted { return "Search index deleted. Enter a new query to rebuild it." }
         if !current.isReady { return "Search is available after the workspace library loads." }
-        if current.query.isEmpty { return "Enter text to search local conversations." }
-        if result != nil { return "No matching conversations." }
-        return "Searching local conversations…"
+        if current.query.isEmpty { return "Enter text to search conversations and artifacts." }
+        if result != nil { return "No matches." }
+        return "Updating the index and searching locally…"
     }
 
     private func open(_ match: LocalSearchService.Match, for current: Request) {
         guard request == current, current.isReady, current.scope[match.threadID] == match.scope else { return }
-        WindowManager.shared.hideSettings()
-        model.selectedThreadID = match.threadID
-        close()
+        model.openSearchResult(match)
     }
 
     private func clear(rebuild: Bool) {

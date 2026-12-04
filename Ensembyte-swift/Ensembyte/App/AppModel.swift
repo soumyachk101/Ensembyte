@@ -21,6 +21,13 @@ struct AppToast: Identifiable {
     var message: String
 }
 
+struct LocalSearchFileRequest: Identifiable {
+    let id = UUID()
+    let threadID: UUID
+    let scope: LocalSearchService.Scope
+    let target: LocalSearchCorpus.ArtifactTarget
+}
+
 /// The app's library of projects and threads, plus everything that spans threads.
 @MainActor
 @Observable
@@ -30,7 +37,8 @@ final class AppModel {
     /// The user's MCP connections, handed to every provider session at launch.
     let mcp: MCPStore
     let terminals: TerminalStore
-    let localSearch = LocalSearchService(storageRoot: Storage.root)
+    let localSearch = LocalSearchService.shared
+    var localSearchFileRequest: LocalSearchFileRequest?
     /// The app's browser: its open tabs, which one is front, and the commands that move them.
     let browser: BrowserStore
     let sidebar: SidebarLayout
@@ -793,6 +801,25 @@ final class AppModel {
         }
     }
 
+    func openSearchResult(_ result: LocalSearchService.Match) {
+        guard localSearchScope[result.threadID] == result.scope else { return }
+        WindowManager.shared.hideSettings()
+        selectedThreadID = result.threadID
+        if let target = result.artifact, target.workspace == workingDirectory {
+            localSearchFileRequest = .init(threadID: result.threadID, scope: result.scope, target: target)
+            runtime(for: result.threadID).isIDESectionVisible = true
+        }
+        isCommandPalettePresented = false
+    }
+
+    private func invalidateSearchEntries(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        Task {
+            await localSearch.forgetThreads(ids)
+            NotificationCenter.default.post(name: Storage.searchSourceDidChange, object: nil)
+        }
+    }
+
     var selectedThread: ChatThread? {
         selectedThreadID.flatMap(thread)
     }
@@ -1088,7 +1115,11 @@ final class AppModel {
         var project = projects[index]
         change(&project)
         guard project != projects[index] else { return }
+        let changesSearchScope = project.path != projects[index].path
         projects[index] = project
+        if changesSearchScope {
+            invalidateSearchEntries(Set(threadStorage.filter { $0.projectID == id }.map(\.id)))
+        }
         scheduleSave()
     }
 
@@ -1302,6 +1333,11 @@ final class AppModel {
         announceLoweredPermissions()
         guard thread != previous else { return }
         threadStorage[index] = thread
+        if previous.projectID != thread.projectID || previous.worktreePath != thread.worktreePath
+            || previous.isArchived != thread.isArchived || previous.isInPanel != thread.isInPanel
+            || previous.isVoiceSession != thread.isVoiceSession {
+            invalidateSearchEntries([id])
+        }
         if Self.structureChanged(previous, thread) {
             synchronizeThreads()
         } else {

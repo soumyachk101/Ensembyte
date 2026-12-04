@@ -81,8 +81,8 @@ struct CommandPalette: View {
                         close()
                         return .handled
                     }
-                Button("Search Chats") { searchConversations = true }
-                    .help("Search locally stored conversation text")
+                Button("Search Content") { searchConversations = true }
+                    .help("Search locally stored conversations and artifacts")
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 15)
