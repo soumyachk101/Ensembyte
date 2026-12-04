@@ -47,6 +47,7 @@ HYDRA_RESTART = {
     f"hydra-restart-{boundary}": "seconds"
     for boundary in ("beforeDispatch", "dirtyWorktree", "publication")
 }
+APPLICATION_RESTART = {f"application-restart-{count}": "seconds" for count in TRANSCRIPT_SIZES}
 RECOGNIZED = EXPECTED | PERSISTENCE_RESTART
 
 
@@ -101,8 +102,8 @@ def read_metrics(profile, required, accepted, *, require_persistence_restart=Fal
 
 
 def compare(baseline, candidate, tolerance_percent, *, provider_workload_only=False,
-            require_persistence_restart=False, hydra_restart_only=False):
-    if sum((provider_workload_only, require_persistence_restart, hydra_restart_only)) > 1:
+            require_persistence_restart=False, hydra_restart_only=False, application_restart_only=False):
+    if sum((provider_workload_only, require_persistence_restart, hydra_restart_only, application_restart_only)) > 1:
         raise ValueError("select one benchmark profile")
     if not math.isfinite(tolerance_percent) or tolerance_percent < 0:
         raise ValueError("tolerance must be finite and nonnegative")
@@ -114,6 +115,8 @@ def compare(baseline, candidate, tolerance_percent, *, provider_workload_only=Fa
         required = units = PROVIDER_WORKLOAD
     elif hydra_restart_only:
         required = units = HYDRA_RESTART
+    elif application_restart_only:
+        required = units = APPLICATION_RESTART
     else:
         required, units = EXPECTED, RECOGNIZED
     references = read_metrics(baseline, required, units, require_persistence_restart=require_persistence_restart)
@@ -153,12 +156,14 @@ def main():
                           help="require both persistence restart sizes in each profile")
     profiles.add_argument("--hydra-restart-only", action="store_true",
                           help="compare the three isolated Hydra restart boundaries")
+    profiles.add_argument("--application-restart-only", action="store_true",
+                          help="compare integrated restart for both transcript sizes")
     args = parser.parse_args()
     try:
         report = compare(args.baseline, args.candidate, args.tolerance_percent,
                          provider_workload_only=args.provider_workload_only,
                          require_persistence_restart=args.require_persistence_restart,
-                         hydra_restart_only=args.hydra_restart_only)
+                         hydra_restart_only=args.hydra_restart_only, application_restart_only=args.application_restart_only)
     except (OSError, ValueError, RecursionError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     print(json.dumps(report, indent=2))

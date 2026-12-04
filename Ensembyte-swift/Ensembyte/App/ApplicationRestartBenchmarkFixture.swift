@@ -85,20 +85,37 @@ enum ApplicationRestartBenchmarkFixture {
         await app.autoContinue.reconcile([leadID])
 
         guard let turn = runtime.turns.last, turn.status == .interrupted,
-              runtime.interruptedProviderTurnID == turn.id,
-              let process = turn.providerInterruption?.process,
-              turn.providerInterruption?.session?.sessionID == sessionID,
-              runtime.recoveredProviderApprovals(for: turn.id).map(\.id) == [approvalID],
-              runtime.approvals.isEmpty,
-              runtime.entries.filter({ $0.id.hasPrefix("fixture-0-") }).count == messages,
-              let buffer = editor.openFile(at: file, workspace: worktree.path),
-              buffer.isDirty, buffer.editedText == draft else { throw CocoaError(.fileReadCorruptFile) }
+              runtime.interruptedProviderTurnID == turn.id else {
+            throw CheckFailed("Interrupted turn did not load.")
+        }
+        guard let process = turn.providerInterruption?.process,
+              turn.providerInterruption?.session?.sessionID == sessionID else {
+            throw CheckFailed("Saved provider identity did not load.")
+        }
+        guard runtime.recoveredProviderApprovals(for: turn.id).map(\.id) == [approvalID],
+              runtime.approvals.isEmpty else {
+            throw CheckFailed("Saved approval did not stay inspectable.")
+        }
+        let observedMessages = runtime.entries.filter { $0.id.hasPrefix("fixture-0-") }.count
+        guard observedMessages == messages else {
+            throw CheckFailed("Expected \(messages) transcript rows, observed \(observedMessages).")
+        }
+        guard let buffer = editor.openFile(at: file, workspace: worktree.path),
+              buffer.isDirty, buffer.text == draft else {
+            throw CheckFailed("The dirty editor buffer did not restore.")
+        }
         switch StdioProcess.inspect(process) {
         case .unavailable, .different:
             return Ready(messages: messages, pendingApprovals: 1, providerProcessRetired: true, dirtyEditorRestored: true)
         case .matches, .notRecorded:
-            throw CocoaError(.fileReadCorruptFile)
+            throw CheckFailed("The original fixture process was not retired.")
         }
+    }
+
+    struct CheckFailed: LocalizedError {
+        let errorDescription: String?
+
+        init(_ description: String) { errorDescription = description }
     }
 }
 #endif

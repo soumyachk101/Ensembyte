@@ -229,7 +229,9 @@ Use `--native-application-restart-benchmark` for an integrated local
 startup profile at 1,000 and 10,000 messages. It validates the recovered
 library, transcript, retired provider process identity, inspectable
 approval, Hydra journal fence, and unsaved editor draft in the same
-isolated restart. It uses account-free fixtures and local Git.
+isolated restart. It uses account-free fixtures and local Git. Export
+attachments as above and compare both sizes with
+`compare_swift_native_benchmarks.py --application-restart-only`.
 
 ### Displayed-window benchmark
 

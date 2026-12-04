@@ -106,7 +106,9 @@ enum HydraProcessRestartFixture {
                 }
                 Darwin.exit(EXIT_SUCCESS)
             } catch {
-                let explanation = (error as? FixtureError)?.message ?? "Fixture I/O failed (\((error as NSError).code))."
+                let explanation = (error as? FixtureError)?.message
+                    ?? (error as? ApplicationRestartBenchmarkFixture.CheckFailed)?.errorDescription
+                    ?? "Fixture I/O failed (\((error as NSError).code))."
                 try? respond(.failed(explanation), invocationID: invocationID)
                 Darwin.exit(EXIT_FAILURE)
             }
