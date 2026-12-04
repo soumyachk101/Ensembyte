@@ -26,6 +26,7 @@
 		10A4FE001438EB941DA81FD3 /* Engineering documentation exceptions */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				App/AGENTS.md,
 				App/Runtime/AGENTS.md,
 				App/Views/IDE/AGENTS.md,
 				Core/Models/AGENTS.md,

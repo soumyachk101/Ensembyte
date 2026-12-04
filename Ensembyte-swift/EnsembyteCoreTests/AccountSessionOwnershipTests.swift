@@ -288,6 +288,83 @@ final class AccountSessionOwnershipTests: XCTestCase {
     }
 
     @MainActor
+    func testExplicitRecoveryReadsExactCodexTurnWithoutStartingOrSending() async throws {
+        let fixture = try AccountFixture()
+        defer { fixture.cleanUp() }
+        let sentinel = try TemporaryTestWorkspace()
+        defer { sentinel.cleanUp() }
+        let child = StdioProcess(executable: URL(fileURLWithPath: "/bin/cat"), arguments: [],
+                                 directory: sentinel.directory, environment: sentinel.environment)
+        try child.start()
+        defer { child.terminate() }
+        let live = try XCTUnwrap(child.fingerprint)
+        let (matching, _) = try await fixture.makeInterruptedRuntime(process: live)
+        let matched = await matching.recoverInterruptedProviderTurn()
+        XCTAssertFalse(matched)
+        XCTAssertEqual(matching.turns.last?.status, .interrupted)
+        XCTAssertTrue(try fixture.recoveryCalls().isEmpty)
+        XCTAssertTrue(child.isRunning)
+
+        let stale = StdioProcess.Fingerprint(pid: live.pid, seconds: live.seconds, microseconds: live.microseconds + 1)
+        let (runtime, turnID) = try await fixture.makeInterruptedRuntime(process: stale)
+        runtime.draft.text = "keep this draft"
+        XCTAssertEqual(runtime.turns.last?.status, .interrupted)
+        XCTAssertTrue(runtime.canRecoverProviderTurn)
+        let initialCalls = try fixture.recoveryCalls()
+        XCTAssertTrue(initialCalls.isEmpty)
+        let recovered = await runtime.recoverInterruptedProviderTurn()
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(runtime.turns.last?.status, .completed)
+        XCTAssertEqual(runtime.draft.text, "keep this draft")
+        XCTAssertEqual(runtime.followUps.map(\.text), ["keep this queued"])
+        XCTAssertEqual(runtime.recoveredProviderApprovals(for: turnID).map(\.title), ["Review fixture"])
+        XCTAssertTrue(runtime.approvals.isEmpty)
+        let repeated = await runtime.recoverInterruptedProviderTurn()
+        XCTAssertFalse(repeated)
+        XCTAssertEqual(try fixture.recoveryCalls(), ["read"])
+        XCTAssertEqual(try fixture.sentTurns(forOriginal: true), 0)
+        XCTAssertTrue(child.isRunning)
+    }
+
+    @MainActor
+    func testInterruptedRecoveryRejectsLegacyUnavailableAndChangedOwners() async throws {
+        let fixture = try AccountFixture()
+        defer { fixture.cleanUp() }
+        let (legacy, _) = try await fixture.makeInterruptedRuntime(legacy: true)
+        XCTAssertFalse(legacy.canRecoverProviderTurn)
+        let legacyRecovered = await legacy.recoverInterruptedProviderTurn()
+        XCTAssertFalse(legacyRecovered)
+
+        let (changedSession, _) = try await fixture.makeInterruptedRuntime()
+        fixture.app.updateThread(changedSession.threadID) { $0.providerSessionID = "replacement-session" }
+        let sessionRecovered = await changedSession.recoverInterruptedProviderTurn()
+        XCTAssertFalse(sessionRecovered)
+
+        let (changedAccount, _) = try await fixture.makeInterruptedRuntime()
+        fixture.app.updateThread(changedAccount.threadID) { $0.providerAccountID = fixture.replacementAccount.id }
+        let accountRecovered = await changedAccount.recoverInterruptedProviderTurn()
+        XCTAssertFalse(accountRecovered)
+
+        let (unauthorized, _) = try await fixture.makeInterruptedRuntime()
+        try fixture.replaceOriginalPrincipal()
+        let principalRecovered = await unauthorized.recoverInterruptedProviderTurn()
+        XCTAssertFalse(principalRecovered)
+        XCTAssertEqual(try fixture.recoveryCalls(), [])
+
+        let (unavailable, _) = try await fixture.makeInterruptedRuntime()
+        fixture.makeCodexUnavailable()
+        let providerRecovered = await unavailable.recoverInterruptedProviderTurn()
+        XCTAssertFalse(providerRecovered)
+        for runtime in [legacy, changedSession, changedAccount, unauthorized, unavailable] {
+            XCTAssertEqual(runtime.turns.last?.status, .interrupted)
+            XCTAssertTrue(runtime.approvals.isEmpty)
+        }
+        XCTAssertEqual(try fixture.recoveryCalls(), [])
+        XCTAssertEqual(try fixture.sentTurns(forOriginal: true), 0)
+        XCTAssertEqual(try fixture.sentTurns(forOriginal: false), 0)
+    }
+
+    @MainActor
     func testNewSessionStartsOnNewlySelectedAccount() async throws {
         let fixture = try AccountFixture()
         defer { fixture.cleanUp() }
@@ -387,6 +464,52 @@ final class AccountSessionOwnershipTests: XCTestCase {
             return runtime
         }
 
+        func makeInterruptedRuntime(legacy: Bool = false, process: StdioProcess.Fingerprint? = nil) async throws -> (ThreadRuntime, UUID) {
+            let thread = try XCTUnwrap(app.newThread(in: project, workspace: .local))
+            let principal = try XCTUnwrap(ProviderAccountPrincipal(provider: .codex, subject: "fixture-principal-31"))
+            var turn = TurnRecord(index: 0)
+            turn.providerTurnID = "fixture-interrupted-turn"
+            app.updateThread(thread.id) {
+                $0.provider = .codex
+                $0.model = "fixture-model"
+                $0.hydraEnabled = false
+            }
+            app.updateThread(thread.id) {
+                $0.providerAccountID = originalAccount.id
+                $0.providerAccountPrincipal = principal
+                $0.providerSessionID = "fixture-s-47"
+                $0.lastStatus = .running
+            }
+            if !legacy {
+                let directory = URL(fileURLWithPath: project.path).resolvingSymlinksInPath().path
+                app.updateThread(thread.id) { thread in
+                    let session = ProviderInterruption.Session(thread: thread, directory: directory)
+                    thread.providerInterruptions = [turn.id: ProviderInterruption(
+                        session: session, process: process, approvals: [.init(id: "saved-request", title: "Review fixture")]
+                    )]
+                }
+            }
+            var document = ThreadDocument(threadID: thread.id)
+            document.turns = [turn]
+            document.items = [TimelineItem(turnID: turn.id, content: .user(UserMessage(text: "saved prompt", attachments: [])))]
+            document.followUps = [FollowUpPrompt(text: "keep this queued", attachments: [])]
+            DiskWriter.shared.writeSynchronously(document, to: Storage.threadURL(thread.id))
+            let runtime = app.runtime(for: thread.id)
+            await runtime.ensureLoaded()
+            return (runtime, turn.id)
+        }
+
+        func recoveryCalls() throws -> [String] {
+            let home = try XCTUnwrap(originalAccount.home)
+            let path = URL(fileURLWithPath: home).appending(path: ".fixture-recovery")
+            guard FileManager.default.fileExists(atPath: path.path) else { return [] }
+            return try String(contentsOf: path, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
+        }
+
+        func makeCodexUnavailable() {
+            app.settings.setBinaryPath(workspace.directory.appending(path: "unavailable-codex").path, for: .codex)
+        }
+
         func persistSession(_ session: CodexSession, runtime: ThreadRuntime) {
             app.updateThread(runtime.threadID) { $0.providerSessionID = session.voiceThreadID }
         }
@@ -451,12 +574,20 @@ final class AccountSessionOwnershipTests: XCTestCase {
                 *'"method":"initialize"'*) result='{}' ;;
                 *'"method":"initialized"'*) continue ;;
                 *'"method":"thread/start"'*)
+                    printf 'start\n' >> "$CODEX_HOME/.fixture-recovery"
                     case "$account" in 31) result='{"thread":{"id":"fixture-s-47"}}' ;;
                     *) result=$(printf '{"thread":{"id":"fixture-s-%s"}}' "$account") ;; esac ;;
                 *'"method":"thread/resume"'*)
+                    printf 'resume\n' >> "$CODEX_HOME/.fixture-recovery"
                     session=$(printf '%s\n' "$request" | /usr/bin/sed -nE 's/.*"threadId":"([[:alnum:]-]+)".*/\1/p')
                     [ -n "$session" ] || exit 4
                     result=$(printf '{"thread":{"id":"%s"}}' "$session") ;;
+                *'"method":"thread/read"'*)
+                    printf 'read\n' >> "$CODEX_HOME/.fixture-recovery"
+                    result=$(printf '{"thread":{"id":"fixture-s-47","cwd":"%s","turns":[{"id":"fixture-interrupted-turn","status":"completed","items":[{"type":"agentMessage","text":"Recovered fixture result"}]}]}}' "$PWD") ;;
+                *'"id":"saved-request"'*)
+                    printf 'approval\n' >> "$CODEX_HOME/.fixture-recovery"
+                    continue ;;
                 *'"method":"fixture/owner"'*)
                     result=$(printf '{"owner":"fixture-a-%s"}' "$account") ;;
                 *'"method":"account/read"'*)

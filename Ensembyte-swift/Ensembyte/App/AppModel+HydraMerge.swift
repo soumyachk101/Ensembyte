@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses approved project verification, worktree evidence, Hydra journals, and guarded forge operations.
- * [OUTPUT]: Publishes only verified candidates and sends requests without atomic base guards to manual review.
+ * [OUTPUT]: Publishes verified candidates and reconciles interrupted publications through read-only forge observations.
  * [POS]: Coordinates Hydra's optional repository publication.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -654,14 +654,7 @@ extension AppModel {
     func reconcileHydraPublication(of leadID: UUID, operationID: UUID, requestURL: URL? = nil) async -> Bool {
         guard let runtime = existingRuntime(for: leadID), await runtime.loadHydraGoal(),
               let record = runtime.persistedHydraGoal?.publications.first(where: { $0.operation.id == operationID }),
-              record.outcome == .recoveryRequired || record.outcome == .abandoned,
-              let remote = record.remote, let repository = Self.hydraPublicationRepository(remote),
-              let source = record.sourceBranch, let target = record.targetBranch,
-              let url = record.requestURL ?? requestURL,
-              let request = MergeRequestLink(url: url), Self.hydraRequest(request, belongsTo: repository),
-              let checkout = project(record.projectID)?.path,
-              let result = await observeHydraPublication(request, checkout: checkout, head: record.candidateCommit,
-                                                          source: source, target: target) else { return false }
+              let result = await observeHydraPublication(record, requestURL: requestURL) else { return false }
         switch result {
         case .open: return false
         case .merged(let commit):
@@ -672,6 +665,44 @@ extension AppModel {
             guard record.requestURL != nil else { return false }
             return await runtime.resolveHydraGoalPublicationWithoutMerge(operationID: operationID)
         }
+    }
+
+    func reconcileOrphanHydraPublication(
+        _ checkpoint: HydraGoalCheckpoint, operationID: UUID, requestURL: URL?
+    ) async -> Bool {
+        await withOrphanHydraGoal(checkpoint) { journal in
+            guard let record = checkpoint.publications.first(where: { $0.operation.id == operationID }),
+                  let result = await observeHydraPublication(record, requestURL: requestURL),
+                  !Task.isCancelled, thread(checkpoint.leadThreadID)?.isHelper != false else { return false }
+            return await journal.update(goalID: checkpoint.id) {
+                guard $0 == checkpoint else { return false }
+                let date = max(.now, $0.createdAt)
+                switch result {
+                case .open:
+                    return false
+                case .merged(let commit):
+                    return $0.resolvePublicationRecovery(operationID: operationID, observedMergeCommit: commit, at: date)
+                case .closedWithoutMerge:
+                    guard record.requestURL != nil else { return false }
+                    return $0.resolvePublicationWithoutMerge(operationID: operationID, at: date)
+                }
+            }
+        }
+    }
+
+    private func observeHydraPublication(
+        _ record: HydraGoalCheckpoint.Publication, requestURL: URL?
+    ) async -> HydraPublicationObservation? {
+        guard record.outcome == .recoveryRequired || record.outcome == .abandoned,
+              let remote = record.remote, let repository = Self.hydraPublicationRepository(remote),
+              let source = record.sourceBranch, let target = record.targetBranch,
+              let url = record.requestURL ?? requestURL,
+              let request = MergeRequestLink(url: url), Self.hydraRequest(request, belongsTo: repository),
+              let checkout = project(record.projectID)?.path else { return nil }
+        let result = await observeHydraPublication(request, checkout: checkout, head: record.candidateCommit,
+                                                   source: source, target: target)
+        guard project(record.projectID)?.path == checkout else { return nil }
+        return result
     }
 
     private enum HydraPublicationObservation: Equatable {

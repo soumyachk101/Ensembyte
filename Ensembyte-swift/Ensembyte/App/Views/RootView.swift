@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses the app library state, selected workspace, and app-level recovery actions.
  * [OUTPUT]: Presents the workspace, recovery status, and global app feedback.
- * [POS]: Keeps library recovery visible above the workspace until loading succeeds.
+ * [POS]: Keeps library recovery and orphaned Hydra checkpoints accessible above the workspace.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -345,6 +345,7 @@ struct RootView: View {
     /// The voice stage's arrival, 0 hidden to 1 covering the chat, and whether it is drawn.
     @State private var voiceReveal: CGFloat = 0
     @State private var voiceStageShown = false
+    @State private var isShowingOrphanHydraRecovery = false
 
     var body: some View {
         let sidebar = model.sidebar
@@ -535,6 +536,8 @@ struct RootView: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             if let message = model.libraryRecovery?.reason.message ?? model.libraryStartupError {
                 libraryRecoveryBanner(message)
+            } else {
+                orphanHydraRecoveryBanner
             }
         }
         .overlay(alignment: .bottom) {
@@ -596,6 +599,73 @@ struct RootView: View {
         .padding(12)
         .background(.regularMaterial)
         .disabled(model.isRecoveringLibrary)
+    }
+
+    @ViewBuilder
+    private var orphanHydraRecoveryBanner: some View {
+        let recoveries = model.orphanHydraRecoveries
+        if !recoveries.isEmpty || model.hydraInventoryFailure != nil {
+            HStack(spacing: 12) {
+                Label("Hydra recovery", systemImage: "exclamationmark.triangle").font(.headline)
+                if let failure = model.hydraInventoryFailure {
+                    Text(failure).font(.caption)
+                }
+                Spacer()
+                if !recoveries.isEmpty {
+                    Button("Review orphaned checkpoints (\(recoveries.count))") {
+                        isShowingOrphanHydraRecovery = true
+                    }
+                    .popover(isPresented: $isShowingOrphanHydraRecovery) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
+                                ForEach(model.orphanHydraRecoveries) { recovery in
+                                    orphanHydraRecoveryRow(recovery)
+                                }
+                            }
+                            .padding(12)
+                        }
+                        .frame(width: 460, height: 320)
+                    }
+                }
+            }
+            .padding(12)
+            .background(.regularMaterial)
+        }
+    }
+
+    private func orphanHydraRecoveryRow(_ recovery: AppModel.OrphanHydraRecovery) -> some View {
+        let isWorking = model.orphanHydraActionsInProgress.contains(recovery.id)
+        return VStack(alignment: .leading, spacing: 6) {
+            if let checkpoint = recovery.checkpoint {
+                HydraGoalRecoveryView(
+                    checkpoint: checkpoint,
+                    onCancel: { Task { await model.cancelOrphanHydraGoal(checkpoint) } },
+                    onVerifyPublication: { operationID, requestURL in
+                        await model.reconcileOrphanHydraPublication(checkpoint, operationID: operationID, requestURL: requestURL)
+                    },
+                    onInspect: { await model.inspectOrphanHydraGoal(checkpoint) },
+                    onPreserve: { Task { await model.preserveOrphanHydraGoal(checkpoint) } },
+                    isWorking: isWorking
+                )
+                .id(checkpoint.id)
+            } else {
+                Text("Hydra journal \(recovery.id.uuidString)")
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+            }
+            if let status = recovery.status {
+                Text(status).font(.caption).foregroundStyle(.secondary)
+            }
+            if recovery.checkpoint == nil {
+                if isWorking {
+                    ProgressView("Reading Hydra journal").controlSize(.small)
+                } else {
+                    Button("Refresh checkpoint") { Task { await model.refreshOrphanHydraGoal(recovery.id) } }
+                        .controlSize(.small)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @discardableResult

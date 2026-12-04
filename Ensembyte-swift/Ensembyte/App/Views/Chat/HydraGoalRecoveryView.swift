@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Reads a persisted Hydra checkpoint and receives lead-owned action closures.
+ * [INPUT]: Reads a persisted Hydra checkpoint and receives chat or orphan recovery actions.
  * [OUTPUT]: Shows checkpoint state and requests read-only verification of a publication.
- * [POS]: Presents recovery in the chat without executing tasks or modifying checkpoint state.
+ * [POS]: Shares checkpoint inspection between the chat and app-wide recovery.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 
@@ -10,13 +10,16 @@ import SwiftUI
 
 struct HydraGoalRecoveryView: View {
     let checkpoint: HydraGoalCheckpoint
-    let onResume: () -> Void
+    var onResume: (() -> Void)? = nil
     let onCancel: () -> Void
     var onPause: (() -> Void)? = nil
     var onRetry: ((String) -> Void)? = nil
     var onAbandonInterruptedTask: ((String, UUID) -> Void)? = nil
     var onAbandonPublication: ((UUID) -> Void)? = nil
     var onVerifyPublication: (@MainActor (UUID, URL?) async -> Bool)? = nil
+    var onInspect: (@MainActor () async -> Bool)? = nil
+    var onPreserve: (() -> Void)? = nil
+    var isWorking = false
 
     @State private var isInspecting = false
     @State private var isConfirmingCancel = false
@@ -40,7 +43,11 @@ struct HydraGoalRecoveryView: View {
             Button("Cancel goal", role: .destructive, action: onCancel)
             Button("Keep goal", role: .cancel) {}
         } message: {
-            Text("Pending work will stop. Existing worktrees remain available for inspection.")
+            if onPreserve != nil {
+                Text("Pending work will stop. Worktrees, editor drafts, and unresolved operations will be kept.")
+            } else {
+                Text("Pending work will stop. Existing worktrees remain available for inspection.")
+            }
         }
     }
 
@@ -65,7 +72,7 @@ struct HydraGoalRecoveryView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
             if checkpoint.requiresRecovery {
-                Text("Review interrupted operations before resuming.")
+                Text(onPreserve == nil ? "Review interrupted operations before resuming." : "Review interrupted operations in the checkpoint.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -75,8 +82,17 @@ struct HydraGoalRecoveryView: View {
 
     private var actions: some View {
         HStack(spacing: 8) {
-            Button("Inspect checkpoint") { isInspecting.toggle() }
-            if checkpoint.isPaused || checkpoint.requiresRecovery {
+            Button("Inspect checkpoint") {
+                if let onInspect {
+                    Task { isInspecting = await onInspect() }
+                } else {
+                    isInspecting.toggle()
+                }
+            }
+            if let onPreserve {
+                Button("Preserve work", action: onPreserve)
+            }
+            if let onResume, checkpoint.isPaused || checkpoint.requiresRecovery {
                 Button("Resume", action: onResume)
                     .disabled(checkpoint.requiresRecovery || checkpoint.isCancelled
                               || (checkpoint.isTerminal && !checkpoint.isComplete))
@@ -86,9 +102,11 @@ struct HydraGoalRecoveryView: View {
             if !checkpoint.isCancelled && !checkpoint.isTerminal {
                 Button("Cancel goal") { isConfirmingCancel = true }
             }
+            if isWorking { ProgressView().controlSize(.small).accessibilityLabel("Reading Hydra journal") }
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
+        .disabled(isWorking)
     }
 
     private var details: some View {
@@ -104,7 +122,8 @@ struct HydraGoalRecoveryView: View {
                     taskDetails(task)
                 }
                 ForEach(checkpoint.publications.filter {
-                    $0.outcome == .recoveryRequired || $0.outcome == .abandoned || $0.outcome == .closedWithoutMerge
+                    onPreserve != nil || $0.outcome == .recoveryRequired || $0.outcome == .abandoned
+                        || $0.outcome == .closedWithoutMerge
                 }, id: \.operation.id) { publication in
                     Divider()
                     HydraPublicationRecoveryRow(publication: publication, onAbandon: onAbandonPublication,
@@ -122,7 +141,13 @@ struct HydraGoalRecoveryView: View {
             Text(task.delegation.task).font(.subheadline.weight(.semibold))
             Text(task.retainsLandingFence ? "Worktree landing remains blocked" : status(task.state))
                 .font(.caption).foregroundStyle(.secondary)
-            if let path = task.attempts.last?.binding.worktreePath {
+            if onPreserve != nil {
+                ForEach(task.attempts, id: \.id) { attempt in
+                    if let path = attempt.binding.worktreePath {
+                        Text(path).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+            } else if let path = task.attempts.last?.binding.worktreePath {
                 Text(path).font(.caption.monospaced()).textSelection(.enabled)
             }
             if task.retainsLandingFence, let destination = task.attempts.last?.binding.landingDestination {
@@ -182,7 +207,7 @@ private struct HydraPublicationRecoveryRow: View {
                 Text("The request closed without a merge. Hydra keeps this work blocked from automatic publication.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else if let onVerify {
+            } else if let onVerify, publication.outcome == .recoveryRequired || publication.outcome == .abandoned {
                 if publication.remote != nil, publication.sourceBranch != nil, publication.targetBranch != nil {
                     if publication.requestURL == nil {
                         TextField("Pull or merge request URL", text: $request)
@@ -221,7 +246,8 @@ private struct HydraPublicationRecoveryRow: View {
         switch publication.outcome {
         case .abandoned: "Publication blocked"
         case .closedWithoutMerge: "Request closed without merging"
-        default: "Publication needs review"
+        case .finished(let commit): commit == nil ? "Publication ended without a recorded merge" : "Merge verified"
+        case .inProgress, .recoveryRequired: "Publication needs review"
         }
     }
 
