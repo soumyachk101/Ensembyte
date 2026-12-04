@@ -1,0 +1,30 @@
+# Models/
+> L2 | Parent: ../../../../AGENTS.md
+
+- AntiSlopPolicy.swift defines output style guidance for provider prompts.
+- Browser.swift validates browser addresses and routes links to the browser panel.
+- ContinuationCheckpoint.swift records account-bound waits, claims, and authorized handoff drafts.
+- FileChangeSummary.swift counts file changes for turn summaries.
+- GitHub.swift defines GitHub resource, authentication, and redacted error models.
+- Hydra.swift defines Hydra configuration, head records, delegation briefs, and prompt admission.
+- HydraCookbook.swift defines provider and model recipes for Hydra pairs.
+- HydraDelegationStream.swift decodes legacy delegation entries as they arrive.
+- HydraGoalCheckpoint.swift records goal definitions, owned operations, outcomes, and retained effect fences.
+- HydraTaskScheduler.swift validates dependencies and reserves capacity for live attempts.
+- Library.swift defines persistent projects, threads, and library metadata.
+- MCP.swift defines MCP transport, catalog, and connection models.
+- MCPCatalog.swift declares supported MCP server catalog entries.
+- MCPCustom.swift validates user-configured MCP servers.
+- MergeRequestLink.swift parses forge merge request links.
+- Provider.swift defines provider identities, runtime modes, models, and commands.
+- ProviderAccount.swift defines provider accounts and opaque principal identity.
+- ProviderSettings.swift defines the settings interface shared by provider clients.
+- Requests.swift defines tool approvals and interactive questions.
+- Shortcuts.swift defines key chords and application shortcut configuration.
+- TestReport.swift parses test reports for the thread timeline.
+- ThreadContinuation.swift defines the context carried into a continuation.
+- Timeline.swift defines conversation rows, turn records, and persisted thread heads.
+- TokenSpend.swift records provider-reported token usage.
+- Voice.swift defines voice roles, phases, captions, and speaker activity.
+
+[PROTOCOL]: Update this header on change, then check AGENTS.md

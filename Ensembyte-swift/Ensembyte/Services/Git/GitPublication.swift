@@ -1,12 +1,161 @@
 /**
- * [INPUT]: Uses Git, Shell, and forge metadata to bind a publish to its destination and commit.
- * [OUTPUT]: Validates and publishes a leased branch, then lands the verified merge request.
+ * [INPUT]: Uses Git worktree identity, Shell, and forge metadata to bind Git writes.
+ * [OUTPUT]: Validates a landing target and rechecks caller authorization before remote writes.
  * [POS]: Keeps Hydra's remote write contracts in the Git service.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import Darwin
 import Foundation
 
+struct GitLandingTarget: Sendable {
+    struct Rejected: LocalizedError {
+        var errorDescription: String? { "The recorded Git checkout or branch changed, or another Git operation is underway." }
+    }
+
+    private struct DirectoryIdentity: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    private struct ReferenceStamp: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+    }
+
+    private let worktreeRoot: URL
+    private let gitDirectory: URL
+    private let worktreeIdentity: DirectoryIdentity
+    private let gitIdentity: DirectoryIdentity
+    private let commonDirectory: URL
+    private let referenceStamp: ReferenceStamp?
+    let reference: String
+    let head: String
+
+    fileprivate init(worktreeRoot: URL, gitDirectory: URL, commonDirectory: URL, head: String) throws {
+        self.worktreeRoot = worktreeRoot
+        self.gitDirectory = gitDirectory
+        worktreeIdentity = try Self.directoryIdentity(worktreeRoot)
+        gitIdentity = try Self.directoryIdentity(gitDirectory)
+        self.commonDirectory = commonDirectory
+        reference = try Self.headReference(in: gitDirectory)
+        self.head = head
+        referenceStamp = try Self.stamp(of: reference, in: commonDirectory)
+        try validate()
+    }
+
+    var arguments: [String] { ["--git-dir=\(gitDirectory.path)", "--work-tree=\(worktreeRoot.path)"] }
+    var identity: String { "\(worktreeIdentity.device):\(worktreeIdentity.inode):\(gitIdentity.device):\(gitIdentity.inode)" }
+
+    func validate() throws {
+        guard try Self.directoryIdentity(worktreeRoot) == worktreeIdentity,
+              try Self.directoryIdentity(gitDirectory) == gitIdentity,
+              try Self.headReference(in: gitDirectory) == reference,
+              try Self.stamp(of: reference, in: commonDirectory) == referenceStamp else { throw Rejected() }
+        let markers = ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
+                       "sequencer", "HEAD.lock", "index.lock"]
+        for marker in markers {
+            var info = stat()
+            guard lstat(gitDirectory.appendingPathComponent(marker).path, &info) != 0, errno == ENOENT else {
+                throw Rejected()
+            }
+        }
+    }
+
+    private static func stamp(of reference: String, in commonDirectory: URL) throws -> ReferenceStamp? {
+        guard reference.hasPrefix("refs/heads/") else { return nil }
+        let components = reference.split(separator: "/", omittingEmptySubsequences: false)
+        guard components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { throw Rejected() }
+        let loose = commonDirectory.appendingPathComponent(reference)
+        if let stamp = try stamp(of: loose) { return stamp }
+        guard let packed = try stamp(of: commonDirectory.appendingPathComponent("packed-refs")) else { throw Rejected() }
+        return packed
+    }
+
+    private static func stamp(of url: URL) throws -> ReferenceStamp? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw Rejected()
+        }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw Rejected() }
+        return .init(device: info.st_dev, inode: info.st_ino, size: info.st_size,
+                     changedSeconds: info.st_ctimespec.tv_sec, changedNanoseconds: info.st_ctimespec.tv_nsec)
+    }
+
+    private static func directoryIdentity(_ url: URL) throws -> DirectoryIdentity {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else { throw Rejected() }
+        return .init(device: info.st_dev, inode: info.st_ino)
+    }
+
+    private static func headReference(in directory: URL) throws -> String {
+        let descriptor = Darwin.open(directory.appendingPathComponent("HEAD").path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw Rejected() }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              let bytes = try handle.read(upToCount: 1_025), bytes.count <= 1_024,
+              let content = String(data: bytes, encoding: .utf8), !content.contains("\0") else { throw Rejected() }
+        let head = content.trimmingCharacters(in: .newlines)
+        if head.hasPrefix("ref: refs/heads/"), !head.contains(where: \.isNewline) {
+            return String(head.dropFirst("ref: ".count))
+        }
+        guard [40, 64].contains(head.utf8.count),
+              head.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw Rejected() }
+        return "detached:" + head
+    }
+}
+
 extension Git {
+    func hydraLandingTarget() async throws -> GitLandingTarget {
+        let head = try await commitHash()
+        let locations = try await output(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"])
+            .split(separator: "\n", omittingEmptySubsequences: true)
+        guard locations.count == 3, locations.allSatisfy({ $0.hasPrefix("/") }) else { throw GitLandingTarget.Rejected() }
+        let target = try GitLandingTarget(
+            worktreeRoot: URL(fileURLWithPath: String(locations[0])).resolvingSymlinksInPath(),
+            gitDirectory: URL(fileURLWithPath: String(locations[1])).resolvingSymlinksInPath(),
+            commonDirectory: URL(fileURLWithPath: String(locations[2])).resolvingSymlinksInPath(),
+            head: head
+        )
+        guard try await commitHash() == head else { throw GitLandingTarget.Rejected() }
+        try target.validate()
+        return target
+    }
+
+    func expectedHydraLandingTree(from before: String, patch: String, target: GitLandingTarget) async throws -> String {
+        let index = FileManager.default.temporaryDirectory.appendingPathComponent("ensembyte-landing-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: index) }
+        let environment = ["GIT_INDEX_FILE": index.path]
+        try target.validate()
+        try Self.check(await run(target.arguments + ["read-tree", before], environment: environment, lane: .checkpoint))
+        let patchBytes = Data(patch.utf8)
+        let direct = try await run(target.arguments + ["apply", "--cached", "--binary", "--whitespace=nowarn", "-"],
+                                   environment: environment, input: patchBytes, lane: .checkpoint)
+        if !direct.succeeded {
+            try Self.check(await run(target.arguments + ["read-tree", before], environment: environment, lane: .checkpoint))
+            let merged = try await run(target.arguments + ["apply", "--cached", "--3way", "--binary", "--whitespace=nowarn", "-"],
+                                       environment: environment, input: patchBytes, lane: .checkpoint)
+            guard merged.succeeded else { throw GitLandingTarget.Rejected() }
+        }
+        let tree = try await run(target.arguments + ["write-tree"], environment: environment, lane: .checkpoint)
+        try Self.check(tree)
+        try target.validate()
+        return tree.trimmedOutput
+    }
+
+    func hydraLandingResult(expected: String, target: GitLandingTarget) async throws -> String {
+        try target.validate()
+        let after = try await captureTree()
+        try target.validate()
+        guard after == expected else { throw GitLandingTarget.Rejected() }
+        return after
+    }
+
     /// Uses one concrete destination for a leased push, even if origin is edited later.
     func verifiedOrigin() async throws -> String {
         let fetchURLs = try await output(["remote", "get-url", "--all", "origin"])
@@ -40,8 +189,16 @@ extension Git {
         return nil
     }
 
+    func requireHydraPublicationHead(_ branch: String, commit: String, origin: String) async throws {
+        guard try await verifiedOrigin() == origin,
+              try await remoteBranchHead(branch, at: origin) == commit else { throw GitError.staleRemoteBranch }
+    }
+
     /// Publishes the prepared commit with an explicit lease. A nil expectation requires a new ref.
-    func pushBranch(_ name: String, commit: String, expectingRemoteHead: String?, origin: String? = nil) async throws {
+    func pushBranch(_ name: String, commit: String, expectingRemoteHead: String?, origin: String? = nil,
+                    authorizeEffect: @Sendable () async -> Bool = { true },
+                    didLaunchEffect: @escaping @Sendable () -> Void = {},
+                    launchGate: HydraPublicationLaunchGate? = nil) async throws {
         let destination = try await verifiedOrigin()
         if let origin, origin != destination { throw GitError.ambiguousOrigin }
         guard try await remoteDefaultBranch(at: destination) != name else { throw GitError.protectedPush }
@@ -49,8 +206,10 @@ extension Git {
         let observed = try await remoteBranchHead(name, at: destination)
         if observed == commit { return }
         guard observed == expectingRemoteHead else { throw GitError.staleRemoteBranch }
+        guard await authorizeEffect(), !Task.isCancelled else { throw CancellationError() }
         let lease = "--force-with-lease=\(ref):\(expectingRemoteHead ?? "")"
-        try Self.check(await run(["push", lease, "--", destination, "\(commit):\(ref)"], timeout: 300))
+        try Self.check(await run(["push", lease, "--", destination, "\(commit):\(ref)"], timeout: 300,
+                                 didLaunch: didLaunchEffect, launchGate: launchGate))
     }
 
     /// Compare the staged index and the proposed files without modifying either.
@@ -85,6 +244,8 @@ extension Git {
     /// The exact request is checked before a write. The forge checks the same SHA when merging.
     func mergePullRequest(
         _ link: MergeRequestLink, origin: String, source: String, target: String, expectedHead: String,
+        authorizeEffect: @Sendable () async -> Bool = { true },
+        launchGate: HydraPublicationLaunchGate? = nil,
         runForge: ForgeCommand = { tool, args, directory, environment in
             try await Shell.run(tool: tool, args, in: directory, environment: environment, timeout: 300)
         }
@@ -93,6 +254,12 @@ extension Git {
               Self.matchesRepository(link, origin: origin),
               !Task.isCancelled else { throw GitError.unexpectedMergeTarget }
         let request = link.url.absoluteString
+        func write(_ tool: String, _ arguments: [String], environment: [String: String]?) async throws -> ShellResult {
+            guard let launchGate else { return try await runForge(tool, arguments, directory, environment) }
+            guard let executable = LoginEnvironment.which(tool) else { throw ShellError("\(tool) was not found on your PATH.") }
+            return try await Shell.run(executable, arguments, in: directory, environment: environment, timeout: 300,
+                                       launchGate: launchGate)
+        }
         switch link.forge {
         case .github:
             let environment = LoginEnvironment.gitHub
@@ -108,9 +275,9 @@ extension Git {
             }
             if details.state == "MERGED" { return }
             guard details.state == "OPEN" else { throw GitError.mergeNeedsManualReview }
-            try Task.checkCancellation()
-            let result = try await runForge(
-                "gh", ["pr", "merge", request, "--merge", "--match-head-commit", expectedHead], directory, environment
+            guard await authorizeEffect(), !Task.isCancelled else { throw CancellationError() }
+            let result = try await write(
+                "gh", ["pr", "merge", request, "--merge", "--match-head-commit", expectedHead], environment: environment
             )
             try Self.check(result)
         case .gitlab:
@@ -123,10 +290,10 @@ extension Git {
             }
             if details.state == "merged" { return }
             guard details.state == "opened" else { throw GitError.mergeNeedsManualReview }
-            try Task.checkCancellation()
-            let result = try await runForge(
+            guard await authorizeEffect(), !Task.isCancelled else { throw CancellationError() }
+            let result = try await write(
                 "glab", ["mr", "merge", request, "--yes", "--squash", "--auto-merge=false", "--sha", expectedHead],
-                directory, nil
+                environment: nil
             )
             try Self.check(result)
         case .gitea:

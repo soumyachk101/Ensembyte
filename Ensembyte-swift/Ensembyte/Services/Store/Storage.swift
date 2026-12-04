@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses local storage paths, LibraryStore, timeline values, attachment metadata, and Darwin file locks.
- * [OUTPUT]: Exposes library recovery, per-turn documents, attachment storage, and atomic continuation transitions.
+ * [OUTPUT]: Exposes library recovery, per-turn documents, attachment storage, and record locks for atomic transitions.
  * [POS]: Coordinates persistence for App without reading application state.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -755,8 +755,12 @@ final class DiskWriter: Sendable {
     }
 
     private func withThreadLock<Value>(_ id: UUID, _ operation: () throws -> Value) throws -> Value {
-        try FileManager.default.createDirectory(at: threadDirectory, withIntermediateDirectories: true)
-        let directory = Darwin.open(threadDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        try Self.withRecordLock(id, in: threadDirectory, operation)
+    }
+
+    static func withRecordLock<Value>(_ id: UUID, in root: URL, _ operation: () throws -> Value) throws -> Value {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let directory = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard directory >= 0 else { throw lockError() }
         defer { Darwin.close(directory) }
 
@@ -786,7 +790,7 @@ final class DiskWriter: Sendable {
         return try operation()
     }
 
-    private func lockError() -> POSIXError {
+    private static func lockError() -> POSIXError {
         POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 

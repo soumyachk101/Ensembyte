@@ -5,6 +5,7 @@
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
+import Synchronization
 import XCTest
 
 @testable import Ensembyte
@@ -48,6 +49,105 @@ final class GitSafetyTests: XCTestCase {
     }
   }
 
+  func testLandingRejectsBranchChangedInTheSameWorktree() async throws {
+    try await withWorktree { _, worktree in
+      let git = Git(worktree.path)
+      let file = worktree.appending(path: "tracked.txt")
+      let target = try await git.hydraLandingTarget()
+      try Data("candidate".utf8).write(to: file)
+      let patch = try await git.output(["diff", "--binary"])
+      try await checked(git, ["restore", "--", "tracked.txt"])
+      try await checked(git, ["switch", "-c", "replacement"])
+
+      do {
+        _ = try await git.apply(patch, landingTarget: target)
+        XCTFail("A patch must stay bound to its recorded branch.")
+      } catch is GitLandingTarget.Rejected {
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "original")
+      }
+    }
+  }
+
+  func testLandingRejectsGitOperationStartedAfterTargetCapture() async throws {
+    try await withWorktree { _, worktree in
+      let git = Git(worktree.path)
+      let file = worktree.appending(path: "tracked.txt")
+      let target = try await git.hydraLandingTarget()
+      try Data("candidate".utf8).write(to: file)
+      let patch = try await git.output(["diff", "--binary"])
+      try await checked(git, ["restore", "--", "tracked.txt"])
+      let mergeHead = try await git.output(["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"])
+      let head = try await git.commitHash()
+      try Data(head.utf8).write(to: URL(fileURLWithPath: mergeHead.trimmingCharacters(in: .newlines)))
+
+      do {
+        _ = try await git.apply(patch, landingTarget: target)
+        XCTFail("A Git operation started after the claim must prevent apply.")
+      } catch is GitLandingTarget.Rejected {
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "original")
+      }
+    }
+  }
+
+  func testLandingRejectsBranchTipMovedWithoutChangingItsName() async throws {
+    try await withWorktree { _, worktree in
+      let git = Git(worktree.path)
+      let file = worktree.appending(path: "tracked.txt")
+      let target = try await git.hydraLandingTarget()
+      try Data("candidate".utf8).write(to: file)
+      let patch = try await git.output(["diff", "--binary"])
+      try await checked(git, ["restore", "--", "tracked.txt"])
+      try await checked(git, ["commit", "--allow-empty", "-m", "Branch moved"])
+      do {
+        _ = try await git.apply(patch, landingTarget: target)
+        XCTFail("The landing must reject a new HEAD even on the same branch.")
+      } catch is GitLandingTarget.Rejected {
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "original")
+      }
+    }
+  }
+
+  func testLandingIdentityDistinguishesReplacementAtTheSamePathAndBranch() async throws {
+    try await withWorktree { git, worktree in
+      let target = try await Git(worktree.path).hydraLandingTarget()
+      let old = worktree.deletingLastPathComponent().appending(path: "moved-worktree")
+      try await checked(git, ["worktree", "move", worktree.path, old.path])
+      try await checked(Git(old.path), ["switch", "--detach"])
+      try await checked(git, ["worktree", "add", worktree.path, "fixture-worktree"])
+      let replacement = try await Git(worktree.path).hydraLandingTarget()
+
+      XCTAssertEqual(target.reference, replacement.reference)
+      XCTAssertNotEqual(target.identity, replacement.identity)
+    }
+  }
+
+  func testLandingEvidenceRejectsUnrelatedDestinationChanges() async throws {
+    try await withWorktree { _, worktree in
+      let git = Git(worktree.path)
+      let target = try await git.hydraLandingTarget()
+      let before = try await git.captureTree()
+      let file = worktree.appending(path: "tracked.txt")
+      try Data("candidate".utf8).write(to: file)
+      let patch = try await git.output(["diff", "--binary"])
+      let expected = try await git.expectedHydraLandingTree(from: before, patch: patch, target: target)
+      let observed = try await git.hydraLandingResult(expected: expected, target: target)
+      let tree = try await git.captureTree()
+      XCTAssertEqual(observed, tree)
+
+      try Data("unrelated".utf8).write(to: worktree.appending(path: "other.txt"))
+      do {
+        _ = try await git.hydraLandingResult(expected: expected, target: target)
+        XCTFail("Unrelated checkout changes must not become landing evidence.")
+      } catch is GitLandingTarget.Rejected {}
+      try FileManager.default.removeItem(at: worktree.appending(path: "other.txt"))
+      try Data("candidate plus a concurrent edit".utf8).write(to: file)
+      do {
+        _ = try await git.hydraLandingResult(expected: expected, target: target)
+        XCTFail("A concurrent change to the same path must not become landing evidence.")
+      } catch is GitLandingTarget.Rejected {}
+    }
+  }
+
   func testExactRemoteLeasePreservesConcurrentBranchUpdate() async throws {
     try await withWorktree { git, worktree in
       let origin = Git(worktree.deletingLastPathComponent().appending(path: "origin.git").path)
@@ -66,6 +166,64 @@ final class GitSafetyTests: XCTestCase {
       } catch {
         let actual = try await origin.commitHash(of: "refs/heads/fixture-worktree")
         XCTAssertEqual(actual, moved)
+      }
+    }
+  }
+
+  func testOpeningRequestRequiresThePublishedBranchToRetainItsCandidate() async throws {
+    try await withWorktree { git, worktree in
+      let location = worktree.deletingLastPathComponent().appending(path: "origin.git").path
+      try await checked(git, ["init", "--bare", "--initial-branch=main", location])
+      try await checked(git, ["remote", "add", "origin", location])
+      try await checked(git, ["push", "origin", "main", "fixture-worktree"])
+      let head = try await git.commitHash()
+      try await git.requireHydraPublicationHead("fixture-worktree", commit: head, origin: location)
+      let moved = Git(worktree.path)
+      try await checked(moved, ["commit", "--allow-empty", "-m", "Changed published head"])
+      try await checked(moved, ["push", "origin", "fixture-worktree"])
+      do {
+        try await git.requireHydraPublicationHead("fixture-worktree", commit: head, origin: location)
+        XCTFail("Request creation must stop if its published head changed.")
+      } catch GitError.staleRemoteBranch {}
+    }
+  }
+
+  func testRevokedPushAuthorizationNeverStartsTheRemoteWrite() async throws {
+    try await withWorktree { git, worktree in
+      let location = worktree.deletingLastPathComponent().appending(path: "origin.git").path
+      try await checked(git, ["init", "--bare", "--initial-branch=main", location])
+      try await checked(git, ["remote", "add", "origin", location])
+      try await checked(git, ["push", "origin", "main"])
+      let head = try await git.commitHash()
+      let started = Mutex(false)
+      do {
+        try await git.pushBranch("fixture-worktree", commit: head, expectingRemoteHead: nil,
+                                 authorizeEffect: { false }, didLaunchEffect: { started.withLock { $0 = true } })
+        XCTFail("The remote process must not start after authorization was revoked.")
+      } catch is CancellationError {
+        XCTAssertFalse(started.withLock { $0 })
+        let remote = try await git.remoteBranchHead("fixture-worktree", at: location)
+        XCTAssertNil(remote)
+      }
+    }
+  }
+
+  func testPushGateRejectsRevocationAtTheProcessBoundary() async throws {
+    try await withWorktree { git, worktree in
+      let location = worktree.deletingLastPathComponent().appending(path: "origin.git").path
+      try await checked(git, ["init", "--bare", "--initial-branch=main", location])
+      try await checked(git, ["remote", "add", "origin", location])
+      try await checked(git, ["push", "origin", "main"])
+      let head = try await git.commitHash()
+      let gate = HydraPublicationLaunchGate()
+      do {
+        try await git.pushBranch("fixture-worktree", commit: head, expectingRemoteHead: nil,
+                                 authorizeEffect: { gate.revoke(); return true }, launchGate: gate)
+        XCTFail("Earlier authorization must not let a revoked remote process start.")
+      } catch is CancellationError {
+        XCTAssertFalse(gate.hasLaunched)
+        let remote = try await git.remoteBranchHead("fixture-worktree", at: location)
+        XCTAssertNil(remote)
       }
     }
   }
@@ -140,6 +298,31 @@ final class GitSafetyTests: XCTestCase {
       } catch {
         let commands = await forge.commands
         XCTAssertEqual(commands.count, 1)
+      }
+    }
+  }
+
+  func testGitHubMergeRechecksAuthorizationAfterReadingExactRequest() async throws {
+    try await withWorktree { git, _ in
+      let remote = "https://github.com/fixture-org/fixture-repo.git"
+      try await checked(git, ["remote", "add", "origin", remote])
+      let link = try XCTUnwrap(
+        MergeRequestLink(url: URL(string: "https://github.com/fixture-org/fixture-repo/pull/7")!))
+      let forge = FixtureForge(head: "fixture-authorized-head")
+      do {
+        try await git.mergePullRequest(
+          link, origin: remote, source: "fixture-worktree", target: "main",
+          expectedHead: "fixture-authorized-head",
+          authorizeEffect: { false },
+          runForge: { tool, args, directory, environment in
+            try await forge.run(tool, args, directory, environment)
+          }
+        )
+        XCTFail("The forge must not receive a merge after the operation loses authorization.")
+      } catch is CancellationError {
+        let commands = await forge.commands
+        XCTAssertEqual(commands.count, 1)
+        XCTAssertEqual(commands.first?.prefix(2), ["pr", "view"])
       }
     }
   }

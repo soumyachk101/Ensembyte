@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Reads preferences from UserDefaults through the CaptureRun suite when active.
- * [OUTPUT]: Provides observable app preferences, including Hydra graph capacity.
+ * [OUTPUT]: Provides observable preferences and revokes registered Hydra publication launches on opt-out.
  * [POS]: Stores app-wide preferences for settings views and runtime consumers.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -213,7 +213,8 @@ final class AppSettings {
 
     static let modelListLimit = 15
 
-    @ObservationIgnored private let defaults = CaptureRun.defaults ?? .standard
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var hydraPublicationGates: [ObjectIdentifier: HydraPublicationLaunchGate] = [:]
 
     /// The provider last chosen in a composer's model picker (or by a Hydra pair): what a
     /// new thread starts on when there is no thread to follow. Not a setting of its own
@@ -664,7 +665,23 @@ final class AppSettings {
     /// Once the lead has finished and every head is back, the team's work goes out as a
     /// merge request and lands, and the checkout is brought up to date. Off unless asked.
     var hydraAutoMerge: Bool {
-        didSet { defaults.set(hydraAutoMerge, forKey: Key.hydraAutoMerge) }
+        didSet {
+            if !hydraAutoMerge {
+                for gate in hydraPublicationGates.values { gate.revoke() }
+                hydraPublicationGates.removeAll()
+            }
+            defaults.set(hydraAutoMerge, forKey: Key.hydraAutoMerge)
+        }
+    }
+
+    func registerHydraPublication(_ gate: HydraPublicationLaunchGate) -> Bool {
+        guard hydraAutoMerge else { return false }
+        hydraPublicationGates[ObjectIdentifier(gate)] = gate
+        return true
+    }
+
+    func unregisterHydraPublication(_ gate: HydraPublicationLaunchGate) {
+        hydraPublicationGates.removeValue(forKey: ObjectIdentifier(gate))
     }
 
     /// The lead gives every head's landed work a quick audit before it finishes, reading
@@ -798,8 +815,8 @@ final class AppSettings {
         didSet { store(hydraPairs, forKey: Key.hydraPairs) }
     }
 
-    init() {
-        let defaults = CaptureRun.defaults ?? .standard
+    init(defaults: UserDefaults = CaptureRun.defaults ?? .standard) {
+        self.defaults = defaults
         defaultProvider = ProviderKind(rawValue: defaults.string(forKey: Key.defaultProvider) ?? "") ?? .codex
         defaultRuntimeMode = RuntimeMode(rawValue: defaults.string(forKey: Key.runtimeMode) ?? "") ?? .fullAccess
         defaultWorkspaceMode = WorkspaceMode(rawValue: defaults.string(forKey: Key.workspaceMode) ?? "") ?? .local
@@ -836,7 +853,7 @@ final class AppSettings {
             lastProjectID = nil
         }
         projectsEnabled = defaults.object(forKey: Key.projectsEnabled) as? Bool ?? true
-        projectActivationOverrides = Self.load([String: Bool].self, forKey: Key.projectActivationOverrides) ?? [:]
+        projectActivationOverrides = Self.load([String: Bool].self, forKey: Key.projectActivationOverrides, defaults: defaults) ?? [:]
         // Read from the Keychain later (see `loadKeychainInBackground`), not before the first frame.
         deepseekAPIKeyInput = ""
         metaAPIKeyInput = ""
@@ -848,8 +865,8 @@ final class AppSettings {
         lastModels = defaults.dictionary(forKey: Key.models) as? [String: String] ?? [:]
         lastEfforts = defaults.dictionary(forKey: Key.efforts) as? [String: String] ?? [:]
         lastHydraPairID = defaults.string(forKey: Key.lastHydraPair).flatMap(UUID.init(uuidString:))
-        modelList = Self.load([ModelPin].self, forKey: Key.modelList) ?? []
-        modelPreferences = Self.load([String: ModelPreference].self, forKey: Key.modelPreferences) ?? [:]
+        modelList = Self.load([ModelPin].self, forKey: Key.modelList, defaults: defaults) ?? []
+        modelPreferences = Self.load([String: ModelPreference].self, forKey: Key.modelPreferences, defaults: defaults) ?? [:]
         hydraEnabled = defaults.object(forKey: Key.hydraEnabled) as? Bool ?? true
         hydraDefaultEnabled = defaults.object(forKey: Key.hydraDefaultEnabled) as? Bool ?? true
         hasSeenTour = defaults.object(forKey: Key.hasSeenTour) as? Bool ?? false
@@ -898,7 +915,7 @@ final class AppSettings {
         usagePanelHeight = defaults.object(forKey: Key.usagePanelHeight).flatMap { $0 as? Double }.map { CGFloat($0) }
         browserSectionWidth = defaults.object(forKey: Key.browserSectionWidth).flatMap { $0 as? Double }.map { CGFloat($0) } ?? 440
         ideSectionWidth = defaults.object(forKey: Key.ideSectionWidth).flatMap { $0 as? Double }.map { CGFloat($0) } ?? 440
-        hydraPairs = Self.load([Lenient<HydraPair>].self, forKey: Key.hydraPairs)?.compactMap(\.value) ?? []
+        hydraPairs = Self.load([Lenient<HydraPair>].self, forKey: Key.hydraPairs, defaults: defaults)?.compactMap(\.value) ?? []
     }
 
     // MARK: - Hydra pairs
@@ -977,8 +994,8 @@ final class AppSettings {
         if let data = try? JSONEncoder().encode(value) { defaults.set(data, forKey: key) }
     }
 
-    private static func load<Value: Decodable>(_ type: Value.Type, forKey key: String) -> Value? {
-        guard let data = (CaptureRun.defaults ?? .standard).data(forKey: key) else { return nil }
+    private static func load<Value: Decodable>(_ type: Value.Type, forKey key: String, defaults: UserDefaults) -> Value? {
+        guard let data = defaults.data(forKey: key) else { return nil }
         return try? JSONDecoder().decode(type, from: data)
     }
 
