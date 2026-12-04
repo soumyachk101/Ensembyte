@@ -286,6 +286,14 @@ the wheel-input markers. Main-actor operation samples time grouping, viewport
 mounting, and loading earlier rows. Each report includes sample counts and
 the number of observations dropped at the recording limit.
 
+On the Apple M5 benchmark host, indexing the displayed anchors reduced
+viewport-mounting p95 from 4.074 ms to 0.035 ms with 10,000 messages and
+eight mock streams in paired one-launch profiles. The five-launch qualification
+then measured 0.041 ms for that operation. In the same workload the visible
+complete capture-frame interval p95 was 33.45 ms, with 57 of 300 wheel
+inputs matched to presented frames. The [performance comparison](https://github.com/soumyachk101/Ensembyte/pull/102)
+records the other workloads and the 24-metric mock-provider regression check.
+
 ### Native runtime comparisons
 
 To gate regressions, run and export two full native profiles in separate
