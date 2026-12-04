@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Reads the live Hydra runtime, committed journals, and the app's workspace selection.
+ * [INPUT]: Reads the live Hydra runtime, committed journals, and AppModel orphan recovery state.
  * [OUTPUT]: Presents a paged goal picker, task dependencies, evidence, and authorized goal actions.
- * [POS]: Extends agent activity with the same durable state and recovery actions used in chat.
+ * [POS]: Routes live controls through the lead runtime and orphan controls through AppModel's scoped recovery actions.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import SwiftUI
@@ -107,14 +107,21 @@ private struct HydraMissionGoalView: View {
     }
 
     var body: some View {
-        let runtime = model.existingRuntime(for: leadID)
+        let thread = model.thread(leadID)
+        let runtime = lead == nil ? nil : model.existingRuntime(for: leadID)
+        let liveCheckpoint = runtime?.persistedHydraGoal
+        let recovery = HydraMissionControlSnapshot.canOfferOrphanRecovery(for: thread)
+            ? model.orphanHydraRecoveries.first { $0.id == leadID } : nil
         Group {
             if let failure = runtime?.hydraGoalJournalFailure ?? failure {
                 Label(failure, systemImage: "exclamationmark.triangle").font(.caption)
             }
-            if let checkpoint = runtime?.persistedHydraGoal ?? diskCheckpoint {
+            if let checkpoint = liveCheckpoint ?? diskCheckpoint {
                 let snapshot = HydraMissionControlSnapshot(checkpoint: checkpoint)
-                goal(snapshot, controlsAvailable: lead != nil && runtime?.hydraGoalJournalFailure == nil && failure == nil)
+                let orphanCheckpoint = snapshot.orphanRecoveryCheckpoint(lead: thread, current: recovery?.checkpoint)
+                let controlsAvailable = liveCheckpoint != nil && runtime?.hydraGoalJournalFailure == nil && failure == nil
+                goal(snapshot, controlsAvailable: controlsAvailable, recovery: recovery,
+                     orphanCheckpoint: failure == nil && !isLoading ? orphanCheckpoint : nil)
                     .id(checkpoint.id)
                     .confirmationDialog("Cancel this Hydra goal?", isPresented: $isConfirmingCancel) {
                         Button("Cancel goal", role: .destructive) { perform(.cancel, for: checkpoint) }
@@ -132,7 +139,10 @@ private struct HydraMissionGoalView: View {
         .task(id: refresh) { await loadCheckpoint() }
     }
 
-    private func goal(_ snapshot: HydraMissionControlSnapshot, controlsAvailable: Bool) -> some View {
+    private func goal(
+        _ snapshot: HydraMissionControlSnapshot, controlsAvailable: Bool,
+        recovery: AppModel.OrphanHydraRecovery?, orphanCheckpoint: HydraGoalCheckpoint?
+    ) -> some View {
         let checkpoint = snapshot.checkpoint
         return VStack(alignment: .leading, spacing: 10) {
             Text(checkpoint.objective)
@@ -167,9 +177,8 @@ private struct HydraMissionGoalView: View {
             }
             .controlSize(.small)
             .disabled(isWorking)
-            if lead == nil && checkpoint.requiresRecovery {
-                Text("Open Hydra recovery in the workspace banner to inspect or preserve this goal.")
-                    .font(.caption).foregroundStyle(.secondary)
+            if let recovery {
+                orphanRecovery(recovery, checkpoint: orphanCheckpoint)
             }
             Text("Task dependencies").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
             LazyVStack(alignment: .leading, spacing: 8) {
@@ -182,6 +191,65 @@ private struct HydraMissionGoalView: View {
             }
             evidence(checkpoint)
         }
+    }
+
+    @ViewBuilder
+    private func orphanRecovery(_ recovery: AppModel.OrphanHydraRecovery, checkpoint: HydraGoalCheckpoint?) -> some View {
+        let isRecovering = model.orphanHydraActionsInProgress.contains(recovery.id)
+        if let checkpoint {
+            HydraGoalRecoveryView(
+                checkpoint: checkpoint,
+                onCancel: {
+                    Task {
+                        guard canActOnOrphan(checkpoint) else { return }
+                        if await model.cancelOrphanHydraGoal(checkpoint) { await loadCheckpoint() }
+                    }
+                },
+                onVerifyPublication: { operationID, requestURL in
+                    guard canActOnOrphan(checkpoint) else { return false }
+                    let verified = await model.reconcileOrphanHydraPublication(
+                        checkpoint, operationID: operationID, requestURL: requestURL
+                    )
+                    if verified { await loadCheckpoint() }
+                    return verified
+                },
+                onInspect: {
+                    guard canActOnOrphan(checkpoint) else { return false }
+                    return await model.inspectOrphanHydraGoal(checkpoint)
+                },
+                onPreserve: {
+                    Task {
+                        guard canActOnOrphan(checkpoint) else { return }
+                        await model.preserveOrphanHydraGoal(checkpoint)
+                    }
+                },
+                isWorking: isRecovering
+            )
+            .id(checkpoint.revision)
+        } else if isRecovering {
+            ProgressView("Reading Hydra journal").controlSize(.small)
+        } else if !isLoading {
+            Button("Refresh checkpoint") {
+                Task {
+                    await model.refreshOrphanHydraGoal(recovery.id)
+                    await loadCheckpoint()
+                }
+            }
+            .controlSize(.small)
+        }
+        if let status = recovery.status {
+            Text(status).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func canActOnOrphan(_ checkpoint: HydraGoalCheckpoint) -> Bool {
+        guard HydraMissionControlSnapshot.canOfferOrphanRecovery(for: model.thread(leadID)),
+              let current = model.orphanHydraRecoveries.first(where: { $0.id == leadID })?.checkpoint,
+              current == checkpoint else {
+            model.showToast("The Hydra checkpoint changed. Refresh it before continuing.")
+            return false
+        }
+        return true
     }
 
     @ViewBuilder
@@ -252,9 +320,9 @@ private struct HydraMissionGoalView: View {
     }
 
     private func perform(_ action: Action, for checkpoint: HydraGoalCheckpoint) {
-        guard !isWorking, lead != nil, checkpoint.leadThreadID == leadID else { return }
+        guard !isWorking, lead != nil, checkpoint.leadThreadID == leadID,
+              let runtime = model.existingRuntime(for: leadID), runtime.persistedHydraGoal != nil else { return }
         isWorking = true
-        let runtime = model.runtime(for: leadID)
         Task { @MainActor in
             defer { isWorking = false }
             let changed: Bool

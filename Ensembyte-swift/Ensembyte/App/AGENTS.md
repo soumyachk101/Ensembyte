@@ -19,7 +19,7 @@
 - Browser/ owns the in-app browser state and presentation.
 - Captures/ supplies app capture modes and fixtures.
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
-- Views/ presents workspace features and their actions. Chat/HydraMissionControlView.swift reads goal journals and routes authorized controls through the lead runtime. Chat/HydraMissionControlSnapshot.swift projects dependencies and bounds the visible journal picker.
+- Views/ presents workspace features and their actions. Chat/HydraMissionControlView.swift routes live controls through the lead runtime and orphan recovery through AppModel. Chat/HydraMissionControlSnapshot.swift projects dependencies, pages the journal picker, and matches displayed checkpoints against current orphan recovery.
 - Window/ coordinates native windows and window-owned state.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

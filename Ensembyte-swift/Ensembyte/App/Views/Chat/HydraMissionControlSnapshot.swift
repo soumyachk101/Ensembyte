@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Reads a verified Hydra goal checkpoint from the runtime or journal.
- * [OUTPUT]: Derives DAG row states and pages the lead journal picker.
+ * [INPUT]: Reads Hydra checkpoints from the runtime, journal, and AppModel orphan recovery.
+ * [OUTPUT]: Derives DAG row states, pages the journal picker, and matches orphan recovery checkpoints.
  * [POS]: Adapts stored state for Mission Control without launching or mutating work.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -54,6 +54,15 @@ struct HydraMissionControlSnapshot {
         canCancel = !checkpoint.isCancelled && !isTerminal
         canRetry = !checkpoint.isCancelled && !requiresRecovery
             && !checkpoint.tasks.contains { $0.state == .active }
+    }
+
+    static func canOfferOrphanRecovery(for lead: ChatThread?) -> Bool {
+        lead?.isArchived != true && lead?.isHelper != false
+    }
+
+    func orphanRecoveryCheckpoint(lead: ChatThread?, current: HydraGoalCheckpoint?) -> HydraGoalCheckpoint? {
+        guard Self.canOfferOrphanRecovery(for: lead), let current, current == checkpoint else { return nil }
+        return current
     }
 
     static func prioritizedLeadIDs(_ ids: [UUID], current: UUID?) -> [UUID] {

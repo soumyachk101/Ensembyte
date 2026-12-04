@@ -21,7 +21,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - HydraVerificationSettingsTests.swift checks that project-scoped verification requires approval and supports persistent revocation.
 - HydraGoalEffectsTests.swift checks restart worktree preservation, project-scoped recovery fences, and exact forge publication evidence.
 - HydraGoalInterruptionIntegrationTests.swift checks restart recovery across local effects. Startup fixtures cover orphaned journals, competing ownership, missing worktrees, and preserved edits and drafts.
-- HydraMissionControlTests.swift checks dependency status at the task limit, restart recovery, cancellation, and bounded journal paging.
+- HydraMissionControlTests.swift checks dependency status at the task limit, restart recovery, cancellation, bounded journal paging, and orphan action fences for checkpoint revisions and lead ownership.
 - HydraProcessRestartTests.swift forces interruption in isolated Debug app children and checks durable restart reconciliation across dispatch, dirty worktree, and publication boundaries.
 - HydraPublicationVerificationIntegrationTests.swift checks that publication denies target movement and concurrent edits to candidate paths.
 - HydraGoalCheckpointTests.swift tests durable task ownership, bounded retries, restart recovery, and publication evidence with a conflicting launch flag.

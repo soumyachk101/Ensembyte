@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses synthetic goal graphs and a disposable Hydra journal.
- * [OUTPUT]: Checks Mission Control status projection, bounded paging, and restart state.
- * [POS]: Verifies that dashboard labels follow durable state and never infer resource measurements.
+ * [OUTPUT]: Checks Mission Control status projection, bounded paging, and orphan action selection.
+ * [POS]: Verifies that dashboard labels and recovery controls follow the current durable checkpoint.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -88,6 +88,67 @@ final class HydraMissionControlTests: XCTestCase {
         let accepted = await runtime.cancelHydraGoal(expectedGoalID: goal.id)
         XCTAssertTrue(accepted)
         XCTAssertTrue(runtime.persistedHydraGoal?.isCancelled == true)
+    }
+
+    func testMatchingOrphanCheckpointRoutesThroughAppModel() async throws {
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let store = HydraGoalStore(root: workspace.directory)
+        let original = try makeGoal(taskCount: 2)
+        let saved = try await store.compareAndWrite(original, replacing: nil)
+        XCTAssertTrue(saved)
+        var paused = original
+        XCTAssertTrue(paused.pause())
+        let savedPause = try await store.compareAndWrite(paused, replacing: original)
+        XCTAssertTrue(savedPause)
+
+        let model = AppModel(hydraGoalStore: store)
+        _ = await model.reconcileHydraStartup()
+        let current = try XCTUnwrap(model.orphanHydraRecoveries.first?.checkpoint)
+        let displayed = try await store.load(leadThreadID: original.leadThreadID)
+        let snapshot = HydraMissionControlSnapshot(checkpoint: try XCTUnwrap(displayed))
+        let actionable = try XCTUnwrap(snapshot.orphanRecoveryCheckpoint(
+            lead: model.thread(original.leadThreadID), current: current
+        ))
+        XCTAssertEqual(actionable, current)
+
+        let cancelled = await model.cancelOrphanHydraGoal(actionable)
+        XCTAssertTrue(cancelled)
+        let updated = try XCTUnwrap(model.orphanHydraRecoveries.first?.checkpoint)
+        XCTAssertTrue(updated.isCancelled)
+        XCTAssertNil(snapshot.orphanRecoveryCheckpoint(lead: nil, current: updated))
+        XCTAssertNil(model.existingRuntime(for: original.leadThreadID))
+    }
+
+    func testArchivedOrReplacementLeadSuppressesOrphanActions() throws {
+        let goal = try makeGoal(taskCount: 1)
+        let snapshot = HydraMissionControlSnapshot(checkpoint: goal)
+        var lead = ChatThread(projectID: UUID(), provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        lead.id = goal.leadThreadID
+        lead.isArchived = true
+        XCTAssertNil(snapshot.orphanRecoveryCheckpoint(lead: lead, current: goal))
+        lead.isArchived = false
+        XCTAssertNil(snapshot.orphanRecoveryCheckpoint(lead: lead, current: goal))
+
+        lead.parentThreadID = UUID()
+        XCTAssertEqual(snapshot.orphanRecoveryCheckpoint(lead: lead, current: goal), goal)
+        lead.isArchived = true
+        XCTAssertNil(snapshot.orphanRecoveryCheckpoint(lead: lead, current: goal))
+    }
+
+    func testStaleAndDiskOnlyCheckpointsOfferNoOrphanControls() throws {
+        let displayed = try makeGoal(taskCount: 1)
+        let snapshot = HydraMissionControlSnapshot(checkpoint: displayed)
+        var newer = displayed
+        XCTAssertTrue(newer.pause())
+        XCTAssertNil(snapshot.orphanRecoveryCheckpoint(lead: nil, current: newer))
+
+        let replacement = try HydraGoalCheckpoint(
+            id: UUID(), leadThreadID: displayed.leadThreadID, sourceTurnID: displayed.sourceTurnID,
+            objective: displayed.objective, tasks: displayed.tasks, limits: displayed.limits, createdAt: date
+        )
+        XCTAssertNil(snapshot.orphanRecoveryCheckpoint(lead: nil, current: replacement))
+        XCTAssertNil(snapshot.orphanRecoveryCheckpoint(lead: nil, current: nil))
     }
 
     func testJournalPagingKeepsEveryLeadReachableAndPrefersCurrentChat() {
