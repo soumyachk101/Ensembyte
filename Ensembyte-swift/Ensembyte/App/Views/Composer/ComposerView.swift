@@ -105,12 +105,7 @@ private struct TabSlot: View {
                         stats: stats,
                         anchor: { diffPopover.setAnchor($0) }
                     ) {
-                        runtime.clearDiffFocus()
-                        runtime.diffAnchor = nil
-                        if runtime.diffSelection != nil { runtime.diffSelection = nil }
-                        // Set last so a redundant write never restarts the diff load
-                        // or steals the presentation.
-                        if !runtime.isDiffVisible { runtime.isDiffVisible = true }
+                        runtime.showThreadDiff()
                     }
                     .transition(.softAppear)
                 }

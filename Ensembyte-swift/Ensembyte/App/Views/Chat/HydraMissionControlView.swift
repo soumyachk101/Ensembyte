@@ -108,27 +108,28 @@ private struct HydraMissionGoalView: View {
 
     var body: some View {
         let runtime = model.existingRuntime(for: leadID)
-        if let failure = runtime?.hydraGoalJournalFailure ?? failure {
-            Label(failure, systemImage: "exclamationmark.triangle").font(.caption)
+        Group {
+            if let failure = runtime?.hydraGoalJournalFailure ?? failure {
+                Label(failure, systemImage: "exclamationmark.triangle").font(.caption)
+            }
+            if let checkpoint = runtime?.persistedHydraGoal ?? diskCheckpoint {
+                let snapshot = HydraMissionControlSnapshot(checkpoint: checkpoint)
+                goal(snapshot, controlsAvailable: lead != nil && runtime?.hydraGoalJournalFailure == nil && failure == nil)
+                    .id(checkpoint.id)
+                    .confirmationDialog("Cancel this Hydra goal?", isPresented: $isConfirmingCancel) {
+                        Button("Cancel goal", role: .destructive) { perform(.cancel, for: checkpoint) }
+                        Button("Keep goal", role: .cancel) {}
+                    } message: {
+                        Text("Pending work will stop. Existing worktrees remain available for inspection.")
+                    }
+            } else if isLoading {
+                ProgressView("Reading checkpoint").controlSize(.small)
+            } else if failure == nil {
+                Text("The checkpoint is unavailable. Refresh goals to update the list.")
+                    .font(.caption)
+            }
         }
-        if let checkpoint = runtime?.persistedHydraGoal ?? diskCheckpoint {
-            let snapshot = HydraMissionControlSnapshot(checkpoint: checkpoint)
-            goal(snapshot, controlsAvailable: lead != nil && runtime?.hydraGoalJournalFailure == nil && failure == nil)
-                .id(checkpoint.id)
-                .confirmationDialog("Cancel this Hydra goal?", isPresented: $isConfirmingCancel) {
-                    Button("Cancel goal", role: .destructive) { perform(.cancel, for: checkpoint) }
-                    Button("Keep goal", role: .cancel) {}
-                } message: {
-                    Text("Pending work will stop. Existing worktrees remain available for inspection.")
-                }
-        } else if isLoading {
-            ProgressView("Reading checkpoint").controlSize(.small)
-        } else if failure == nil {
-            Text("The checkpoint is unavailable. Refresh goals to update the list.")
-                .font(.caption)
-        }
-        Color.clear.frame(height: 0).accessibilityHidden(true)
-            .task(id: refresh) { await loadCheckpoint() }
+        .task(id: refresh) { await loadCheckpoint() }
     }
 
     private func goal(_ snapshot: HydraMissionControlSnapshot, controlsAvailable: Bool) -> some View {
@@ -224,16 +225,14 @@ private struct HydraMissionGoalView: View {
     private func navigateToLead() {
         guard lead != nil else { return }
         model.isHydraMissionControlPresented = false
+        WindowManager.shared.hideSettings()
         model.selectedThreadID = leadID
     }
 
     private func openChanges() {
         guard lead != nil else { return }
         navigateToLead()
-        let runtime = model.runtime(for: leadID)
-        runtime.diffSelection = nil
-        runtime.clearDiffFocus()
-        runtime.isDiffVisible = true
+        model.runtime(for: leadID).showThreadDiff()
     }
 
     private func loadCheckpoint() async {
@@ -324,6 +323,7 @@ private struct HydraMissionTaskView: View {
                head.parentThreadID == leadID, !head.isArchived {
                 Button("Open head chat") {
                     model.isHydraMissionControlPresented = false
+                    WindowManager.shared.hideSettings()
                     model.selectedThreadID = headID
                 }
             }

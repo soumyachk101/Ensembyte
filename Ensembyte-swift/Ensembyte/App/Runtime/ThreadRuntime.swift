@@ -481,6 +481,13 @@ final class ThreadRuntime {
         diffFocusRevision += 1
     }
 
+    func showThreadDiff() {
+        clearDiffFocus()
+        diffAnchor = nil
+        if diffSelection != nil { diffSelection = nil }
+        if !isDiffVisible { isDiffVisible = true }
+    }
+
     /// The changes tab, the toolbar button, ⌘D and the palette: they show the whole
     /// selection, so any file a tapped tool row focused is dropped first and the
     /// popover opens at the top of the list rather than on some earlier row's file.
