@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses AppKit lifecycle events, the window model, editor recovery, and MCP approval requests.
- * [OUTPUT]: Coordinates launch, continuation after wake, editor recovery at quit, notifications, MCP confirmation, and Debug host metrics.
+ * [INPUT]: Uses AppKit lifecycle events, the window model, editor recovery, MCP approval requests, and Debug benchmark requests.
+ * [OUTPUT]: Coordinates launch, continuation after wake, editor recovery at quit, notifications, MCP confirmation, and Debug host fixtures.
  * [POS]: Connects operating-system events to interactive services and isolates the XCTest host.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -15,6 +15,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationDidFinishLaunching(_ notification: Notification) {
         if EnsembyteApp.isUnitTestHost {
             #if DEBUG
+            if HydraProcessRestartFixture.runIfRequested() { return }
+            if let request = ProcessInfo.processInfo.environment[PersistenceRestartBenchmark.environmentKey] {
+                Task { await PersistenceRestartBenchmark.run(request) }
+                return
+            }
             Self.recordBenchmarkHostIfRequested()
             #endif
             return

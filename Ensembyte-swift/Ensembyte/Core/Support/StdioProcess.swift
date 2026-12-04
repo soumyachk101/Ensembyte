@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Darwin child processes, StdioFramer, and provider JSON values.
- * [OUTPUT]: Provides bounded bidirectional transport and deterministic framed protocol errors.
+ * [OUTPUT]: Provides bounded transport, framed protocol errors, and read-only process fingerprint comparison.
  * [POS]: Owns the subprocess and stream shared by local provider adapters.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -247,11 +247,34 @@ final class StdioProcess: @unchecked Sendable {
         writeQueue.async { try? handle.close() }
     }
 
-    private struct ProcessIdentity: Sendable {
+    nonisolated struct Fingerprint: Codable, Hashable, Sendable {
         let pid: pid_t
-        let parent: pid_t
         let seconds: UInt64
         let microseconds: UInt64
+    }
+
+    enum FingerprintStatus: Equatable {
+        case notRecorded, unavailable, different, matches
+    }
+
+    var fingerprint: Fingerprint? {
+        guard process.isRunning else { return nil }
+        return Self.identity(process.processIdentifier)?.fingerprint
+    }
+
+    static func inspect(_ saved: Fingerprint?) -> FingerprintStatus {
+        inspect(saved) { identity($0)?.fingerprint }
+    }
+
+    static func inspect(_ saved: Fingerprint?, lookup: (pid_t) -> Fingerprint?) -> FingerprintStatus {
+        guard let saved else { return .notRecorded }
+        guard saved.pid > 0, let current = lookup(saved.pid) else { return .unavailable }
+        return saved == current ? .matches : .different
+    }
+
+    private struct ProcessIdentity: Sendable {
+        let fingerprint: Fingerprint
+        let parent: pid_t
     }
 
     private static func identity(_ pid: pid_t) -> ProcessIdentity? {
@@ -259,7 +282,8 @@ final class StdioProcess: @unchecked Sendable {
         var info = proc_bsdinfo()
         let size = MemoryLayout<proc_bsdinfo>.size
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(size)) == Int32(size) else { return nil }
-        return ProcessIdentity(pid: pid, parent: pid_t(info.pbi_ppid), seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
+        let fingerprint = Fingerprint(pid: pid, seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
+        return ProcessIdentity(fingerprint: fingerprint, parent: pid_t(info.pbi_ppid))
     }
 
     private static func processTree(_ root: pid_t) -> [ProcessIdentity] {
@@ -284,9 +308,9 @@ final class StdioProcess: @unchecked Sendable {
 
     private static func signal(_ tree: [ProcessIdentity], _ signal: Int32) {
         for member in tree {
-            guard let current = identity(member.pid), current.seconds == member.seconds,
-                  current.microseconds == member.microseconds else { continue }
-            kill(member.pid, signal)
+            let fingerprint = member.fingerprint
+            guard identity(fingerprint.pid)?.fingerprint == fingerprint else { continue }
+            kill(fingerprint.pid, signal)
         }
     }
 

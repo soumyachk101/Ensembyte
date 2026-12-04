@@ -201,13 +201,13 @@ metric with median and nearest-rank p95. Set the test result beside its
 | Stream and layout | Times native buffer append/drain, incremental Markdown parsing and SwiftUI offscreen fitting size in the app host. Measures how long a main queue block waits during that combined workload. Interactive frame rate requires a displayed-window profile. |
 | Provider cancellation | Measures the production subprocess stop and wait after a synthetic child acknowledges readiness. The fixture uses no provider account. |
 | Transcript load and salvage | Times warmed reads and partial recovery of disposable 1,000- and 10,000-message histories through the production turn reader. |
+| Persistence restart | One isolated child saves the synthetic library and a 1,000- or 10,000-message transcript. A second child reopens the same profile and validates its identity and transcript. The sample measures spawn to validated readiness. Filesystem caches can remain warm. |
 | Versioned library reopen and recovery | Times reopening a synthetic 1,000-thread library after an injected write interruption before rename. A second metric covers detection of a truncated primary, explicit backup restoration, and a fresh store reopen. Setup and simulated failure writes run outside the timed interval. |
 
 Use `--storage-benchmark` for the transcript load and salvage subset. The
 native host figures describe the measured boundaries. Production startup
 targets, idle background services, input-to-WindowServer presentation,
-display frame rate, and end-to-end process restart require a separate
-interactive profile.
+display frame rate, and end-to-end recovery with normal app services require a separate interactive profile.
 
 To gate regressions, run and export two full native profiles in separate
 result directories on the same quiet Mac. Choose the allowed p95 increase
@@ -218,7 +218,7 @@ python3 scripts/compare_swift_native_benchmarks.py --baseline "$baseline_results
 ```
 
 The gate compares the toolchain and platform recorded in both verification
-files and requires all 20 metrics with matching units and 20 samples each.
+files and requires the original 20 metrics with matching units and 20 samples each. Add `--require-persistence-restart` to require both restart metrics in both profiles.
 It emits JSON with both revisions, working-tree state and per-metric p95
 results. A threshold breach returns a failing exit status. Use fresh, clean
 checkouts for evidence tied to a commit. This gate runs on demand.
