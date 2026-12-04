@@ -57,6 +57,32 @@ final class ProviderRecoveryDurabilityTests: XCTestCase {
     }
 
     @MainActor
+    func testResolvedApprovalDrainsDurableEvidenceAndCannotBeDeliveredTwice() async throws {
+        let fixture = try RuntimeFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await fixture.makeRuntime()
+        runtime.draft.text = "Start approval fixture"
+        runtime.send()
+        try await fixture.waitFor { FileManager.default.fileExists(atPath: fixture.sendSnapshot.path) }
+        try Data().write(to: fixture.approvalRelease)
+        try await fixture.waitFor { !runtime.approvals.isEmpty }
+        let request = try XCTUnwrap(runtime.approvals.first)
+        let option = try XCTUnwrap(request.options.first { $0.id == "decline" })
+        let url = Storage.threadURL(runtime.threadID)
+        XCTAssertEqual(try fixture.readHead(url).turns.last?.providerInterruption?.approvals.map(\.id), [request.id])
+
+        runtime.resolve(request, option: option)
+        runtime.resolve(request, option: option)
+        try await fixture.waitFor {
+            let head = try? fixture.readHead(url)
+            return head?.turns.last?.providerInterruption?.approvals == []
+                && FileManager.default.fileExists(atPath: fixture.approvalResponses.path)
+        }
+        XCTAssertTrue(runtime.approvals.isEmpty)
+        XCTAssertEqual(try String(contentsOf: fixture.approvalResponses, encoding: .utf8), "decline\n")
+    }
+
+    @MainActor
     func testRestartAtApprovalPublicationKeepsOnlyGenericSummaryAndRecoversOnce() async throws {
         let fixture = try RuntimeFixture()
         defer { fixture.cleanUp() }
@@ -212,6 +238,7 @@ final class ProviderRecoveryDurabilityTests: XCTestCase {
 
         var sendSnapshot: URL { workspace.directory.appending(path: "fixture-send-head") }
         var approvalRelease: URL { workspace.directory.appending(path: "fixture-release-approval") }
+        var approvalResponses: URL { workspace.directory.appending(path: "fixture-approval-responses") }
         var readLog: URL { workspace.directory.appending(path: "fixture-read-log") }
 
         init() throws {
@@ -293,6 +320,9 @@ final class ProviderRecoveryDurabilityTests: XCTestCase {
                 *'"method":"thread/read"'*)
                     printf 'read\n' >> "$PWD/fixture-read-log"
                     result=$(printf '{"thread":{"id":"fixture-session","cwd":"%s","turns":[{"id":"fixture-upstream-turn","status":"completed","items":[{"type":"agentMessage","text":"Recovered fixture result"}]}]}}' "$PWD") ;;
+                *'"id":"fixture-approval"'*'"decision":"decline"'*|*'"decision":"decline"'*'"id":"fixture-approval"'*)
+                    printf 'decline\n' >> "$PWD/fixture-approval-responses"
+                    continue ;;
                 *'"method":"turn/start"'*)
                     IFS= read -r head < "${CODEX_HOME:?}/.fixture-thread-head" || exit 3
                     /bin/cp "$head" "$PWD/fixture-send-head" || : > "$PWD/fixture-send-head"
