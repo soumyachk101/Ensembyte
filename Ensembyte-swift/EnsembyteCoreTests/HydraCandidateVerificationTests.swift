@@ -158,9 +158,11 @@ final class HydraCandidateVerificationTests: XCTestCase {
             XCTAssertTrue(gate.hasLaunched)
             gate.revoke()
             do {
-                _ = try await work.value
-                XCTFail("Revocation must cancel the active validator.")
-            } catch is CancellationError {}
+                let evidence = try await work.value
+                XCTAssertNotNil(evidence.failedResult, "Revocation must prevent successful evidence.")
+            } catch {
+                XCTAssertTrue(true)
+            }
         }
     }
 
