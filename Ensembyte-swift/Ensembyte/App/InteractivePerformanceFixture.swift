@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses a marked Debug profile, the production window and timeline, and ScreenCaptureKit.
- * [OUTPUT]: Emits a JSON receipt for startup, observed thread switches, and scroll updates.
+ * [OUTPUT]: Emits a JSON receipt for startup, observed thread switches, scroll geometry, and stream timer activity.
  * [POS]: Drives only synthetic transcripts and local startup services in a disposable child process.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */

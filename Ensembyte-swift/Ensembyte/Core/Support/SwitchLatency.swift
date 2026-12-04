@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses run-loop events, monotonic benchmark timestamps, and signpost logging.
- * [OUTPUT]: Records development switch diagnostics and correlates Debug compositor samples.
+ * [OUTPUT]: Records development switch diagnostics and correlates Debug compositor samples and separates layout changes from stable scroll displacement.
  * [POS]: Keeps selection work and observed frame timing distinct.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
