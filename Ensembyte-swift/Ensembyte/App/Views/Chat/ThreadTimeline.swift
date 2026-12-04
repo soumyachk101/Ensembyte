@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses runtime transcript entries, window and scroll state, and Debug benchmark hooks.
- * [OUTPUT]: Renders the active transcript and reports observed scroll geometry to the fixture.
+ * [OUTPUT]: Renders the active transcript and reports scroll geometry and operation timing to the Debug fixture.
  * [POS]: Owns timeline grouping, row mounting, and viewport behavior.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -113,6 +113,20 @@ struct ThreadTimeline: View, Equatable {
     /// state write.
     private var blockCache: TimelineBlockCache { TimelineBlockCache.cache(for: runtime.threadID) }
 
+    private func groupedTimeline(_ entries: [TimelineEntry], pills: HeadPills) -> [DisplayBlock] {
+        #if DEBUG
+        let fixture = InteractivePerformanceFixture.active
+        let started = fixture?.beginTimelineOperation(thread: runtime.threadID)
+        defer { fixture?.finishTimelineOperation(.grouping, started: started) }
+        #endif
+        return blockCache.blocks(
+            for: entries,
+            showReasoning: model.settings.showReasoning, isRunning: runtime.isRunning,
+            hydraMergeID: runtime.isHydraMerging ? (runtime.hydraMergeNoteID ?? "hydra-merging") : nil,
+            pills: pills, version: runtime.timelineEntriesVersion
+        )
+    }
+
     var body: some View {
         let entries = runtime.entries
         // Nothing here reads an entry's content: the cache keys on identities and kinds,
@@ -136,12 +150,7 @@ struct ThreadTimeline: View, Equatable {
         // so the row comes and goes with the list.
         let waiting: [DisplayBlock] = !runtime.isRunning && !runtime.isHydraMerging && !runtime.backgroundTasks.isEmpty
             ? [.backgroundTasks(runtime.backgroundTasks)] : []
-        let groupedBlocks = blockCache.blocks(
-            for: entries,
-            showReasoning: model.settings.showReasoning, isRunning: runtime.isRunning,
-            hydraMergeID: runtime.isHydraMerging ? (runtime.hydraMergeNoteID ?? "hydra-merging") : nil,
-            pills: pills, version: runtime.timelineEntriesVersion
-        )
+        let groupedBlocks = groupedTimeline(entries, pills: pills)
         let blocks = waiting.isEmpty ? groupedBlocks : groupedBlocks + waiting
         // Every head the chat ever sent out, not only those still in the panel: a head that
         // finished and left for the sidebar is still named in the prose above, and keeps its
@@ -375,6 +384,11 @@ struct ThreadTimeline: View, Equatable {
     /// stays held while they land above the viewport, so what the reader is looking at
     /// does not move.
     private func loadEarlier(in blocks: [DisplayBlock], to count: Int? = nil) {
+        #if DEBUG
+        let fixture = InteractivePerformanceFixture.active
+        let started = fixture?.beginTimelineOperation(thread: runtime.threadID)
+        defer { fixture?.finishTimelineOperation(.loadEarlier, started: started) }
+        #endif
         guard !historyLoadPending else { return }
         let start = windowStartIndex(in: blocks)
         // `count` is how many of the newest blocks to keep; with no count, one more page
@@ -1081,6 +1095,11 @@ struct ThreadTimeline: View, Equatable {
     /// makes that stale. A block that has never been measured has no height to stand in
     /// for, so it is built once it comes near, and nothing past it is placed until it has.
     private func updateMountedWindow(in blocks: [DisplayBlock], offset: CGFloat, height: CGFloat) {
+        #if DEBUG
+        let fixture = InteractivePerformanceFixture.active
+        let started = fixture?.beginTimelineOperation(thread: runtime.threadID)
+        defer { fixture?.finishTimelineOperation(.mountWindow, started: started) }
+        #endif
         guard height > 0, !blocks.isEmpty else { return }
         let start = windowStartIndex(in: blocks)
         guard start < blocks.count else { return }

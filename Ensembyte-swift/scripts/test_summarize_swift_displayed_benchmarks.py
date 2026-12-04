@@ -60,6 +60,23 @@ class DisplayedBenchmarkSummaryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "negative"):
             summarize([result])
 
+    def test_reports_timeline_operation_costs_and_recording_limits(self):
+        result = receipt()
+        result["receipt"]["scrollTimelineOperations"] = {
+            "grouping": {"seconds": [0.000125, 0.00025], "dropped": 1},
+            "mountWindow": {"seconds": [0.002], "dropped": 0},
+            "loadEarlier": {"seconds": [], "dropped": 0},
+        }
+        report = summarize([result])["messages-1000-workers-1"]["scrollTimelineOperations"]
+        self.assertEqual(report["grouping"]["p95"], 0.00025)
+        self.assertEqual(report["grouping"]["count"], 2)
+        self.assertEqual(report["grouping"]["dropped"], 1)
+        self.assertIsNone(report["loadEarlier"]["p95"])
+        self.assertNotIn("scrollTimelineOperations", summarize([receipt()])["messages-1000-workers-1"])
+        result["receipt"]["scrollTimelineOperations"]["loadEarlier"]["dropped"] = -1
+        with self.assertRaisesRegex(ValueError, "drop count"):
+            summarize([result])
+
     def test_marks_an_empty_timing_distribution(self):
         result = receipt()
         result["receipt"]["samples"][1] = {"kind": "threadSwitch", "startedAt": 2, "missingReason": "timeout"}

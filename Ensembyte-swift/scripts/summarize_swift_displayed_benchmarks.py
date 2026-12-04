@@ -72,6 +72,25 @@ def summarize_workload(group, workers):
             key: sum(probe[key] for probe in probes)
             for key in ("timersArmed", "timerWakesWhileScrolling", "timerWakesBeforeCurrentDeadline", "rowsDrained")
         }
+    operations = [row["scrollTimelineOperations"] for row in receipts if "scrollTimelineOperations" in row]
+    if operations:
+        keys = ("grouping", "mountWindow", "loadEarlier")
+        if any(not isinstance(operation, dict) or operation.keys() != set(keys) for operation in operations):
+            raise ValueError("unexpected scroll timeline operations")
+        result["scrollTimelineOperations"] = {}
+        for key in keys:
+            times, dropped = [], 0
+            for operation in operations:
+                measurement = operation[key]
+                if (not isinstance(measurement, dict) or type(measurement.get("dropped")) is not int
+                        or measurement["dropped"] < 0):
+                    raise ValueError("invalid timeline operation drop count")
+                seconds = measurement.get("seconds")
+                if not isinstance(seconds, list) or len(seconds) > 512:
+                    raise ValueError("invalid timeline operation samples")
+                times.extend(seconds)
+                dropped += measurement["dropped"]
+            result["scrollTimelineOperations"][key] = distribution(times) | {"dropped": dropped}
     for kind in ("firstFrame", "threadSwitch", "scroll"):
         matches = [sample for sample in samples if sample["kind"] == kind]
         latencies = []

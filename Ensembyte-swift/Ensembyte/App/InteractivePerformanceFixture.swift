@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses a marked Debug profile, the production window and timeline, and ScreenCaptureKit.
- * [OUTPUT]: Emits a JSON receipt for startup, observed thread switches, scroll geometry, and stream timer activity.
+ * [OUTPUT]: Emits startup, displayed input, stream timing, and scroll-time timeline operation receipts.
  * [POS]: Drives only synthetic transcripts and local startup services in a disposable child process.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -34,6 +34,7 @@ final class InteractivePerformanceFixture {
         let scrollFrameIntervals: [TimeInterval]
         let streamDeltasDuringScroll: [Int]
         let scrollStreamActivity: ScrollStreamActivity
+        let scrollTimelineOperations: [String: OperationSamples]
     }
 
     struct ScrollStreamActivity: Codable {
@@ -41,6 +42,15 @@ final class InteractivePerformanceFixture {
         fileprivate(set) var timerWakesWhileScrolling = 0
         fileprivate(set) var timerWakesBeforeCurrentDeadline = 0
         fileprivate(set) var rowsDrained = 0
+    }
+
+    enum TimelineOperation: String, CaseIterable {
+        case grouping, mountWindow, loadEarlier
+    }
+
+    struct OperationSamples: Codable {
+        fileprivate(set) var seconds: [TimeInterval] = []
+        fileprivate(set) var dropped = 0
     }
 
     private enum Failure: Error {
@@ -92,6 +102,9 @@ final class InteractivePerformanceFixture {
     private var visibleFrames = 0
     private var samplingScrollStreamActivity = false
     private var scrollStreamActivity = ScrollStreamActivity()
+    private var scrollTimelineOperations = Dictionary(uniqueKeysWithValues:
+        TimelineOperation.allCases.map { ($0.rawValue, OperationSamples()) }
+    )
 
     private init(profile: InteractiveBenchmarkProfile, model: AppModel, window: NSWindow) {
         self.profile = profile
@@ -273,7 +286,7 @@ final class InteractivePerformanceFixture {
                        visibleFrames: visibleFrames, idleCPUPercent: idle.idleCPUPercent,
                        idleResidentBytes: idle.idleResidentBytes, samples: samples,
                        scrollFrameIntervals: intervals, streamDeltasDuringScroll: streamDeltas,
-                       scrollStreamActivity: scrollStreamActivity)
+                       scrollStreamActivity: scrollStreamActivity, scrollTimelineOperations: scrollTimelineOperations)
     }
 
     private func measureSwitch() async throws {
@@ -386,6 +399,22 @@ final class InteractivePerformanceFixture {
     func streamDrained(thread: UUID, rows: Int) {
         guard samplingScrollStreamActivity, model.selectedThreadID == thread else { return }
         scrollStreamActivity.rowsDrained += rows
+    }
+
+    func beginTimelineOperation(thread: UUID) -> TimeInterval? {
+        guard samplingScrollStreamActivity, model.selectedThreadID == thread else { return nil }
+        return Self.now
+    }
+
+    func finishTimelineOperation(_ operation: TimelineOperation, started: TimeInterval?) {
+        guard let started else { return }
+        let elapsed = Self.now - started
+        let key = operation.rawValue
+        if scrollTimelineOperations[key, default: OperationSamples()].seconds.count < 512 {
+            scrollTimelineOperations[key, default: OperationSamples()].seconds.append(elapsed)
+        } else {
+            scrollTimelineOperations[key, default: OperationSamples()].dropped += 1
+        }
     }
 
     private func markTimelineCandidate(_ thread: UUID) {
