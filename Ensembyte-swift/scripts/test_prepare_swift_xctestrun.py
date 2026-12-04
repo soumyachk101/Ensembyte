@@ -81,6 +81,25 @@ class TestXCTestEnvironment(unittest.TestCase):
         for key in ("EnvironmentVariables", "TestingEnvironmentVariables"):
             self.assertEqual(isolated[key]["ENSEMBYTE_TEST_GIT_EXECUTABLE"], str(git))
 
+    def test_storage_benchmark_is_opt_in(self):
+        self.assertEqual(
+            self.prepare({"EnsembyteCoreTests": self.fixture_target()}, "--storage-benchmark").returncode,
+            0,
+        )
+        target = plistlib.loads(self.output.read_bytes())["EnsembyteCoreTests"]
+        self.check_target(target)
+        self.assertEqual(target["EnvironmentVariables"]["ENSEMBYTE_NATIVE_STORAGE_BENCHMARK"], "1")
+
+    def test_native_benchmark_selects_storage_and_runtime_metrics(self):
+        target = self.fixture_target()
+        target["TestingEnvironmentVariables"] = {}
+        result = self.prepare({"EnsembyteCoreTests": target}, "--native-benchmark")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        isolated = plistlib.loads(self.output.read_bytes())["EnsembyteCoreTests"]
+        for key in ("EnvironmentVariables", "TestingEnvironmentVariables"):
+            self.assertEqual(isolated[key]["ENSEMBYTE_NATIVE_STORAGE_BENCHMARK"], "1")
+            self.assertEqual(isolated[key]["ENSEMBYTE_NATIVE_BENCHMARK"], "1")
+
     def test_rejects_an_unusable_git_executable_before_creating_the_plan(self):
         git = self.root / "non-executable"
         git.write_bytes(b"fixture")

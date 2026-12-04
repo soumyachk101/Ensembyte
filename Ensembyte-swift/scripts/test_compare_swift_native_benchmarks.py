@@ -1,0 +1,112 @@
+"""[INPUT]: Synthetic XCTest exports and verification records.
+[OUTPUT]: Tests native benchmark comparison and input rejection.
+[POS]: Verifies the local comparison gate without running XCTest.
+[PROTOCOL]: Update this header on change, then check AGENTS.md
+"""
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from compare_swift_native_benchmarks import compare
+
+
+class NativeBenchmarkComparisonTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.baseline = root / "baseline"
+        self.candidate = root / "candidate"
+        self.write_profile(self.baseline, "a" * 40)
+        self.write_profile(self.candidate, "b" * 40)
+
+    def write_profile(self, root, sha):
+        attachments = root / "Attachments"
+        attachments.mkdir(parents=True)
+        (root / "Verification.txt").write_text(
+            f"{sha}\nWorking tree is clean\nXcode 27.2\nBuild version 27B52\n"
+            "Apple Swift version 6.4.2\nTarget: arm64-apple-macosx27.2.0\n"
+            "git version 2.54.0\nmacOS 27.2.1, SDK 27.2, architecture arm64\n",
+            encoding="utf-8",
+        )
+        self.write_metric(root, "host-start", "isolated-host-startup", "seconds")
+        self.write_metric(root, "idle-cpu", "isolated-host-idle-cpu", "percent-of-one-core")
+        self.write_metric(root, "idle-rss", "isolated-host-idle-resident", "bytes")
+        for name in (
+            "stream-buffer-drain", "incremental-markdown-parse", "markdown-offscreen-layout",
+            "main-queue-delay-during-stream-layout", "synthetic-provider-stop-to-exit",
+            "library-interrupted-write-reopen", "library-confirmed-backup-recovery",
+        ):
+            self.write_metric(root, name, name, "seconds")
+        for messages in (1000, 10000):
+            for state in ("reload", "resident"):
+                name = f"thread-selection-{state}-{messages}"
+                self.write_metric(root, name, name, "seconds")
+            for measurement in ("transcript read", "transcript salvage"):
+                (attachments / f"{measurement}-{messages}.json").write_text(
+                    json.dumps({"schemaVersion": 1, "measurement": measurement, "messages": messages,
+                                "elapsedSeconds": [1] * 20}),
+                    encoding="utf-8",
+                )
+        (attachments / "manifest.json").write_text("[]", encoding="utf-8")
+
+    def write_metric(self, root, file, measurement, unit, samples=None):
+        (root / "Attachments" / f"{file}.json").write_text(
+            json.dumps({"schemaVersion": 1, "measurement": measurement, "unit": unit,
+                        "samples": [1] * 20 if samples is None else samples}),
+            encoding="utf-8",
+        )
+
+    def test_compares_every_metric_across_revisions_at_nearest_rank_p95(self):
+        self.write_metric(self.candidate, "host-start", "isolated-host-startup", "seconds",
+                          [1] * 18 + [1.1, 99])
+        report = compare(self.baseline, self.candidate, 10)
+        self.assertTrue(report["passed"])
+        self.assertEqual(len(report["metrics"]), 18)
+        self.assertEqual(report["metrics"]["isolated-host-startup"]["candidate_p95"], 1.1)
+        self.assertEqual(report["baseline_revision"], "a" * 40)
+        self.assertEqual(report["candidate_revision"], "b" * 40)
+
+    def test_reports_a_regression_outside_the_explicit_tolerance(self):
+        self.write_metric(self.candidate, "host-start", "isolated-host-startup", "seconds", [2] * 20)
+        report = compare(self.baseline, self.candidate, 10)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["metrics"]["isolated-host-startup"]["passed"])
+
+    def test_rejects_missing_or_duplicate_metrics(self):
+        (self.candidate / "Attachments" / "host-start.json").unlink()
+        with self.assertRaisesRegex(ValueError, "missing metrics"):
+            compare(self.baseline, self.candidate, 10)
+        self.write_metric(self.candidate, "host-new", "isolated-host-startup", "seconds")
+        self.write_metric(self.candidate, "host-duplicate", "isolated-host-startup", "seconds")
+        with self.assertRaisesRegex(ValueError, "duplicate metric"):
+            compare(self.baseline, self.candidate, 10)
+
+    def test_requires_transcript_render_and_library_recovery_attachments(self):
+        for name in ("thread-selection-reload-10000", "library-confirmed-backup-recovery"):
+            with self.subTest(metric=name):
+                attachment = self.candidate / "Attachments" / f"{name}.json"
+                attachment.unlink()
+                with self.assertRaisesRegex(ValueError, f"missing metrics: {name}"):
+                    compare(self.baseline, self.candidate, 10)
+                self.write_metric(self.candidate, name, name, "seconds")
+
+    def test_rejects_a_mismatched_toolchain_unit_or_sample_count(self):
+        verification = self.candidate / "Verification.txt"
+        before = verification.read_text(encoding="utf-8")
+        verification.write_text(before.replace("Xcode 27.2", "Xcode 27.3"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "toolchain"):
+            compare(self.baseline, self.candidate, 10)
+        verification.write_text(before, encoding="utf-8")
+        self.write_metric(self.candidate, "host-start", "isolated-host-startup", "bytes")
+        with self.assertRaisesRegex(ValueError, "unit"):
+            compare(self.baseline, self.candidate, 10)
+        self.write_metric(self.candidate, "host-start", "isolated-host-startup", "seconds", [1])
+        with self.assertRaisesRegex(ValueError, "20 samples"):
+            compare(self.baseline, self.candidate, 10)
+
+
+if __name__ == "__main__":
+    unittest.main()

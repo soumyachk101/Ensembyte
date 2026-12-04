@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses enabled connection settings, Keychain values and the resolved server catalog.
- * [OUTPUT]: Registers guarded remote routes and publishes in-memory launch definitions.
+ * [OUTPUT]: Registers guarded remote routes and publishes in-memory launch definitions when services are enabled.
  * [POS]: Owns MCP connection settings and creates short-lived credentials for probes.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -25,7 +25,8 @@ final class MCPStore {
 
     @ObservationIgnored private var probes: [String: Task<Void, Never>] = [:]
 
-    init() {
+    init(startServices: Bool = true) {
+        guard startServices else { return }
         load()
         // Up before anything resolves a route to it: the probe, the hub and every launch
         // reach signed-in servers through the proxy.
