@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses HydraTaskScheduler reservations, head records, and the versioned Hydra goal store.
- * [OUTPUT]: Associates each live head with its attempt and serializes durable goal transitions.
+ * [OUTPUT]: Associates each live head with its attempt and serializes goal transitions and inspection under process ownership.
  * [POS]: Bridges the scheduler in Core and the runtime's provider and worktree lifecycle.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -38,6 +38,11 @@ final class HydraRuntimeGoalJournal {
         await serialized { await self.loadIfNeeded() }
     }
 
+    /// A scoped orphan action must compare the presented revision before any reconciliation write.
+    func loadForInspection() async -> Bool {
+        await serialized { await self.loadIfNeeded(reconcilingRestart: false) }
+    }
+
     func admit(_ goal: HydraGoalCheckpoint) async -> Bool {
         await serialized {
             guard await self.loadIfNeeded(), goal.leadThreadID == self.leadThreadID else { return false }
@@ -68,7 +73,7 @@ final class HydraRuntimeGoalJournal {
         return await task.value
     }
 
-    private func loadIfNeeded() async -> Bool {
+    private func loadIfNeeded(reconcilingRestart: Bool = true) async -> Bool {
         if ownership != nil, failure != nil { return false }
         guard !isLoaded else { return true }
         do {
@@ -79,7 +84,7 @@ final class HydraRuntimeGoalJournal {
             failure = nil
             if let saved = try await store.load(leadThreadID: leadThreadID) {
                 var next = saved
-                if next.reconcileAfterRestart(at: max(.now, saved.createdAt)) {
+                if reconcilingRestart, next.reconcileAfterRestart(at: max(.now, saved.createdAt)) {
                     guard await write(next, replacing: saved) else { return false }
                 } else {
                     snapshot = saved

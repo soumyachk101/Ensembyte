@@ -1,18 +1,25 @@
 /**
  * [INPUT]: Uses provider approval and question events, stream fragments and saved row positions.
- * [OUTPUT]: Tracks pending requests, continuation delivery, stream batches and transcript ordering.
+ * [OUTPUT]: Tracks live approval ownership, requests, continuation delivery, stream batches and transcript ordering.
  * [POS]: Keeps conversation state transitions independent of ThreadRuntime's view and provider side effects.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
 
 struct RuntimeRequests {
+    struct ApprovalOwner: Equatable {
+        let generation: Int
+        let turnID: UUID
+    }
+
     private(set) var approvals: [ApprovalRequest] = []
     private(set) var questions: [QuestionRequest] = []
+    private var approvalOwners: [String: ApprovalOwner] = [:]
 
-    mutating func publish(_ request: ApprovalRequest) {
+    mutating func publish(_ request: ApprovalRequest, owner: ApprovalOwner? = nil) {
         approvals.removeAll { $0.id == request.id }
         approvals.append(request)
+        approvalOwners[request.id] = owner
     }
 
     mutating func publish(_ request: QuestionRequest) {
@@ -20,13 +27,14 @@ struct RuntimeRequests {
         questions.append(request)
     }
 
-    mutating func consume(_ request: ApprovalRequest, option: ApprovalRequest.Option) -> Bool {
-        guard let index = approvals.firstIndex(where: {
+    mutating func consume(_ request: ApprovalRequest, option: ApprovalRequest.Option, owner: ApprovalOwner? = nil) -> Bool {
+        guard approvalOwners[request.id] == owner, let index = approvals.firstIndex(where: {
             $0.id == request.id && $0.kind == request.kind && $0.title == request.title
                 && $0.detail == request.detail && $0.reason == request.reason
                 && $0.toolItemID == request.toolItemID && $0.options == request.options
         }), approvals[index].options.contains(option) else { return false }
         approvals.remove(at: index)
+        approvalOwners[request.id] = nil
         return true
     }
 
@@ -38,11 +46,13 @@ struct RuntimeRequests {
 
     mutating func remove(_ id: String) {
         approvals.removeAll { $0.id == id }
+        approvalOwners[id] = nil
         questions.removeAll { $0.id == id }
     }
 
     mutating func clear() {
         approvals.removeAll()
+        approvalOwners.removeAll()
         questions.removeAll()
     }
 }

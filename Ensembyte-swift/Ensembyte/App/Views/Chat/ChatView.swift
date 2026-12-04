@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the selected thread, its runtime, and the saved Hydra goal checkpoint.
- * [OUTPUT]: Displays chat controls and routes Hydra recovery and publication verification.
+ * [OUTPUT]: Displays chat controls, provider and Hydra recovery, and publication verification.
  * [POS]: Connects chat controls to the selected thread runtime.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -144,7 +144,10 @@ struct ChatView: View {
             // `ReserveSlide` for how they get there without laying out on every frame).
             .modifier(ReserveSlide(reserve: scene.reserve, slides: scene.isMeasured && !liveResize.isActive && !holds && !switching))
             .safeAreaInset(edge: .top, spacing: 0) {
-                hydraGoalRecovery
+                VStack(spacing: 8) {
+                    hydraGoalRecovery
+                    providerRecovery
+                }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 composerBottomInset(workingDirectory: workingDirectory, scene: scene, composerCentred: composerCentred, composerLift: composerLift, holds: holds, switching: switching)
@@ -367,6 +370,53 @@ struct ChatView: View {
         .onAppear { sceneThreadID = runtime.threadID }
         .onChange(of: isNewThread, initial: true) { old, new in
             settleComposer(new: new, animated: old != new)
+        }
+    }
+
+    @ViewBuilder
+    private var providerRecovery: some View {
+        let savedApprovals = runtime.recoveredProviderApprovals
+        if runtime.interruptedProviderTurnID != nil || !savedApprovals.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                if runtime.interruptedProviderTurnID != nil {
+                    HStack {
+                        Label("Interrupted provider turn", systemImage: "exclamationmark.circle")
+                        Spacer()
+                        if runtime.isRecoveringProviderTurn {
+                            ProgressView().controlSize(.small)
+                                .accessibilityLabel("Checking Codex history")
+                        } else if runtime.canRecoverProviderTurn {
+                            let recoveringRuntime = runtime
+                            Button("Check Codex History") {
+                                Task { await recoveringRuntime.recoverInterruptedProviderTurn() }
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    if let message = runtime.providerRecoveryMessage {
+                        Text(message).foregroundStyle(.secondary)
+                    } else if !runtime.isRecoveringProviderTurn, !runtime.canRecoverProviderTurn {
+                        Text("The saved conversation is available to inspect in this chat.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if !savedApprovals.isEmpty {
+                    DisclosureGroup("Saved approvals with unknown outcomes") {
+                        ForEach(Array(savedApprovals.enumerated()), id: \.offset) { item in
+                            Text(item.element.title)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            }
+            .font(.caption)
+            .padding(12)
+            .frame(maxWidth: 600)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal, 16)
+            .padding(.top, runtime.persistedHydraGoal == nil && runtime.hydraGoalJournalFailure == nil
+                     ? Chrome.chromeTopPadding + Chrome.capsuleHeight + 8 : 0)
         }
     }
 

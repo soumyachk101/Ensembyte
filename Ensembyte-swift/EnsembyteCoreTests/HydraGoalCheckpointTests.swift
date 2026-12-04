@@ -208,6 +208,41 @@ final class HydraGoalCheckpointTests: XCTestCase {
         XCTAssertFalse(goal.resume())
     }
 
+    func testRestartKeepsARecordedRequestWhenLaunchStateDisagrees() throws {
+        var goal = try completedGoal()
+        let projectID = UUID()
+        let operationID = UUID()
+        let commit = String(repeating: "a", count: 40)
+        let remote = "https://github.com/synthetic/local"
+        let candidate = try HydraCandidateVerification.Candidate(
+            projectID: projectID, commit: commit, targetCommit: String(repeating: "b", count: 40),
+            remote: remote, targetBranch: "main"
+        )
+        let evidence = try HydraGoalCheckpoint.VerificationEvidence(
+            candidateCommit: commit, command: "Fixture validator", exitCode: 0, recordedAt: now, candidate: candidate
+        )
+        XCTAssertTrue(goal.recordVerification(evidence))
+        XCTAssertTrue(goal.beginPublication(operationID: operationID, projectID: projectID, candidateCommit: commit,
+                                            remote: remote, sourceBranch: "head", targetBranch: "main",
+                                            remoteWriteAuthorized: false, at: now))
+        let request = try XCTUnwrap(URL(string: remote + "/pull/42"))
+        XCTAssertTrue(goal.recordPublicationRequest(operationID: operationID, requestURL: request))
+        goal = try JSONDecoder().decode(HydraGoalCheckpoint.self, from: JSONEncoder().encode(goal))
+
+        XCTAssertTrue(goal.reconcileAfterRestart(at: now))
+        let publication = try XCTUnwrap(goal.publications.first)
+        XCTAssertEqual(publication.operation.id, operationID)
+        XCTAssertNil(publication.operation.finishedAt)
+        XCTAssertEqual(publication.requestURL, request)
+        XCTAssertEqual(publication.outcome, .recoveryRequired)
+        XCTAssertEqual(goal.verification, [evidence])
+        XCTAssertFalse(goal.resume())
+        XCTAssertFalse(goal.resolvePublicationRecovery(operationID: UUID(), observedMergeCommit: commit, at: now))
+        let reconciled = goal
+        XCTAssertFalse(goal.reconcileAfterRestart(at: now))
+        XCTAssertEqual(goal, reconciled)
+    }
+
     func testClosedUnmergedPublicationCannotReplayItsProject() throws {
         var goal = try completedGoal()
         let project = UUID()

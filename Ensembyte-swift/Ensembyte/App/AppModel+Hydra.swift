@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider routes, thread runtimes, goal checkpoints, and Git worktrees.
- * [OUTPUT]: Prepares heads and waits for durable authorization before creating a graph worktree or applying its patch.
+ * [OUTPUT]: Prepares heads, gates graph worktree and patch effects, and excludes recovery-owned copies from startup cleanup.
  * [POS]: Connects the lead's thread to its heads and owns their checkout preparation.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -1546,12 +1546,15 @@ extension AppModel {
         let graphProjects = Set(threads.filter { $0.hydra?.graphTaskID != nil }.map(\.projectID))
         let projectsWithCopies = Set(threads.filter { $0.hydra?.hasOwnCopy == true }.map(\.projectID))
             .subtracting(graphProjects)
+            .subtracting(orphanedHydraEffectProjects)
         Task {
             for project in projects where projectsWithCopies.contains(project.id) { await Git(project.path).pruneWorktrees() }
             await sweepOrphanHydraCopies(of: projects)
         }
         for head in threads where head.hydra?.hasOwnCopy == true && head.hydra?.graphTaskID == nil {
-            guard let copy = head.worktreePath, !FileManager.default.fileExists(atPath: copy) else { continue }
+            guard let copy = head.worktreePath,
+                  !orphanedHydraWorktreeNames.contains(URL(fileURLWithPath: copy).lastPathComponent),
+                  !FileManager.default.fileExists(atPath: copy) else { continue }
             updateThread(head.id) {
                 $0.worktreePath = nil
                 $0.branch = nil
@@ -1578,6 +1581,7 @@ extension AppModel {
         let root = Storage.worktreesDirectory
         guard let folders = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles]) else { return }
         let named = Set(threads.compactMap { $0.worktreePath.map { URL(fileURLWithPath: $0).lastPathComponent } })
+            .union(orphanedHydraWorktreeNames)
         let slugs = projects.map { (project: $0, slug: $0.name.replacingOccurrences(of: " ", with: "-").lowercased()) }
         let personas = Set(HydraRoster.personas.map { $0.name.replacingOccurrences(of: " ", with: "-").lowercased() })
         for folder in folders where !named.contains(folder.lastPathComponent) {
