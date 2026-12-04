@@ -158,6 +158,34 @@ final class ProviderProcessLifecycleTests: XCTestCase {
     }
 
     @MainActor
+    func testOptInRPCDeadlineNotifiesTheServerOfCancellation() async throws {
+        let fixture = try TemporaryTestWorkspace()
+        defer { fixture.cleanUp() }
+        let shell = try fixture.writeCLI("""
+            #!/bin/sh
+            read -r request
+            read -r cancellation
+            printf '%s' "$cancellation" > cancellation.json
+            """)
+        let process = StdioProcess(executable: shell, arguments: [], directory: fixture.directory,
+                                   environment: fixture.environment)
+        let rpc = JSONRPCConnection(process: process, sendsVersion: true, sendsCancellation: true)
+        try rpc.start()
+        defer { rpc.close() }
+        do {
+            _ = try await rpc.request("fixture/request", timeout: .milliseconds(50))
+            XCTFail("Expected the request to expire.")
+        } catch let failure as RPCError {
+            XCTAssertEqual(failure.code, -32001)
+        }
+        await rpc.waitForProcessExit(timeout: 3)
+        let marker = fixture.directory.appending(path: "cancellation.json")
+        let message = try XCTUnwrap(JSONValue.parse(Data(contentsOf: marker)))
+        XCTAssertEqual(message["method"]?.string, "$/cancelRequest")
+        XCTAssertEqual(message["params"]?["id"], .int(1))
+    }
+
+    @MainActor
     func testRPCRejectsUnsupportedVersionAndClosesBeforeDelivery() async throws {
         let fixture = try TemporaryTestWorkspace()
         defer { fixture.cleanUp() }
