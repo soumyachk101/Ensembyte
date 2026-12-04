@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation, SwiftUI, Core provider models, and Hydra delegation entry decoding.
- * [OUTPUT]: Provides Hydra configuration, head and merge state, and the delegation prompt and admission API.
+ * [OUTPUT]: Provides Hydra configuration, head and merge state, codable delegation briefs, and the admission API.
  * [POS]: Defines the Core contracts used by Hydra runtime and views.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -529,7 +529,7 @@ struct HydraLanding: Codable, Hashable, Sendable {
 /// heads of its own. `name` is the head's announced name when the lead gave one: it is
 /// authoritative, so the spawned head carries exactly that roster name instead of the
 /// next sequential one. Nil means the lead did not name it and the roster order decides.
-struct HydraDelegation: Hashable, Sendable {
+struct HydraDelegation: Codable, Hashable, Sendable {
     var task: String
     var prompt: String
     var name: String?

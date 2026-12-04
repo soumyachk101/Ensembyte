@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation, Synchronization, and CommitCredit for subprocess execution.
- * [OUTPUT]: Provides Shell, command classification, and process environments with Git-specific overlays.
+ * [OUTPUT]: Provides process launch checks, command classification, and Git-specific environments.
  * [POS]: Core process support shared by the app and its services.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -34,6 +34,28 @@ struct ShellError: LocalizedError, Sendable {
     }
 }
 
+final class HydraPublicationLaunchGate: Sendable {
+    private struct State {
+        var revoked = false
+        var launched = false
+    }
+
+    private let state = Mutex(State())
+    var hasLaunched: Bool { state.withLock { $0.launched } }
+
+    func revoke() {
+        state.withLock { $0.revoked = true }
+    }
+
+    func launch(_ body: () throws -> Void) throws {
+        try state.withLock { state in
+            guard !state.revoked else { throw CancellationError() }
+            try body()
+            state.launched = true
+        }
+    }
+}
+
 enum Shell {
     /// Runs a process to completion off the main actor and collects its output. With an
     /// `outputLimit`, only that many bytes of each stream's tail are kept (a command a model
@@ -46,7 +68,10 @@ enum Shell {
         environment: [String: String]? = nil,
         input: Data? = nil,
         timeout: TimeInterval = 120,
-        outputLimit: Int? = nil
+        outputLimit: Int? = nil,
+        beforeLaunch: @Sendable () throws -> Void = {},
+        didLaunch: @Sendable () -> Void = {},
+        launchGate: HydraPublicationLaunchGate? = nil
     ) async throws -> ShellResult {
         let process = Process()
         process.executableURL = executable
@@ -82,7 +107,13 @@ enum Shell {
                 do {
                     try cancelled.withLock { isCancelled in
                         if isCancelled { throw CancellationError() }
-                        try process.run()
+                        try beforeLaunch()
+                        if let launchGate {
+                            try launchGate.launch { try process.run() }
+                        } else {
+                            try process.run()
+                        }
+                        didLaunch()
                     }
                     deadline = Task {
                         do { try await Task.sleep(for: .seconds(timeout)) }
