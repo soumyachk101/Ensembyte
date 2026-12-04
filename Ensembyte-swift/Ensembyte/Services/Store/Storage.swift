@@ -1,10 +1,11 @@
 /**
- * [INPUT]: Uses local storage paths, LibraryStore, timeline values, and attachment metadata.
- * [OUTPUT]: Exposes library recovery, per-turn documents, attachment storage, and serialized writes.
+ * [INPUT]: Uses local storage paths, LibraryStore, timeline values, attachment metadata, and Darwin file locks.
+ * [OUTPUT]: Exposes library recovery, per-turn documents, attachment storage, and atomic continuation transitions.
  * [POS]: Coordinates persistence for App without reading application state.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
+import Darwin
 import ImageIO
 import Synchronization
 import UniformTypeIdentifiers
@@ -17,6 +18,13 @@ private struct StoredContinuation: Decodable {
     }
 
     var continuation: Continuation?
+}
+
+private struct StoredContinuationCheckpoint: Decodable {
+    let threadID: UUID
+    let continuationCheckpoint: ContinuationCheckpoint?
+    let turnIndex: [ThreadTurnReference]?
+    let handoffDraft: ContinuationHandoffIntent?
 }
 
 struct StoredTurn: Codable, Sendable {
@@ -113,6 +121,15 @@ enum Storage {
         }
     }
 
+    nonisolated static func readContinuation(_ id: UUID) async -> ContinuationCheckpoint? {
+        await DiskWriter.shared.read {
+            guard let data = try? LibraryStore.readRegularFile(threadURL(id)),
+                  let stored = try? JSONDecoder.storage.decode(StoredContinuationCheckpoint.self, from: data),
+                  stored.threadID == id else { return nil }
+            return stored.continuationCheckpoint
+        }
+    }
+
     /// Must not be called from the main actor: it blocks the calling thread behind the
     /// slowest in-flight write on the queue. Await `readRecentDocument(_:)` instead.
     nonisolated static func readRecentDocument(_ id: UUID) -> (document: ThreadDocument, cost: Int)? {
@@ -163,12 +180,7 @@ enum Storage {
     /// Preserves the head and turn files together before recovery can change either.
     /// The original paths stay in place until an authorized save supersedes them.
     nonisolated static func setAside(_ id: UUID) async -> URL? {
-        await DiskWriter.shared.read { setAsideUnlocked(id) }
-    }
-
-    private static func setAsideUnlocked(_ id: UUID) -> URL? {
-        let archives = threadsDirectory.appendingPathComponent("Unreadable", isDirectory: true)
-        return preserveThreadFiles(id, head: threadURL(id), turns: turnsURL(id), under: archives)
+        await DiskWriter.shared.setAsideThread(id)
     }
 
     nonisolated static func preserveThreadFiles(_ id: UUID, head: URL, turns: URL, under archives: URL) -> URL? {
@@ -517,6 +529,26 @@ final class DocumentPrefetch: Sendable {
 final class DiskWriter: Sendable {
     static let shared = DiskWriter()
     private let queue = DispatchQueue(label: "ensembyte.storage.write", qos: .utility)
+    private let threadsDirectory: URL?
+    private let preservedHeads = Mutex<[UUID: URL]>([:])
+
+    init(threadsDirectory: URL? = nil) {
+        self.threadsDirectory = threadsDirectory
+    }
+
+    private var threadDirectory: URL { threadsDirectory ?? Storage.threadsDirectory }
+
+    private func threadURL(_ id: UUID) -> URL {
+        threadDirectory.appendingPathComponent("\(id.uuidString).json")
+    }
+
+    private func turnsURL(_ id: UUID) -> URL {
+        threadDirectory.appendingPathComponent("\(id.uuidString).turns", isDirectory: true)
+    }
+
+    private func forgetPrefetchedThread(_ id: UUID) {
+        if threadsDirectory == nil { DocumentPrefetch.shared.forget(id) }
+    }
     /// The newest snapshot waiting per file. A save queued behind a slow write is replaced
     /// by the next one for the same file, so a backlog never encodes and writes documents
     /// that are already stale when their turn comes.
@@ -562,8 +594,8 @@ final class DiskWriter: Sendable {
     }
 
     func writeThread(_ snapshot: ThreadSave, completion: @escaping @Sendable (Bool) -> Void) {
-        let url = Storage.threadURL(snapshot.head.threadID)
-        DocumentPrefetch.shared.forget(snapshot.head.threadID)
+        let url = threadURL(snapshot.head.threadID)
+        forgetPrefetchedThread(snapshot.head.threadID)
         let queued = pendingThreads.withLock { pending in
             let previous = pending[url]
             var newest = snapshot
@@ -581,9 +613,9 @@ final class DiskWriter: Sendable {
 
     @discardableResult
     func writeThreadSynchronously(_ snapshot: ThreadSave) -> Bool {
-        let url = Storage.threadURL(snapshot.head.threadID)
+        let url = threadURL(snapshot.head.threadID)
         let completions = pendingThreads.withLock { $0.removeValue(forKey: url)?.completions ?? [] }
-        DocumentPrefetch.shared.forget(snapshot.head.threadID)
+        forgetPrefetchedThread(snapshot.head.threadID)
         return queue.sync {
             let success = writeThread(snapshot)
             for completion in completions { completion(success) }
@@ -591,48 +623,224 @@ final class DiskWriter: Sendable {
         }
     }
 
-    private func writeThread(_ snapshot: ThreadSave) -> Bool {
-        let head = snapshot.head
-        let url = Storage.threadURL(head.threadID)
-        do {
-            let directory = Storage.turnsURL(head.threadID)
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let index = head.turnIndex ?? []
-            var needsPruning = Set<UUID>()
-            for reference in index {
-                let turnURL = Storage.turnURL(head.threadID, reference.id)
-                if let turn = snapshot.dirtyTurns[reference.id] {
-                    var file = StoredTurnFile()
-                    if FileManager.default.fileExists(atPath: turnURL.path) {
-                        file = try JSONDecoder.storage.decode(StoredTurnFile.self, from: Data(contentsOf: turnURL))
+    /// Pass the checkpoint decoded from storage and the intended snapshot after the transition.
+    /// A nil expectation matches a new thread or a stored head without a checkpoint.
+    func compareAndWriteContinuation(_ snapshot: ThreadSave, replacing expected: ContinuationCheckpoint?) async -> Bool {
+        let id = snapshot.head.threadID
+        forgetPrefetchedThread(id)
+        return await read { [self] in
+            writeThread(snapshot, checkpoint: .replace(expected))
+        }
+    }
+
+    func compareAndUpdateContinuation(_ checkpoint: ContinuationCheckpoint, threadID id: UUID,
+                                      replacing expected: ContinuationCheckpoint) async -> Bool {
+        forgetPrefetchedThread(id)
+        return await read { [self] in
+            let url = threadURL(id)
+            do {
+                return try withThreadLock(id) {
+                    guard let data = try LibraryStore.readRegularFile(url),
+                          try storedHead(in: data, for: id).continuationCheckpoint == expected else {
+                        errors.withLock { $0[url] = "The persisted continuation checkpoint changed." }
+                        return false
                     }
-                    file.revisions[String(reference.revision)] = turn
-                    if file.revisions.count > 1 { needsPruning.insert(reference.id) }
-                    try JSONEncoder.storage.encode(file).write(to: turnURL, options: .atomic)
-                } else if !FileManager.default.fileExists(atPath: turnURL.path) {
-                    throw CocoaError(.fileNoSuchFile)
+                    var head = try JSONDecoder.storage.decode(ThreadDocument.self, from: data)
+                    head.continuationCheckpoint = checkpoint
+                    try JSONEncoder.storage.encode(head).write(to: url, options: .atomic)
+                    errors.withLock { $0[url] = nil }
+                    return true
                 }
+            } catch {
+                errors.withLock { $0[url] = error.localizedDescription }
+                return false
             }
-            let data = try JSONEncoder.storage.encode(head)
-            try data.write(to: url, options: .atomic)
-            sizes.withLock { $0[url] = data.count }
-            errors.withLock { $0[url] = nil }
-            let live = Set(index.map { "\($0.id.uuidString).json" })
-            for file in (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] where !live.contains(file.lastPathComponent) {
-                try? FileManager.default.removeItem(at: file)
-            }
-            // Cleanup is optional: failure leaves extra recovery revisions, never a broken head.
-            for reference in index where needsPruning.contains(reference.id) {
-                guard let turn = snapshot.dirtyTurns[reference.id] else { continue }
-                let file = StoredTurnFile(revisions: [String(reference.revision): turn])
-                if let data = try? JSONEncoder.storage.encode(file) {
-                    try? data.write(to: Storage.turnURL(head.threadID, reference.id), options: .atomic)
+        }
+    }
+
+    func prepareHandoffDestination(_ intent: ContinuationHandoffIntent) async -> Bool {
+        let id = intent.destinationThreadID
+        forgetPrefetchedThread(id)
+        return await read { [self] in
+            (try? withThreadLock(id) {
+                let url = threadURL(id)
+                if let existing = try LibraryStore.readRegularFile(url) {
+                    let head = try storedHead(in: existing, for: id)
+                    return head.handoffDraft == nil || head.handoffDraft == intent
                 }
+                try persistThread(intent.makeDestinationDocument(), dirtyTurns: [:], previousIndex: [], to: url)
+                return true
+            }) ?? false
+        }
+    }
+
+    func clearHandoffDraft(_ intent: ContinuationHandoffIntent) async -> Bool {
+        let id = intent.destinationThreadID
+        forgetPrefetchedThread(id)
+        return await read { [self] in
+            (try? withThreadLock(id) {
+                let url = threadURL(id)
+                guard let data = try LibraryStore.readRegularFile(url) else { return false }
+                var head = try JSONDecoder.storage.decode(ThreadDocument.self, from: data)
+                guard head.threadID == id, head.handoffDraft == intent else { return false }
+                head.handoffDraft = nil
+                try JSONEncoder.storage.encode(head).write(to: url, options: .atomic)
+                return true
+            }) ?? false
+        }
+    }
+
+    func setAsideThread(_ id: UUID) async -> URL? {
+        await read { [self] in
+            try? withThreadLock(id) {
+                let head = threadURL(id)
+                let archives = threadDirectory.appendingPathComponent("Unreadable", isDirectory: true)
+                let folder = Storage.preserveThreadFiles(id, head: head, turns: turnsURL(id), under: archives)
+                preservedHeads.withLock { $0[id] = folder?.appendingPathComponent(head.lastPathComponent) }
+                return folder
             }
-            return true
+        }
+    }
+
+    private enum CheckpointWrite {
+        case preserve
+        case replace(ContinuationCheckpoint?)
+    }
+
+    private func writeThread(_ snapshot: ThreadSave, checkpoint: CheckpointWrite = .preserve) -> Bool {
+        let id = snapshot.head.threadID
+        let url = threadURL(id)
+        do {
+            return try withThreadLock(id) {
+                var head = snapshot.head
+                let previous = try LibraryStore.readRegularFile(url)
+                let stored: StoredContinuationCheckpoint?
+                do {
+                    stored = try previous.map { try storedHead(in: $0, for: id) }
+                } catch {
+                    // Recovery can replace the unreadable head whose bytes were archived.
+                    guard case .preserve = checkpoint, let previous,
+                          (try? JSONDecoder.storage.decode(ThreadDocument.self, from: previous))?.threadID != id,
+                          let archive = preservedHeads.withLock({ $0[id] }),
+                          try LibraryStore.readRegularFile(archive) == previous else {
+                        throw error
+                    }
+                    stored = nil
+                }
+
+                switch checkpoint {
+                case .preserve:
+                    head.continuationCheckpoint = stored?.continuationCheckpoint
+                case .replace(let expected):
+                    guard stored?.continuationCheckpoint == expected else {
+                        errors.withLock { $0[url] = "The persisted continuation checkpoint changed." }
+                        return false
+                    }
+                }
+                head.handoffDraft = stored?.handoffDraft
+                try persistThread(head, dirtyTurns: snapshot.dirtyTurns, previousIndex: stored?.turnIndex ?? [], to: url)
+                preservedHeads.withLock { $0[id] = nil }
+                return true
+            }
         } catch {
             errors.withLock { $0[url] = error.localizedDescription }
             return false
+        }
+    }
+
+    private func storedHead(in data: Data, for id: UUID) throws -> StoredContinuationCheckpoint {
+        let stored = try JSONDecoder.storage.decode(StoredContinuationCheckpoint.self, from: data)
+        guard stored.threadID == id else { throw CocoaError(.fileReadCorruptFile) }
+        return stored
+    }
+
+    private func withThreadLock<Value>(_ id: UUID, _ operation: () throws -> Value) throws -> Value {
+        try FileManager.default.createDirectory(at: threadDirectory, withIntermediateDirectories: true)
+        let directory = Darwin.open(threadDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw lockError() }
+        defer { Darwin.close(directory) }
+
+        // Leave the lock file in place so every writer continues to lock the same inode.
+        let name = ".\(id.uuidString).lock"
+        let flags = O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let lock = name.withCString { openat(directory, $0, flags, 0o600) }
+        guard lock >= 0 else { throw lockError() }
+        defer { Darwin.close(lock) }
+        var metadata = stat()
+        guard fstat(lock, &metadata) == 0 else { throw lockError() }
+        guard metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), metadata.st_nlink == 1 else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while flock(lock, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EINTR || errno == EWOULDBLOCK else { throw lockError() }
+            guard ContinuousClock.now < deadline else { throw POSIXError(.ETIMEDOUT) }
+            usleep(10_000)
+        }
+        var entry = stat()
+        guard name.withCString({ fstatat(directory, $0, &entry, AT_SYMLINK_NOFOLLOW) }) == 0 else { throw lockError() }
+        guard entry.st_dev == metadata.st_dev, entry.st_ino == metadata.st_ino else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        return try operation()
+    }
+
+    private func lockError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
+    private func persistThread(_ head: ThreadDocument, dirtyTurns: [UUID: StoredTurn],
+                               previousIndex: [ThreadTurnReference], to url: URL) throws {
+        let directory = turnsURL(head.threadID)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let index = head.turnIndex ?? []
+        let previousRevisions = Dictionary(previousIndex.map { ($0.id, $0.revision) }, uniquingKeysWith: { first, _ in first })
+        var needsPruning = Set<UUID>()
+        for reference in index {
+            let turnURL = directory.appendingPathComponent("\(reference.id.uuidString).json")
+            let revision = String(reference.revision)
+            let wasLive = previousRevisions[reference.id] == reference.revision
+            if let turn = dirtyTurns[reference.id] {
+                var file = StoredTurnFile()
+                if let data = try LibraryStore.readRegularFile(turnURL) {
+                    file = try JSONDecoder.storage.decode(StoredTurnFile.self, from: data)
+                }
+                if wasLive, let previous = file.revisions[revision] {
+                    // Two runtimes can produce different turn contents with the same revision.
+                    // Keep the revision referenced by the committed head intact.
+                    guard try JSONEncoder.storage.encode(previous) == JSONEncoder.storage.encode(turn) else {
+                        throw CocoaError(.fileWriteFileExists)
+                    }
+                    continue
+                }
+                file.revisions[revision] = turn
+                if file.revisions.count > 1 { needsPruning.insert(reference.id) }
+                try JSONEncoder.storage.encode(file).write(to: turnURL, options: .atomic)
+            } else if wasLive {
+                guard FileManager.default.fileExists(atPath: turnURL.path) else { throw CocoaError(.fileNoSuchFile) }
+            } else {
+                guard let data = try LibraryStore.readRegularFile(turnURL),
+                      try JSONDecoder.storage.decode(StoredTurnFile.self, from: data).revisions[revision]?.turn.id == reference.id else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+            }
+        }
+        let data = try JSONEncoder.storage.encode(head)
+        try data.write(to: url, options: .atomic)
+        sizes.withLock { $0[url] = data.count }
+        errors.withLock { $0[url] = nil }
+        let live = Set(index.map { "\($0.id.uuidString).json" })
+        for file in (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] where !live.contains(file.lastPathComponent) {
+            try? FileManager.default.removeItem(at: file)
+        }
+        // Cleanup is optional: failure leaves extra recovery revisions, never a broken head.
+        for reference in index where needsPruning.contains(reference.id) {
+            guard let turn = dirtyTurns[reference.id] else { continue }
+            let file = StoredTurnFile(revisions: [String(reference.revision): turn])
+            if let data = try? JSONEncoder.storage.encode(file) {
+                try? data.write(to: directory.appendingPathComponent("\(reference.id.uuidString).json"), options: .atomic)
+            }
         }
     }
 

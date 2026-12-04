@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses timeline entries, run state, and the shared chat presentation components.
+ * [OUTPUT]: Renders transcript rows, tool states, and account-bound continuation notices.
+ * [POS]: Supplies the row views used by the Swift chat timeline.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
@@ -2697,9 +2703,14 @@ struct NoticeRow: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: Self.symbol(for: notice.level))
                     .foregroundStyle(Self.color(for: notice.level))
-                Text(notice.message)
-                    .textSelection(.enabled)
-                    .foregroundStyle(notice.level == .info ? .secondary : .primary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(notice.message)
+                        .textSelection(.enabled)
+                        .foregroundStyle(notice.level == .info ? .secondary : .primary)
+                    if let limit = notice.limit, let checkpointID = limit.checkpointID {
+                        LimitHandoffActions(threadID: limit.threadID, checkpointID: checkpointID)
+                    }
+                }
             }
             .font(.chat(.callout))
             .padding(.leading, notice.level == .info ? 0 : TimelineMetrics.pillLeading)
