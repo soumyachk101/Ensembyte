@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses a marked Debug profile, the production window and timeline, and ScreenCaptureKit.
- * [OUTPUT]: Emits a JSON receipt for startup, observed thread switches, and scroll updates.
+ * [OUTPUT]: Emits a JSON receipt for startup, observed thread switches, scroll geometry, and stream timer activity.
  * [POS]: Drives only synthetic transcripts and local startup services in a disposable child process.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -33,6 +33,14 @@ final class InteractivePerformanceFixture {
         let samples: [DisplayedBenchmarkCorrelation.Sample]
         let scrollFrameIntervals: [TimeInterval]
         let streamDeltasDuringScroll: [Int]
+        let scrollStreamActivity: ScrollStreamActivity
+    }
+
+    struct ScrollStreamActivity: Codable {
+        fileprivate(set) var timersArmed = 0
+        fileprivate(set) var timerWakesWhileScrolling = 0
+        fileprivate(set) var timerWakesBeforeCurrentDeadline = 0
+        fileprivate(set) var rowsDrained = 0
     }
 
     private enum Failure: Error {
@@ -82,6 +90,8 @@ final class InteractivePerformanceFixture {
     private var captureOutput: BenchmarkCaptureOutput?
     private var localServiceReady = false
     private var visibleFrames = 0
+    private var samplingScrollStreamActivity = false
+    private var scrollStreamActivity = ScrollStreamActivity()
 
     private init(profile: InteractiveBenchmarkProfile, model: AppModel, window: NSWindow) {
         self.profile = profile
@@ -262,7 +272,8 @@ final class InteractivePerformanceFixture {
                        completeFrames: counters?.complete ?? 0, timestampedFrames: counters?.timestamped ?? 0,
                        visibleFrames: visibleFrames, idleCPUPercent: idle.idleCPUPercent,
                        idleResidentBytes: idle.idleResidentBytes, samples: samples,
-                       scrollFrameIntervals: intervals, streamDeltasDuringScroll: streamDeltas)
+                       scrollFrameIntervals: intervals, streamDeltasDuringScroll: streamDeltas,
+                       scrollStreamActivity: scrollStreamActivity)
     }
 
     private func measureSwitch() async throws {
@@ -302,10 +313,13 @@ final class InteractivePerformanceFixture {
         defer { load?.stop() }
         try await load?.start()
         let before = load?.deltas ?? []
+        samplingScrollStreamActivity = true
+        defer { samplingScrollStreamActivity = false }
         for _ in 0..<60 {
             measureScroll()
             try await Task.sleep(for: .milliseconds(16))
         }
+        samplingScrollStreamActivity = false
         let after = load?.deltas ?? []
         let measured = zip(after, before).map { $0.0 - $0.1 }
         load?.stop()
@@ -352,9 +366,26 @@ final class InteractivePerformanceFixture {
         markTimelineCandidate(thread)
     }
 
-    func timelineScrolled(_ thread: UUID) {
-        guard pending?.kind == .scroll else { return }
+    func timelineScrolled(_ thread: UUID, points: Double, layoutChanged: Bool) {
+        guard let input = pending, input.kind == .scroll, input.thread == thread,
+              correlation.scrollMoved(input.token, points: points, layoutChanged: layoutChanged) else { return }
         markTimelineCandidate(thread)
+    }
+
+    func streamTimerArmed(thread: UUID) {
+        guard samplingScrollStreamActivity, model.selectedThreadID == thread else { return }
+        scrollStreamActivity.timersArmed += 1
+    }
+
+    func streamTimerWoke(thread: UUID, scrolling: Bool, beforeCurrentDeadline: Bool) {
+        guard samplingScrollStreamActivity, model.selectedThreadID == thread, scrolling else { return }
+        scrollStreamActivity.timerWakesWhileScrolling += 1
+        if beforeCurrentDeadline { scrollStreamActivity.timerWakesBeforeCurrentDeadline += 1 }
+    }
+
+    func streamDrained(thread: UUID, rows: Int) {
+        guard samplingScrollStreamActivity, model.selectedThreadID == thread else { return }
+        scrollStreamActivity.rowsDrained += rows
     }
 
     private func markTimelineCandidate(_ thread: UUID) {

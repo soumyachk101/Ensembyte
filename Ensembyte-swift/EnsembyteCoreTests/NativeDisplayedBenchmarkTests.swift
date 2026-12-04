@@ -123,6 +123,23 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
         XCTAssertTrue(samples.allSatisfy { $0.elapsed == nil })
     }
 
+    func testScrollGeometrySeparatesLayoutChangesFromStableOffsetMovement() {
+        var receipt = DisplayedBenchmarkCorrelation(window: 41)
+        let switchInput = receipt.begin(.threadSwitch, at: 10)
+        XCTAssertFalse(receipt.scrollMoved(switchInput, points: 14, layoutChanged: false))
+        let scroll = receipt.begin(.scroll, at: 11)
+        XCTAssertFalse(receipt.scrollMoved(scroll, points: 31, layoutChanged: true))
+        XCTAssertFalse(receipt.scrollMoved(scroll, points: 0.5, layoutChanged: false))
+        XCTAssertFalse(receipt.scrollMoved(scroll, points: .infinity, layoutChanged: false))
+        XCTAssertTrue(receipt.scrollMoved(scroll, points: -15, layoutChanged: false))
+        receipt.candidate(scroll, at: 12)
+        XCTAssertTrue(receipt.observe(window: 41, token: scroll, at: 13))
+        XCTAssertFalse(receipt.scrollMoved(scroll, points: 27, layoutChanged: false))
+        let geometry = receipt.finished(reason: "done").last?.scrollGeometry
+        XCTAssertEqual(geometry?.layoutChanges, 1)
+        XCTAssertEqual(geometry?.stableDisplacementPoints, 15)
+    }
+
     func testNewPresentationRejectsAnOlderTokenEvenAtALaterDisplayTime() {
         var receipt = DisplayedBenchmarkCorrelation(window: 13)
         let first = receipt.begin(.scroll, at: 10)

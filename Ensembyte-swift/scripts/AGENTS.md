@@ -22,7 +22,7 @@
 - sanitize_all_swarm_images.py sanitizes illustration assets.
 - sanitize_website_images.py sanitizes website images.
 - sign_swift_release.py signs the final arm64 DMG manifest on the offline signing machine.
-- summarize_swift_displayed_benchmarks.py reports observed frame coverage and latency distributions by transcript size and stream load.
+- summarize_swift_displayed_benchmarks.py reports frame coverage, latency, scroll geometry, and stream timer activity by transcript size and stream load.
 - sync_dev_data.sh copies data into the development app storage.
 - test_benchmark_swift_mock_runs.py checks worker metrics, manifest boundaries, and timeout cleanup.
 - test_benchmark_swift_workload.py checks supported workload sizes, repeatability, and output protection.
