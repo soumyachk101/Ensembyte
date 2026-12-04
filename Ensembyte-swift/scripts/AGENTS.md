@@ -22,6 +22,7 @@
 - sanitize_all_swarm_images.py sanitizes illustration assets.
 - sanitize_website_images.py sanitizes website images.
 - sign_swift_release.py signs the final arm64 DMG manifest on the offline signing machine.
+- summarize_swift_displayed_benchmarks.py reports observed frame coverage and latency distributions by transcript size and stream load.
 - sync_dev_data.sh copies data into the development app storage.
 - test_benchmark_swift_mock_runs.py checks worker metrics, manifest boundaries, and timeout cleanup.
 - test_benchmark_swift_workload.py checks supported workload sizes, repeatability, and output protection.
@@ -29,6 +30,7 @@
 - test_compare_swift_native_benchmarks.py checks benchmark comparability, metric completeness, and regression outcomes.
 - test_prepare_swift_xctestrun.py tests plist plan isolation and fixture Git selection.
 - test_sign_swift_release.py verifies exact manifest bytes and CLI failure paths with ephemeral Ed25519 keys.
+- test_summarize_swift_displayed_benchmarks.py checks measured and missing display samples in benchmark receipts.
 - test_swift.sh records revision evidence and runs the unsigned arm64 build, credential scans, and opt-in native benchmarks or the isolated XCTest suite.
 - test_trust_swiftterm_plugin.py tests approval of the reviewed SwiftTerm source and revision.
 - trust_swiftterm_plugin.py supplies the SwiftTerm plugin approval for disposable CI profiles.

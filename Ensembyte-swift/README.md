@@ -230,6 +230,7 @@ have separate correctness fixtures.
 ```sh
 scripts/test_swift.sh --displayed-benchmark "$displayed_results"
 xcrun xcresulttool export attachments --path "$displayed_results/Test.xcresult" --output-path "$displayed_results/Attachments"
+python3 scripts/summarize_swift_displayed_benchmarks.py "$displayed_results"
 ```
 
 This opt-in profile creates visible windows in isolated Debug child

@@ -53,9 +53,11 @@ source_changes="$("$fixture_git" status --porcelain --untracked-files=normal)"
     swift --version
     "$fixture_git" --version
     echo "macOS $macos_version, SDK $sdk_version, architecture $(uname -m)"
-    if [[ "$benchmark_flag" == "--native-provider-benchmark" || "$benchmark_flag" == "--native-hydra-restart-benchmark" ]]; then
-        /usr/sbin/sysctl hw.model machdep.cpu.brand_string hw.memsize
-    fi
+    case "$benchmark_flag" in
+        --native-provider-benchmark|--native-hydra-restart-benchmark|--displayed-benchmark|--displayed-load-benchmark)
+            /usr/sbin/sysctl hw.model machdep.cpu.brand_string hw.memsize
+            ;;
+    esac
 } | tee "$result_root/Verification.txt"
 echo "Results: $result_root"
 python3 scripts/check_swift_credentials.py --source Ensembyte --git-index "$fixture_git"
