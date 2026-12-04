@@ -88,7 +88,7 @@ struct HydraMissionControlView: View {
 
 private struct HydraMissionGoalView: View {
     private enum Action {
-        case pause, resume, cancel, retry(String)
+        case pause, resume, cancel(UUID), retry(String)
     }
 
     @Environment(AppModel.self) private var model
@@ -97,6 +97,7 @@ private struct HydraMissionGoalView: View {
     @State private var isLoading = true
     @State private var isWorking = false
     @State private var isConfirmingCancel = false
+    @State private var cancellationTarget: UUID?
 
     let leadID: UUID
     let refresh: Int
@@ -123,10 +124,13 @@ private struct HydraMissionGoalView: View {
                 goal(snapshot, controlsAvailable: controlsAvailable, recovery: recovery,
                      orphanCheckpoint: failure == nil && !isLoading ? orphanCheckpoint : nil)
                     .id(checkpoint.id)
-                    .confirmationDialog("Cancel this Hydra goal?", isPresented: $isConfirmingCancel) {
-                        Button("Cancel goal", role: .destructive) { perform(.cancel, for: checkpoint) }
+                    .confirmationDialog(
+                        "Cancel this Hydra goal?", isPresented: $isConfirmingCancel,
+                        presenting: cancellationTarget
+                    ) { confirmedGoalID in
+                        Button("Cancel goal", role: .destructive) { perform(.cancel(confirmedGoalID), for: checkpoint) }
                         Button("Keep goal", role: .cancel) {}
-                    } message: {
+                    } message: { _ in
                         Text("Pending work will stop. Existing worktrees remain available for inspection.")
                     }
             } else if isLoading {
@@ -171,7 +175,12 @@ private struct HydraMissionGoalView: View {
                 if controlsAvailable {
                     if snapshot.canPause { Button("Pause") { perform(.pause, for: checkpoint) } }
                     if snapshot.canResume { Button("Resume") { perform(.resume, for: checkpoint) } }
-                    if snapshot.canCancel { Button("Cancel goal") { isConfirmingCancel = true } }
+                    if snapshot.canCancel {
+                        Button("Cancel goal") {
+                            cancellationTarget = checkpoint.id
+                            isConfirmingCancel = true
+                        }
+                    }
                 }
                 if isWorking { ProgressView("Updating goal").controlSize(.small) }
             }
@@ -329,7 +338,7 @@ private struct HydraMissionGoalView: View {
             switch action {
             case .pause: changed = await runtime.pauseHydraGoal(expectedGoalID: checkpoint.id)
             case .resume: changed = await runtime.resumeHydraGoal(expectedGoalID: checkpoint.id)
-            case .cancel: changed = await runtime.cancelHydraGoal(expectedGoalID: checkpoint.id)
+            case .cancel(let confirmedGoalID): changed = await runtime.cancelHydraGoal(expectedGoalID: confirmedGoalID)
             case .retry(let id): changed = await runtime.retryHydraGoalTask(id, expectedGoalID: checkpoint.id)
             }
             if !changed {
