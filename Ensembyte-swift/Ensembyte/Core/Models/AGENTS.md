@@ -12,6 +12,7 @@
 - HydraDelegationStream.swift decodes legacy delegation entries as they arrive.
 - HydraGoalCheckpoint.swift records owned operations and exact verification evidence. Recovery retains a publication fence when a recorded request conflicts with the launch flag.
 - HydraTaskScheduler.swift validates dependencies and reserves capacity for live attempts.
+- IDECodeAnalysis.swift reuses line lexer state and emits UTF-16 syntax and outline ranges for a bounded native editor buffer.
 - Library.swift defines persistent projects and threads. Legacy thread records can supply interruption evidence for older turns.
 - MCP.swift defines MCP transport, catalog, and connection models.
 - MCPCatalog.swift declares supported MCP server catalog entries.

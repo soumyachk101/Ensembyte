@@ -60,6 +60,18 @@ def summarize_workload(group, workers):
                                                             for interval in row["scrollFrameIntervals"]]),
         "stream_deltas_per_worker": distribution([count for row in fragments for count in row]),
     }
+    geometry = [sample["scrollGeometry"] for sample in samples if "scrollGeometry" in sample]
+    if geometry:
+        result["scrollGeometry"] = {
+            "layoutChanges": sum(item["layoutChanges"] for item in geometry),
+            "stableDisplacementPoints": sum(item["stableDisplacementPoints"] for item in geometry),
+        }
+    probes = [row["scrollStreamActivity"] for row in receipts if "scrollStreamActivity" in row]
+    if probes:
+        result["scrollStreamActivity"] = {
+            key: sum(probe[key] for probe in probes)
+            for key in ("timersArmed", "timerWakesWhileScrolling", "timerWakesBeforeCurrentDeadline", "rowsDrained")
+        }
     for kind in ("firstFrame", "threadSwitch", "scroll"):
         matches = [sample for sample in samples if sample["kind"] == kind]
         latencies = []

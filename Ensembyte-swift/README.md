@@ -279,7 +279,10 @@ concurrent mock subprocesses. The production Codex adapter delivers
 synthetic fragments to the selected timeline's stream buffer while it
 scrolls. The receipt records the number of fragments received from each
 worker during scrolling and reports unmatched presentation events.
-This measures the selected timeline under stream load.
+This measures the selected timeline under stream load. The benchmark records
+stable offset displacement and scroll inputs whose pending geometry callbacks
+coincide with layout changes. It counts stream timer wakes that arrive before
+the interval currently allowed during scrolling.
 
 ### Native runtime comparisons
 
