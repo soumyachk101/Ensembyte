@@ -31,6 +31,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - HydraTaskSchedulingTests.swift checks legacy streaming, graph fence admission, task identity, and dependency validation.
 - ISO8601Tests.swift tests timestamp parsing, rejection, and round trips.
 - JSONValueTests.swift tests JSON parsing, conversion, and display.
+- LocalSearchIndexTests.swift checks Unicode, transaction and load bounds, committed conversation refresh, removal, rebuild, and authorization of artifact excerpts and editor targets.
 - MCPProxyPolicyTests.swift checks session-scoped route authorization, revocation, expiry, and credential redirects.
 - MCPOAuthTests.swift tests OAuth token refresh decisions.
 - OrphanHydraRecoveryTests.swift checks scoped inspection, preservation, cancellation, and publication fences across ownership and checkpoint changes.

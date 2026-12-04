@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host modes.
- * [OUTPUT]: Coordinates projects, threads, startup, persistence, and recovery for library and orphaned Hydra journals.
+ * [OUTPUT]: Coordinates projects, threads, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision. Startup and refresh reconcile the Hydra inventory before maintenance.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -21,6 +21,13 @@ struct AppToast: Identifiable {
     var message: String
 }
 
+struct LocalSearchFileRequest: Identifiable {
+    let id = UUID()
+    let threadID: UUID
+    let scope: LocalSearchService.Scope
+    let target: LocalSearchCorpus.ArtifactTarget
+}
+
 /// The app's library of projects and threads, plus everything that spans threads.
 @MainActor
 @Observable
@@ -30,6 +37,8 @@ final class AppModel {
     /// The user's MCP connections, handed to every provider session at launch.
     let mcp: MCPStore
     let terminals: TerminalStore
+    let localSearch = LocalSearchService.shared
+    var localSearchFileRequest: LocalSearchFileRequest?
     /// The app's browser: its open tabs, which one is front, and the commands that move them.
     let browser: BrowserStore
     let sidebar: SidebarLayout
@@ -781,6 +790,36 @@ final class AppModel {
         threadCells[id]?.value ?? nil
     }
 
+    var localSearchScope: [UUID: LocalSearchService.Scope] {
+        guard isLibraryLoaded, !isTransferringWorkspace else { return [:] }
+        let projectPaths = Dictionary(projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
+        return threads.reduce(into: [:]) { scope, thread in
+            guard !thread.isArchived, !thread.isInPanel, !thread.isVoiceSession,
+                  let path = projectPaths[thread.projectID] else { return }
+            let roots = [path] + (thread.worktreePath.map { [$0] } ?? [])
+            scope[thread.id] = .init(projectID: thread.projectID, roots: roots)
+        }
+    }
+
+    func openSearchResult(_ result: LocalSearchService.Match) {
+        guard localSearchScope[result.threadID] == result.scope else { return }
+        WindowManager.shared.hideSettings()
+        selectedThreadID = result.threadID
+        if let target = result.artifact, target.workspace == workingDirectory {
+            localSearchFileRequest = .init(threadID: result.threadID, scope: result.scope, target: target)
+            runtime(for: result.threadID).isIDESectionVisible = true
+        }
+        isCommandPalettePresented = false
+    }
+
+    private func invalidateSearchEntries(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        Task {
+            await localSearch.forgetThreads(ids)
+            NotificationCenter.default.post(name: Storage.searchSourceDidChange, object: nil)
+        }
+    }
+
     var selectedThread: ChatThread? {
         selectedThreadID.flatMap(thread)
     }
@@ -1076,7 +1115,11 @@ final class AppModel {
         var project = projects[index]
         change(&project)
         guard project != projects[index] else { return }
+        let changesSearchScope = project.path != projects[index].path
         projects[index] = project
+        if changesSearchScope {
+            invalidateSearchEntries(Set(threadStorage.filter { $0.projectID == id }.map(\.id)))
+        }
         scheduleSave()
     }
 
@@ -1290,6 +1333,11 @@ final class AppModel {
         announceLoweredPermissions()
         guard thread != previous else { return }
         threadStorage[index] = thread
+        if previous.projectID != thread.projectID || previous.worktreePath != thread.worktreePath
+            || previous.isArchived != thread.isArchived || previous.isInPanel != thread.isInPanel
+            || previous.isVoiceSession != thread.isVoiceSession {
+            invalidateSearchEntries([id])
+        }
         if Self.structureChanged(previous, thread) {
             synchronizeThreads()
         } else {

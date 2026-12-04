@@ -1,10 +1,11 @@
 /**
  * [INPUT]: Uses local storage paths, LibraryStore, timeline values, attachment metadata, and Darwin file locks.
- * [OUTPUT]: Exposes library recovery, versioned thread transactions, attachment storage, and record locks.
+ * [OUTPUT]: Exposes library recovery, versioned thread transactions, committed search snapshots, attachment storage, and record locks.
  * [POS]: Coordinates persistence for App without reading application state.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
+import CryptoKit
 import Darwin
 import ImageIO
 import Synchronization
@@ -48,6 +49,7 @@ struct ThreadSave: Sendable {
 /// Where the app keeps its library, thread histories and attachments.
 enum Storage {
     static let root: URL = StoragePaths.root
+    static let searchSourceDidChange = Notification.Name("EnsembyteSearchSourceDidChange")
 
     static let libraryURL: URL = root.appendingPathComponent("library.json")
 
@@ -146,6 +148,116 @@ enum Storage {
         await DiskWriter.shared.read {
             readDocumentUnlocked(id, recentOnly: true)
         }
+    }
+
+    struct SearchSnapshot: Sendable {
+        let stamp: String
+        let entries: [LocalSearchIndex.Entry]
+        let artifacts: [LocalSearchCorpus.ArtifactReference]
+    }
+
+    nonisolated static func searchSourceStamp(_ id: UUID, roots: [String]) async throws -> String? {
+        let result = await DiskWriter.shared.read { Result { try searchSourceStamp(head: threadURL(id), roots: roots) } }
+        try Task.checkCancellation()
+        return try result.get()
+    }
+
+    /// Reads only revisions named by the committed head. The index never owns the source transcript.
+    nonisolated static func readSearchSnapshot(_ id: UUID, roots: [String]) async throws -> SearchSnapshot? {
+        let result = await DiskWriter.shared.read {
+            Result {
+                try DiskWriter.withRecordLock(id, in: threadsDirectory) {
+                    try readSearchSnapshot(id, head: threadURL(id), turns: turnsURL(id), roots: roots)
+                }
+            }
+        }
+        try Task.checkCancellation()
+        return try result.get()
+    }
+
+    nonisolated static func readSearchSnapshot(_ id: UUID, head: URL, turns: URL,
+                                              roots: [String]) throws -> SearchSnapshot? {
+        guard let stamp = try searchSourceStamp(head: head, roots: roots) else { return nil }
+        let (entries, artifacts) = try readSearchContent(id, head: head, turns: turns, roots: roots)
+        guard stamp == (try searchSourceStamp(head: head, roots: roots)) else {
+            throw LocalSearchIndex.Failure.indexUnavailable
+        }
+        return SearchSnapshot(stamp: stamp, entries: entries, artifacts: artifacts)
+    }
+
+    private nonisolated static func searchSourceStamp(head: URL, roots: [String]) throws -> String? {
+        var info = stat()
+        guard lstat(head.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw LocalSearchIndex.Failure.indexUnavailable
+        }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_nlink == 1 else {
+            throw LocalSearchIndex.Failure.indexUnavailable
+        }
+        let metadata = [
+            String(info.st_dev), String(info.st_ino), String(info.st_size),
+            String(info.st_mtimespec.tv_sec), String(info.st_mtimespec.tv_nsec),
+            String(info.st_ctimespec.tv_sec), String(info.st_ctimespec.tv_nsec),
+        ]
+        // Bind an index revision to both the committed head and the current redaction scope.
+        let encoded = try JSONEncoder().encode(["v1"] + metadata + roots)
+        return SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated static func readSearchCorpus(_ id: UUID, head: URL, turns: URL,
+                                             roots: [String]) throws -> [LocalSearchIndex.Entry] {
+        try readSearchContent(id, head: head, turns: turns, roots: roots).0
+    }
+
+    private nonisolated static func readSearchContent(_ id: UUID, head: URL, turns: URL, roots: [String]) throws
+        -> ([LocalSearchIndex.Entry], [LocalSearchCorpus.ArtifactReference]) {
+        var diskBudget = 16 * 1024 * 1024
+        var textBudget = 4 * 1024 * 1024
+        var entries: [LocalSearchIndex.Entry] = []
+        var entryIDs: Set<String> = []
+        var artifacts: [LocalSearchCorpus.ArtifactReference] = []
+        var artifactIDs: Set<String> = []
+
+        func read(_ url: URL) throws -> Data {
+            guard let data = try LibraryStore.readRegularFile(url, maximumBytes: diskBudget) else {
+                throw LocalSearchIndex.Failure.indexUnavailable
+            }
+            diskBudget -= data.count
+            return data
+        }
+
+        func append(_ rows: [TimelineItem]) throws {
+            for entry in try LocalSearchCorpus.entries(rows, roots: roots) {
+                guard entryIDs.insert(entry.id).inserted else { continue }
+                let count = entry.text.utf8.count
+                guard count <= textBudget, entries.count < 10_000 else {
+                    throw LocalSearchIndex.Failure.workloadTooLarge
+                }
+                textBudget -= count
+                entries.append(entry)
+            }
+            for row in rows {
+                guard artifacts.count < LocalSearchCorpus.artifactLimit else { break }
+                if let artifact = LocalSearchCorpus.artifactReference(for: row), artifactIDs.insert(artifact.id).inserted {
+                    artifacts.append(artifact)
+                }
+            }
+        }
+
+        let document = try JSONDecoder.storage.decode(ThreadDocument.self, from: read(head))
+        guard document.threadID == id else { throw LocalSearchIndex.Failure.indexUnavailable }
+        let references = document.turnIndex ?? []
+        guard references.count <= 10_000 else { throw LocalSearchIndex.Failure.workloadTooLarge }
+        for reference in references {
+            let url = turns.appending(path: "\(reference.id.uuidString).json")
+            let file = try JSONDecoder.storage.decode(StoredTurnFile.self, from: read(url))
+            guard let stored = file.revisions[String(reference.revision)], stored.turn.id == reference.id else {
+                throw LocalSearchIndex.Failure.indexUnavailable
+            }
+            try append(stored.items)
+        }
+        try append(document.items)
+        return (entries, artifacts.filter { !entryIDs.contains($0.id) })
     }
 
     private static func readDocumentUnlocked(_ id: UUID, recentOnly: Bool) -> (document: ThreadDocument, cost: Int)? {
@@ -269,6 +381,10 @@ enum Storage {
         guard !ids.isEmpty else { return }
         for id in ids { DocumentPrefetch.shared.forget(id) }
         DiskWriter.shared.removeSynchronously(ids.flatMap { [threadURL($0), turnsURL($0)] })
+        Task {
+            await LocalSearchService.shared.forgetThreads(Set(ids))
+            NotificationCenter.default.post(name: searchSourceDidChange, object: nil)
+        }
     }
 
     /// The awaited twin of `deleteDocuments(_:)`: it queues the removal behind in-flight
@@ -277,6 +393,8 @@ enum Storage {
         guard !ids.isEmpty else { return }
         for id in ids { DocumentPrefetch.shared.forget(id) }
         await DiskWriter.shared.remove(ids.flatMap { [threadURL($0), turnsURL($0)] })
+        await LocalSearchService.shared.forgetThreads(Set(ids))
+        NotificationCenter.default.post(name: searchSourceDidChange, object: nil)
     }
 
     /// Copies a file into app storage so a message keeps its attachment after the original moves.
@@ -868,6 +986,9 @@ final class DiskWriter: Sendable {
         }
         let data = try JSONEncoder.storage.encode(head)
         try data.write(to: url, options: .atomic)
+        if threadsDirectory == nil {
+            NotificationCenter.default.post(name: Storage.searchSourceDidChange, object: nil)
+        }
         sizes.withLock { $0[url] = data.count }
         errors.withLock { $0[url] = nil }
         let live = Set(index.map { "\($0.id.uuidString).json" })
