@@ -31,13 +31,12 @@ actor LocalSearchIndex {
         }
     }
 
-    private let directory: URL
-    private var databaseURL: URL { directory.appending(path: "local.sqlite3") }
+    private let storageRoot: URL
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private static let pageSize = 20
 
     init(storageRoot: URL) {
-        directory = storageRoot.appending(path: "search-index", directoryHint: .isDirectory)
+        self.storageRoot = storageRoot
     }
 
     func replaceThread(_ threadID: UUID, entries: [Entry]) throws {
@@ -112,7 +111,7 @@ actor LocalSearchIndex {
     }
 
     func reset() throws {
-        try ensureDirectory()
+        let directory = try ensureDirectory()
         for suffix in ["", "-journal", "-wal", "-shm"] {
             let path = directory.appending(path: "local.sqlite3" + suffix)
             do {
@@ -123,7 +122,12 @@ actor LocalSearchIndex {
         }
     }
 
-    private func ensureDirectory() throws {
+    private func ensureDirectory() throws -> URL {
+        // SQLite's no-follow flag rejects even macOS system aliases such as /var.
+        guard let path = realpath(storageRoot.path, nil) else { throw Failure.indexUnavailable }
+        defer { free(path) }
+        let directory = URL(filePath: String(cString: path))
+            .appending(path: "search-index", directoryHint: .isDirectory)
         let files = FileManager.default
         do {
             try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -132,11 +136,12 @@ actor LocalSearchIndex {
         guard lstat(directory.path, &info) == 0, info.st_uid == geteuid(),
               info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
               info.st_mode & 0o777 == 0o700 else { throw Failure.indexUnavailable }
+        return directory
     }
 
     private func withDatabase<Value>(_ body: (OpaquePointer) throws -> Value) throws -> Value {
         try Task.checkCancellation()
-        try ensureDirectory()
+        let databaseURL = try ensureDirectory().appending(path: "local.sqlite3")
         var info = stat()
         if lstat(databaseURL.path, &info) == 0 {
             guard info.st_uid == geteuid(), info.st_nlink == 1,

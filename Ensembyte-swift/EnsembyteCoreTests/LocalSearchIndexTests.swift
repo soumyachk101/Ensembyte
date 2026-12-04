@@ -113,6 +113,27 @@ final class LocalSearchIndexTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: source), original)
     }
 
+    func testIndexResolvesTheProfilePathButRefusesAnAliasedCacheDirectory() async throws {
+        let fixture = try TemporaryTestWorkspace()
+        defer { fixture.cleanUp() }
+        let profile = fixture.directory.appending(path: "profile")
+        let alias = fixture.directory.appending(path: "alias")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: profile)
+        let index = LocalSearchIndex(storageRoot: alias)
+        let thread = UUID()
+        try await index.replaceThread(thread, entries: [.init(id: "entry", text: "Inventory")])
+        let matches = try await index.search("inventory", within: [thread])
+        XCTAssertEqual(matches.map(\.entryID), ["entry"])
+        let cache = profile.appending(path: "search-index")
+        try FileManager.default.moveItem(at: cache, to: fixture.directory.appending(path: "displaced"))
+        try FileManager.default.createSymbolicLink(at: cache, withDestinationURL: fixture.directory.appending(path: "displaced"))
+        do {
+            _ = try await index.search("inventory", within: [thread])
+            XCTFail("The cache directory must be a private directory inside the profile.")
+        } catch LocalSearchIndex.Failure.indexUnavailable {}
+    }
+
     func testLargeHistoryHasDeterministicPagesAfterCorruptIndexRebuild() async throws {
         let fixture = try TemporaryTestWorkspace()
         defer { fixture.cleanUp() }
