@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses ephemeral CryptoKit signing keys and temporary synthetic release files.
- * [OUTPUT]: Checks manifest trust, release binding, freshness, and on-disk artifact integrity.
+ * [OUTPUT]: Checks manifest trust, release binding, freshness, artifact integrity, and sidecar failure isolation.
  * [POS]: Verifies the trust boundary before the macOS updater opens any release image.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -221,25 +221,119 @@ private struct ReleaseFixture {
 
 final class ReleaseUpdatePipelineTests: XCTestCase {
     @MainActor
+    func testManifestFetchFailureRemovesPartialMetadataAndStopsUpdate() async throws {
+        let inputs = try PipelineFixture()
+        defer { inputs.cleanUp() }
+        let fixture = inputs.release
+        let manifestName = fixture.assetName + ".manifest.json"
+        let manifest = try fixture.manifest()
+        var requests: [String] = []
+
+        do {
+            _ = try await ReleaseUpdatePipeline.prepareFetchingMetadata(
+                artifactName: fixture.assetName, trustedPublicKey: fixture.key.publicKey,
+                requirements: { fixture.requirements() }, now: { fixture.now }, temporaryDirectory: inputs.root,
+                downloadSidecar: { name, destination, limit in
+                    requests.append(name)
+                    XCTAssertEqual(limit, 65_536)
+                    try Data(manifest.prefix(16)).write(to: destination)
+                    throw URLError(.networkConnectionLost)
+                },
+                download: { _, _ in XCTFail("A failed manifest fetch started the artifact download.") },
+                stage: { _, _ in
+                    XCTFail("A failed manifest fetch reached staging.")
+                    return inputs.staged
+                }
+            )
+            XCTFail("The update succeeded after the manifest fetch failed.")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+        }
+        XCTAssertEqual(requests, [manifestName])
+        try inputs.assertInstalledFilesPreserved()
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: inputs.root.path)), ["installed", "workspace"])
+    }
+
+    @MainActor
+    func testSignatureFetchFailureRemovesManifestAndPartialSignatureAndStopsUpdate() async throws {
+        let inputs = try PipelineFixture()
+        defer { inputs.cleanUp() }
+        let fixture = inputs.release
+        let manifestName = fixture.assetName + ".manifest.json"
+        let signatureName = fixture.assetName + ".manifest.sig"
+        let manifest = try fixture.manifest()
+        let signature = try fixture.key.signature(for: manifest)
+        var requests: [String] = []
+
+        do {
+            _ = try await ReleaseUpdatePipeline.prepareFetchingMetadata(
+                artifactName: fixture.assetName, trustedPublicKey: fixture.key.publicKey,
+                requirements: { fixture.requirements() }, now: { fixture.now }, temporaryDirectory: inputs.root,
+                downloadSidecar: { name, destination, limit in
+                    requests.append(name)
+                    if name == manifestName {
+                        XCTAssertEqual(limit, 65_536)
+                        try manifest.write(to: destination)
+                        return
+                    }
+                    XCTAssertEqual(name, signatureName)
+                    XCTAssertEqual(limit, 64)
+                    try Data(signature.prefix(16)).write(to: destination)
+                    throw URLError(.timedOut)
+                },
+                download: { _, _ in XCTFail("A failed signature fetch started the artifact download.") },
+                stage: { _, _ in
+                    XCTFail("A failed signature fetch reached staging.")
+                    return inputs.staged
+                }
+            )
+            XCTFail("The update succeeded after the signature fetch failed.")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .timedOut)
+        }
+        XCTAssertEqual(requests, [manifestName, signatureName])
+        try inputs.assertInstalledFilesPreserved()
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: inputs.root.path)), ["installed", "workspace"])
+    }
+
+    @MainActor
     func testVerifiedDownloadStagesAndRemovesTemporaryImage() async throws {
         let fixture = ReleaseFixture()
         let inputs = try PipelineFixture(release: fixture)
         defer { inputs.cleanUp() }
+        let manifest = try fixture.manifest()
+        let signature = try fixture.key.signature(for: manifest)
         var verifiedFile: URL?
-        let result = try await inputs.prepare(
+        var phases: [String] = []
+        let result = try await ReleaseUpdatePipeline.prepareFetchingMetadata(
+            artifactName: fixture.assetName, trustedPublicKey: fixture.key.publicKey,
+            requirements: { fixture.requirements() }, now: { fixture.now }, temporaryDirectory: inputs.root,
+            downloadSidecar: { name, destination, _ in
+                phases.append(name)
+                switch name {
+                case fixture.assetName + ".manifest.json": try manifest.write(to: destination)
+                case fixture.assetName + ".manifest.sig": try signature.write(to: destination)
+                default: XCTFail("Unexpected release sidecar.")
+                }
+            },
             download: { url, size in
+                phases.append("artifact")
                 XCTAssertEqual(size, Int64(fixture.artifact.count))
                 try fixture.artifact.write(to: url)
             },
             stage: { url, _ in
+                phases.append("stage")
                 XCTAssertEqual(try Data(contentsOf: url), fixture.artifact)
                 verifiedFile = url
                 return inputs.staged
             }
         )
         XCTAssertEqual(result, inputs.staged)
+        XCTAssertEqual(phases, [fixture.assetName + ".manifest.json", fixture.assetName + ".manifest.sig",
+                                "artifact", "stage"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(verifiedFile).path))
         try inputs.assertInstalledFilesPreserved()
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: inputs.root.path)), ["installed", "workspace"])
     }
 
     @MainActor
