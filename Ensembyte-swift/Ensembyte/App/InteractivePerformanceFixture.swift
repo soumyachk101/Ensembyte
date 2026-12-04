@@ -32,6 +32,7 @@ final class InteractivePerformanceFixture {
         let idleResidentBytes: UInt64
         let samples: [DisplayedBenchmarkCorrelation.Sample]
         let scrollFrameIntervals: [TimeInterval]
+        let streamDeltasDuringScroll: [Int]
     }
 
     private enum Failure: Error {
@@ -150,6 +151,9 @@ final class InteractivePerformanceFixture {
                 to: threads.appending(path: "\(thread.id.uuidString).json"), options: .withoutOverwriting
             )
         }
+        if (profile.request.streamWorkers ?? 0) > 0 {
+            try DisplayedBenchmarkProviderLoad.prepare(in: profile.workspace)
+        }
         let executable = providerExecutable(in: profile)
         try Data(Self.providerScript.utf8).write(to: executable, options: .withoutOverwriting)
         try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
@@ -197,7 +201,8 @@ final class InteractivePerformanceFixture {
         let executable = providerExecutable(in: profile)
         guard let data = try LibraryStore.readRegularFile(manifest),
               try JSONDecoder().decode(InteractiveBenchmarkProfile.Request.self, from: data) == profile.request,
-              try LibraryStore.readRegularFile(executable) == Data(providerScript.utf8) else {
+              try LibraryStore.readRegularFile(executable) == Data(providerScript.utf8),
+              try (profile.request.streamWorkers ?? 0) == 0 || DisplayedBenchmarkProviderLoad.validate(in: profile.workspace) else {
             throw Failure.invalidFixture
         }
     }
@@ -240,10 +245,7 @@ final class InteractivePerformanceFixture {
             try await measureSwitch()
         }
         try await Task.sleep(for: .seconds(2))
-        for _ in 0..<60 {
-            measureScroll()
-            try await Task.sleep(for: .milliseconds(16))
-        }
+        let streamDeltas = try await measureScrollWorkload()
         try await Task.sleep(for: .milliseconds(400))
         supersedePending()
         if let stream { try? await stream.stopCapture() }
@@ -260,7 +262,7 @@ final class InteractivePerformanceFixture {
                        completeFrames: counters?.complete ?? 0, timestampedFrames: counters?.timestamped ?? 0,
                        visibleFrames: visibleFrames, idleCPUPercent: idle.idleCPUPercent,
                        idleResidentBytes: idle.idleResidentBytes, samples: samples,
-                       scrollFrameIntervals: intervals)
+                       scrollFrameIntervals: intervals, streamDeltasDuringScroll: streamDeltas)
     }
 
     private func measureSwitch() async throws {
@@ -287,6 +289,31 @@ final class InteractivePerformanceFixture {
         } else if !correlation.isPresented(token) {
             correlation.miss(token, reason: captureFailure ?? "switch-presentation-timeout")
         }
+    }
+
+    private func measureScrollWorkload() async throws -> [Int] {
+        let workerCount = profile.request.streamWorkers ?? 0
+        let load: DisplayedBenchmarkProviderLoad?
+        if workerCount > 0, let thread = model.selectedThreadID {
+            load = DisplayedBenchmarkProviderLoad(profile: profile, runtime: model.runtime(for: thread), count: workerCount)
+        } else {
+            load = nil
+        }
+        defer { load?.stop() }
+        try await load?.start()
+        let before = load?.deltas ?? []
+        for _ in 0..<60 {
+            measureScroll()
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        let after = load?.deltas ?? []
+        let measured = zip(after, before).map { $0.0 - $0.1 }
+        load?.stop()
+        await load?.waitForExit()
+        guard measured.count == workerCount, measured.allSatisfy({ $0 > 0 }) else {
+            throw Failure.transcriptNotReady
+        }
+        return measured
     }
 
     private func measureScroll() {
@@ -332,7 +359,7 @@ final class InteractivePerformanceFixture {
 
     private func markTimelineCandidate(_ thread: UUID) {
         guard let input = pending, input.thread == thread, model.selectedThreadID == thread,
-              model.existingRuntime(for: thread)?.entries.count == profile.request.messageCount,
+              (model.existingRuntime(for: thread)?.entries.count ?? 0) >= profile.request.messageCount,
               let marker = timelines[thread]?.marker, marker.window === window,
               !marker.isHiddenOrHasHiddenAncestor else { return }
         let at = Self.now

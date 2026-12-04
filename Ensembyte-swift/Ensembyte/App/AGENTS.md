@@ -10,6 +10,7 @@
 - AppSettings.swift stores app preferences and project-scoped verification approvals.
 - AppUpdater.swift verifies and stages release artifacts before sending them to the installer.
 - EnsembyteApp.swift selects the interactive scene or the isolated XCTest host.
+- DisplayedBenchmarkProviderLoad.swift feeds synthetic Codex subprocess deltas into the isolated displayed timeline while it scrolls.
 - GitHubConnection.swift coordinates GitHub credentials and connection state.
 - HydraCookbook+Resolve.swift resolves recipes against installed providers and model catalogs.
 - HydraProcessRestartFixture.swift writes synthetic checkpoints and reconciles them in fresh Debug children on a marked temporary profile and timestamps the recovery receipt.

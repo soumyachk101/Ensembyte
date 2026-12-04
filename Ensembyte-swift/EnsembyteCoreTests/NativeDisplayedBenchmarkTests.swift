@@ -56,6 +56,23 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
         }
     }
 
+    func testSyntheticScrollLoadAdmitsOnlyTheSupportedWorkerCounts() throws {
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        for workers in [0, 1, 4, 8] {
+            let request = InteractiveBenchmarkProfile.Request(messageCount: 1_000, streamWorkers: workers)
+            let environment = try environment(for: request, workspace: workspace)
+            XCTAssertEqual(InteractiveBenchmarkProfile.resolve(
+                environment: environment, cwd: workspace.directory.path
+            )?.request.streamWorkers, workers)
+        }
+        for workers in [-1, 2, 9, Int.max] {
+            let request = InteractiveBenchmarkProfile.Request(messageCount: 1_000, streamWorkers: workers)
+            let environment = try environment(for: request, workspace: workspace)
+            XCTAssertNil(InteractiveBenchmarkProfile.resolve(environment: environment, cwd: workspace.directory.path))
+        }
+    }
+
     @MainActor
     func testPreparationCommitsLibraryAndSyntheticTranscriptsInDisposableProfile() throws {
         let workspace = try TemporaryTestWorkspace()
@@ -136,11 +153,12 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
         guard (1...20).contains(launches) else {
             return XCTFail("A displayed benchmark requires one to twenty launches per workload.")
         }
-        for count in [1_000, 10_000] {
+        let workers = parentEnvironment["ENSEMBYTE_DISPLAYED_BENCHMARK_LOAD"] == "1" ? [1, 4, 8] : [0]
+        for (count, workerCount) in [1_000, 10_000].flatMap({ count in workers.map { (count, $0) } }) {
             for _ in 0..<launches {
                 let workspace = try TemporaryTestWorkspace()
                 defer { workspace.cleanUp() }
-                let request = InteractiveBenchmarkProfile.Request(messageCount: count)
+                let request = InteractiveBenchmarkProfile.Request(messageCount: count, streamWorkers: workerCount)
                 let environment = try environment(for: request, workspace: workspace)
                 let profile = try XCTUnwrap(InteractiveBenchmarkProfile.resolve(environment: environment, cwd: workspace.directory.path))
                 try InteractivePerformanceFixture.prepare(profile)
@@ -150,6 +168,8 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
                 XCTAssertTrue(child.succeeded, child.failureMessage)
                 let sample = try JSONDecoder().decode(InteractivePerformanceFixture.Receipt.self, from: child.stdout)
                 XCTAssertEqual(sample.request, request)
+                XCTAssertEqual(sample.streamDeltasDuringScroll.count, workerCount)
+                XCTAssertTrue(sample.streamDeltasDuringScroll.allSatisfy { $0 > 0 })
                 XCTAssertNotEqual(sample.processID, ProcessInfo.processInfo.processIdentifier)
                 XCTAssertGreaterThan(sample.readyAt, started)
                 XCTAssertTrue(sample.idleCPUPercent.isFinite)
@@ -175,7 +195,7 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
                 let recorded = RecordedRun(spawnedAt: started, readinessSeconds: sample.readyAt - started,
                     firstObservedFrameFromSpawnSeconds: firstFrame.map { $0 - started }, receipt: sample)
                 let attachment = XCTAttachment(data: try JSONEncoder().encode(recorded), uniformTypeIdentifier: "public.json")
-                attachment.name = "displayed-window-\(count)-\(request.launchID)"
+                attachment.name = "displayed-window-\(count)-p\(workerCount)-\(request.launchID)"
                 attachment.lifetime = .keepAlways
                 add(attachment)
             }

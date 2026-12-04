@@ -20,7 +20,7 @@ fi
 cd "$(dirname "$0")/.."
 benchmark_flag=""
 case "${1:-}" in
-    --storage-benchmark|--native-benchmark|--displayed-benchmark|--native-provider-benchmark|--native-hydra-restart-benchmark)
+    --storage-benchmark|--native-benchmark|--displayed-benchmark|--native-provider-benchmark|--native-hydra-restart-benchmark|--displayed-load-benchmark)
         benchmark_flag="$1"
         shift
         ;;
@@ -89,7 +89,7 @@ fi
 if [[ "$benchmark_flag" == "--native-benchmark" ]]; then
     set -- "$@" -only-testing:EnsembyteCoreTests/NativeRuntimeBenchmarkTests
 fi
-if [[ "$benchmark_flag" == "--displayed-benchmark" ]]; then
+if [[ "$benchmark_flag" == "--displayed-benchmark" || "$benchmark_flag" == "--displayed-load-benchmark" ]]; then
     set -- "$@" -only-testing:EnsembyteCoreTests/NativeDisplayedBenchmarkTests
 fi
 if [[ "$benchmark_flag" == "--native-provider-benchmark" ]]; then

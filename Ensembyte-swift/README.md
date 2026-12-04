@@ -258,6 +258,14 @@ All 60 switch inputs per size produced matched frames. Of 300 scroll
 inputs per size, 78 and 56 respectively produced matched frames. Scroll
 intervals describe those observations and include gaps between matches.
 
+Run `scripts/test_swift.sh --displayed-load-benchmark "$load_results"`
+for five displayed profiles per transcript size at each of 1, 4, and 8
+concurrent mock subprocesses. The production Codex adapter delivers
+synthetic fragments to the selected timeline's stream buffer while it
+scrolls. The receipt records the number of fragments received from each
+worker during scrolling and reports unmatched presentation events.
+This measures the selected timeline under stream load.
+
 ### Native runtime comparisons
 
 To gate regressions, run and export two full native profiles in separate
