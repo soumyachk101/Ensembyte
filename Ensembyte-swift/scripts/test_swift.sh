@@ -20,7 +20,7 @@ fi
 cd "$(dirname "$0")/.."
 benchmark_flag=""
 case "${1:-}" in
-    --storage-benchmark|--native-benchmark|--displayed-benchmark|--native-provider-benchmark)
+    --storage-benchmark|--native-benchmark|--displayed-benchmark|--native-provider-benchmark|--native-hydra-restart-benchmark)
         benchmark_flag="$1"
         shift
         ;;
@@ -53,7 +53,7 @@ source_changes="$("$fixture_git" status --porcelain --untracked-files=normal)"
     swift --version
     "$fixture_git" --version
     echo "macOS $macos_version, SDK $sdk_version, architecture $(uname -m)"
-    if [[ "$benchmark_flag" == "--native-provider-benchmark" ]]; then
+    if [[ "$benchmark_flag" == "--native-provider-benchmark" || "$benchmark_flag" == "--native-hydra-restart-benchmark" ]]; then
         /usr/sbin/sysctl hw.model machdep.cpu.brand_string hw.memsize
     fi
 } | tee "$result_root/Verification.txt"
@@ -74,7 +74,7 @@ plan="$products/EnsembyteCoreTests-Isolated.xctestrun"
 set -- "${test_plans[0]}" "$plan" "$result_root/TestHome" --git-executable "$fixture_git"
 if [[ -n "$benchmark_flag" ]]; then
     plan_benchmark_flag="$benchmark_flag"
-    if [[ "$benchmark_flag" == "--native-provider-benchmark" ]]; then
+    if [[ "$benchmark_flag" == "--native-provider-benchmark" || "$benchmark_flag" == "--native-hydra-restart-benchmark" ]]; then
         plan_benchmark_flag="--native-benchmark"
     fi
     set -- "$@" "$plan_benchmark_flag"
@@ -94,5 +94,8 @@ if [[ "$benchmark_flag" == "--displayed-benchmark" ]]; then
 fi
 if [[ "$benchmark_flag" == "--native-provider-benchmark" ]]; then
     set -- "$@" -only-testing:EnsembyteCoreTests/NativeProviderWorkloadBenchmarkTests
+fi
+if [[ "$benchmark_flag" == "--native-hydra-restart-benchmark" ]]; then
+    set -- "$@" -only-testing:EnsembyteCoreTests/HydraProcessRestartTests/testMeasureRestartToReconciledCheckpoint
 fi
 xcodebuild "$@" test-without-building

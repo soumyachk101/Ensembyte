@@ -43,6 +43,10 @@ PROVIDER_WORKLOAD = {
     )
 }
 PERSISTENCE_RESTART = {f"persistence-restart-ready-{count}": "seconds" for count in TRANSCRIPT_SIZES}
+HYDRA_RESTART = {
+    f"hydra-restart-{boundary}": "seconds"
+    for boundary in ("beforeDispatch", "dirtyWorktree", "publication")
+}
 RECOGNIZED = EXPECTED | PERSISTENCE_RESTART
 
 
@@ -55,9 +59,7 @@ def toolchain(profile):
     return revision, state, environment
 
 
-def read_metrics(profile, *, provider_workload_only=False, require_persistence_restart=False):
-    required = PROVIDER_WORKLOAD if provider_workload_only else EXPECTED
-    accepted = PROVIDER_WORKLOAD if provider_workload_only else RECOGNIZED
+def read_metrics(profile, required, accepted, *, require_persistence_restart=False):
     results = {}
     for file in sorted((profile / "Attachments").glob("*.json")):
         if file.name == "manifest.json":
@@ -99,20 +101,23 @@ def read_metrics(profile, *, provider_workload_only=False, require_persistence_r
 
 
 def compare(baseline, candidate, tolerance_percent, *, provider_workload_only=False,
-            require_persistence_restart=False):
-    if provider_workload_only and require_persistence_restart:
-        raise ValueError("the mock-provider and persistence restart profiles are separate")
+            require_persistence_restart=False, hydra_restart_only=False):
+    if sum((provider_workload_only, require_persistence_restart, hydra_restart_only)) > 1:
+        raise ValueError("select one benchmark profile")
     if not math.isfinite(tolerance_percent) or tolerance_percent < 0:
         raise ValueError("tolerance must be finite and nonnegative")
     baseline_revision, baseline_state, baseline_environment = toolchain(baseline)
     candidate_revision, candidate_state, candidate_environment = toolchain(candidate)
     if baseline_environment != candidate_environment:
         raise ValueError("baseline toolchain and platform must match the candidate")
-    references = read_metrics(baseline, provider_workload_only=provider_workload_only,
-                              require_persistence_restart=require_persistence_restart)
-    observations = read_metrics(candidate, provider_workload_only=provider_workload_only,
-                                require_persistence_restart=require_persistence_restart)
-    units = PROVIDER_WORKLOAD if provider_workload_only else RECOGNIZED
+    if provider_workload_only:
+        required = units = PROVIDER_WORKLOAD
+    elif hydra_restart_only:
+        required = units = HYDRA_RESTART
+    else:
+        required, units = EXPECTED, RECOGNIZED
+    references = read_metrics(baseline, required, units, require_persistence_restart=require_persistence_restart)
+    observations = read_metrics(candidate, required, units, require_persistence_restart=require_persistence_restart)
     metrics = {}
     for name in sorted(references.keys() & observations.keys()):
         unit = units[name]
@@ -146,11 +151,14 @@ def main():
                           help="compare the 24 metrics from isolated mock-provider profiles")
     profiles.add_argument("--require-persistence-restart", action="store_true",
                           help="require both persistence restart sizes in each profile")
+    profiles.add_argument("--hydra-restart-only", action="store_true",
+                          help="compare the three isolated Hydra restart boundaries")
     args = parser.parse_args()
     try:
         report = compare(args.baseline, args.candidate, args.tolerance_percent,
                          provider_workload_only=args.provider_workload_only,
-                         require_persistence_restart=args.require_persistence_restart)
+                         require_persistence_restart=args.require_persistence_restart,
+                         hydra_restart_only=args.hydra_restart_only)
     except (OSError, ValueError, RecursionError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     print(json.dumps(report, indent=2))
