@@ -97,6 +97,40 @@ class NativeBenchmarkComparisonTests(unittest.TestCase):
                     compare(self.baseline, self.candidate, 10)
                 self.write_metric(self.candidate, name, name, "seconds")
 
+    def write_persistence_metrics(self, root, samples=None):
+        for messages in (1000, 10000):
+            name = f"persistence-restart-ready-{messages}"
+            self.write_metric(root, name, name, "seconds", samples)
+
+    def test_legacy_and_current_profiles_compare_all_shared_metrics(self):
+        self.write_persistence_metrics(self.candidate)
+        for baseline, candidate in ((self.baseline, self.candidate), (self.candidate, self.baseline)):
+            report = compare(baseline, candidate, 10)
+            self.assertTrue(report["passed"])
+            self.assertEqual(len(report["metrics"]), 20)
+
+    def test_complete_restart_profiles_compare_both_sizes_and_report_regressions(self):
+        self.write_persistence_metrics(self.baseline)
+        self.write_persistence_metrics(self.candidate, [1] * 18 + [1.2, 99])
+        report = compare(self.baseline, self.candidate, 10, require_persistence_restart=True)
+        self.assertEqual(len(report["metrics"]), 22)
+        self.assertFalse(report["passed"])
+        for messages in (1000, 10000):
+            result = report["metrics"][f"persistence-restart-ready-{messages}"]
+            self.assertEqual(result["candidate_p95"], 1.2)
+            self.assertFalse(result["passed"])
+
+    def test_requires_both_restart_sizes_for_each_profile_in_restart_comparison(self):
+        with self.assertRaisesRegex(ValueError, "persistence-restart-ready-1000"):
+            compare(self.baseline, self.candidate, 10, require_persistence_restart=True)
+        self.write_persistence_metrics(self.baseline)
+        with self.assertRaisesRegex(ValueError, "candidate.*persistence-restart-ready-10000"):
+            compare(self.baseline, self.candidate, 10, require_persistence_restart=True)
+        self.write_persistence_metrics(self.candidate)
+        (self.candidate / "Attachments" / "persistence-restart-ready-10000.json").unlink()
+        with self.assertRaisesRegex(ValueError, "persistence-restart-ready-10000"):
+            compare(self.baseline, self.candidate, 10)
+
     def test_rejects_a_mismatched_toolchain_unit_or_sample_count(self):
         verification = self.candidate / "Verification.txt"
         before = verification.read_text(encoding="utf-8")
@@ -110,6 +144,26 @@ class NativeBenchmarkComparisonTests(unittest.TestCase):
         self.write_metric(self.candidate, "host-start", "isolated-host-startup", "seconds", [1])
         with self.assertRaisesRegex(ValueError, "20 samples"):
             compare(self.baseline, self.candidate, 10)
+
+    def test_provider_workload_profiles_require_all_workloads(self):
+        for profile in (self.baseline, self.candidate):
+            for path in (profile / "Attachments").glob("*.json"):
+                if path.name != "manifest.json":
+                    path.unlink()
+            for messages in (1000, 10000):
+                for workers in (1, 4, 8):
+                    for metric, unit in (("batch-wall", "seconds"), ("external-cpu", "seconds"),
+                                         ("external-resident", "bytes"), ("cancel-to-exit", "seconds")):
+                        name = f"mock-provider-{metric}-p{workers}-m{messages}"
+                        self.write_metric(profile, name, name, unit)
+
+        report = compare(self.baseline, self.candidate, 25, provider_workload_only=True)
+        self.assertTrue(report["passed"])
+        self.assertEqual(len(report["metrics"]), 24)
+        missing = "mock-provider-cancel-to-exit-p8-m10000"
+        (self.candidate / "Attachments" / f"{missing}.json").unlink()
+        with self.assertRaisesRegex(ValueError, missing):
+            compare(self.baseline, self.candidate, 25, provider_workload_only=True)
 
 
 if __name__ == "__main__":

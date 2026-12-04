@@ -1,11 +1,13 @@
 /**
- * [INPUT]: Uses the isolated app host, production timeline grouping and assistant rows, LibraryStore, and fake providers.
+ * [INPUT]: Uses the isolated app host, persistence restart child, production timeline grouping and assistant rows, LibraryStore, and fake providers.
  * [OUTPUT]: Records sample distributions and verifies the observed native operations.
  * [POS]: Measures named runtime boundaries without starting account-backed services.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
+import Darwin
 import SwiftUI
+import Synchronization
 import XCTest
 @testable import Ensembyte
 
@@ -172,6 +174,196 @@ final class NativeRuntimeBenchmarkTests: XCTestCase {
         try attach("library-confirmed-backup-recovery", unit: "seconds", samples: recoverySamples)
     }
 
+    #if DEBUG
+    func testPersistenceRestartReopensCommittedSyntheticIdentity() async throws {
+        try requireIsolatedHost()
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let identity = PersistenceRestartBenchmark.Identity(messageCount: 1_000)
+        let prepared = try await runPersistenceChild(.init(phase: .prepare, identity: identity), in: workspace)
+        let reopened = try await runPersistenceChild(.init(phase: .reopen, identity: prepared.receipt.identity),
+                                                     in: workspace)
+        XCTAssertEqual(prepared.receipt.identity, identity)
+        XCTAssertEqual(reopened.receipt.identity, prepared.receipt.identity)
+        XCTAssertNotEqual(reopened.receipt.processID, prepared.receipt.processID)
+        XCTAssertGreaterThan(reopened.receipt.readyUptime, prepared.receipt.readyUptime)
+    }
+
+    func testPersistenceRestartRejectsMissingInvalidAndMismatchedState() async throws {
+        try requireIsolatedHost()
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let identity = PersistenceRestartBenchmark.Identity(messageCount: 1_000)
+        try await assertPersistenceChildRejected(.init(phase: .reopen, identity: identity), in: workspace)
+        let unsupported = PersistenceRestartBenchmark.Identity(messageCount: 1_001)
+        try await assertPersistenceChildRejected(.init(phase: .prepare, identity: unsupported), in: workspace)
+        _ = try await runPersistenceChild(.init(phase: .prepare, identity: identity), in: workspace)
+
+        var wrongAccount = identity
+        wrongAccount.accountID = UUID()
+        try await assertPersistenceChildRejected(.init(phase: .reopen, identity: wrongAccount), in: workspace)
+
+        let store = LibraryStore(root: persistenceStore(in: workspace))
+        let library = try Data(contentsOf: store.primaryURL)
+        try Data("invalid fixture library".utf8).write(to: store.primaryURL, options: .atomic)
+        try await assertPersistenceChildRejected(.init(phase: .reopen, identity: identity), in: workspace)
+        try library.write(to: store.primaryURL, options: .atomic)
+
+        let threads = store.root.appending(path: "threads")
+        let turns = threads.appending(path: "\(identity.threadID.uuidString).turns")
+        let turnFile = try XCTUnwrap(FileManager.default.contentsOfDirectory(
+            at: turns, includingPropertiesForKeys: nil
+        ).first)
+        let committedTurn = try String(contentsOf: turnFile, encoding: .utf8)
+        let alteredTurn = committedTurn.replacingOccurrences(of: "Reorder threshold: 30.", with: "Reorder threshold: 31.")
+        XCTAssertNotEqual(alteredTurn, committedTurn)
+        try Data(alteredTurn.utf8).write(to: turnFile, options: .atomic)
+        try await assertPersistenceChildRejected(.init(phase: .reopen, identity: identity), in: workspace)
+        try FileManager.default.removeItem(at: turnFile)
+        try await assertPersistenceChildRejected(.init(phase: .reopen, identity: identity), in: workspace)
+    }
+
+    func testPersistenceRestartRejectsUnmarkedRoot() async throws {
+        try requireIsolatedHost()
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        try FileManager.default.removeItem(at: workspace.directory.appending(path: ".fixture-workspace"))
+        let identity = PersistenceRestartBenchmark.Identity(messageCount: 1_000)
+        try await assertPersistenceChildRejected(.init(phase: .prepare, identity: identity), in: workspace)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: persistenceStore(in: workspace).path))
+    }
+
+    func testPersistenceRestartReadinessRequiresExactReopenReceipt() {
+        typealias Benchmark = PersistenceRestartBenchmark
+        let identity = Benchmark.Identity(messageCount: 1_000)
+        let reopen = Benchmark.Request(phase: .reopen, identity: identity)
+        let time = 11.0
+        let receipt = Benchmark.Receipt(phase: .reopen, launchID: reopen.launchID, identity: identity,
+                                        processID: 200, readyUptime: time)
+        XCTAssertEqual(receipt.validatedElapsed(for: reopen, spawnedAt: 10, observedAt: 12), 1)
+
+        let invalid: [Benchmark.Receipt] = [
+            .init(phase: .prepare, launchID: reopen.launchID, identity: identity, processID: 200, readyUptime: time),
+            .init(phase: .reopen, launchID: UUID(), identity: identity, processID: 200, readyUptime: time),
+            .init(phase: .reopen, launchID: reopen.launchID, identity: .init(messageCount: 1_000),
+                  processID: 200, readyUptime: time),
+            .init(phase: .reopen, launchID: reopen.launchID, identity: identity, processID: 0, readyUptime: time),
+        ]
+        for sample in invalid {
+            XCTAssertNil(sample.validatedElapsed(for: reopen, spawnedAt: 10, observedAt: 12))
+        }
+        XCTAssertNil(receipt.validatedElapsed(for: reopen, spawnedAt: 11, observedAt: 12))
+        XCTAssertNil(receipt.validatedElapsed(for: reopen, spawnedAt: 10, observedAt: 10.5))
+    }
+
+    func testPersistenceRestartChildTimeoutReapsStalledFixture() async throws {
+        try requireIsolatedHost()
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let executable = try workspace.writeCLI("""
+            #!/bin/sh
+            trap '' TERM
+            printf '%s\\n' "$$"
+            exec /bin/sleep 30
+            """)
+        let result = try await launchPersistenceProcess(executable, in: workspace, environment: workspace.environment,
+                                                       timeout: 1)
+        XCTAssertFalse(result.output.succeeded)
+        let pid = try XCTUnwrap(Int32(result.output.trimmedOutput))
+        guard pid > 0 else { return XCTFail("Fixture did not report a valid child PID.") }
+        let isAlive = Darwin.kill(pid, 0)
+        let signalError = errno
+        XCTAssertEqual(isAlive, -1)
+        XCTAssertEqual(signalError, ESRCH)
+        XCTAssertLessThan(result.observedAt - result.spawnedAt, 8)
+    }
+
+    func testMeasurePersistenceRestartToValidatedReadiness() async throws {
+        try requireBenchmark()
+        for count in [1_000, 10_000] {
+            var samples: [Double] = []
+            for _ in 0..<20 {
+                let workspace = try TemporaryTestWorkspace()
+                defer { workspace.cleanUp() }
+                let identity = PersistenceRestartBenchmark.Identity(messageCount: count)
+                let prepared = try await runPersistenceChild(.init(phase: .prepare, identity: identity), in: workspace)
+                let reopened = try await runPersistenceChild(.init(phase: .reopen, identity: prepared.receipt.identity),
+                                                             in: workspace)
+                guard reopened.receipt.processID != prepared.receipt.processID,
+                      reopened.receipt.readyUptime > prepared.receipt.readyUptime else {
+                    return XCTFail("The validated receipt must come from a new process lifetime.")
+                }
+                samples.append(reopened.elapsed)
+            }
+            try attach("persistence-restart-ready-\(count)", unit: "seconds", samples: samples)
+        }
+    }
+
+    private func persistenceStore(in workspace: TemporaryTestWorkspace) -> URL {
+        workspace.directory.appending(path: "profile")
+    }
+
+    private func runPersistenceChild(
+        _ request: PersistenceRestartBenchmark.Request,
+        in workspace: TemporaryTestWorkspace
+    ) async throws -> (receipt: PersistenceRestartBenchmark.Receipt, elapsed: TimeInterval) {
+        let launch = try await launchPersistenceChild(request, in: workspace)
+        guard launch.output.succeeded else {
+            throw ShellError("Persistence benchmark child failed: \(launch.output.failureMessage)")
+        }
+        let receipt = try JSONDecoder().decode(PersistenceRestartBenchmark.Receipt.self, from: launch.output.stdout)
+        let elapsed = try XCTUnwrap(receipt.validatedElapsed(
+            for: request, spawnedAt: launch.spawnedAt, observedAt: launch.observedAt
+        ), "Expected a fresh readiness receipt for \(request.phase).")
+        return (receipt, elapsed)
+    }
+
+    private func assertPersistenceChildRejected(
+        _ request: PersistenceRestartBenchmark.Request,
+        in workspace: TemporaryTestWorkspace
+    ) async throws {
+        let launch = try await launchPersistenceChild(request, in: workspace)
+        XCTAssertEqual(launch.output.status, EXIT_FAILURE, launch.output.failureMessage)
+        XCTAssertTrue(launch.output.stdout.isEmpty)
+    }
+
+    private func launchPersistenceChild(
+        _ request: PersistenceRestartBenchmark.Request,
+        in workspace: TemporaryTestWorkspace
+    ) async throws -> (output: ShellResult, spawnedAt: TimeInterval, observedAt: TimeInterval) {
+        let executable = try XCTUnwrap(Bundle.main.executableURL)
+        let home = workspace.directory.resolvingSymlinksInPath().path
+        var environment = workspace.environment
+        environment["HOME"] = home
+        environment["CFFIXED_USER_HOME"] = home
+        environment["ENSEMBYTE_UNIT_TEST_HOST"] = "1"
+        environment[PersistenceRestartBenchmark.environmentKey] = String(
+            decoding: try JSONEncoder().encode(request), as: UTF8.self
+        )
+        do {
+            return try await launchPersistenceProcess(executable, in: workspace, environment: environment,
+                                                      timeout: request.phase == .prepare ? 60 : 30)
+        } catch {
+            throw ShellError("Could not run persistence benchmark child for \(request.phase): \(error)")
+        }
+    }
+
+    private func launchPersistenceProcess(
+        _ executable: URL,
+        in workspace: TemporaryTestWorkspace,
+        environment: [String: String],
+        timeout: TimeInterval
+    ) async throws -> (output: ShellResult, spawnedAt: TimeInterval, observedAt: TimeInterval) {
+        let start = Mutex<TimeInterval?>(nil)
+        let output = try await Shell.run(executable, [], in: workspace.directory, environment: environment,
+                                         timeout: timeout, outputLimit: 4 * 1024, beforeLaunch: {
+            start.withLock { $0 = ProcessInfo.processInfo.systemUptime }
+        })
+        let finished = ProcessInfo.processInfo.systemUptime
+        return (output, try XCTUnwrap(start.withLock { $0 }), finished)
+    }
+    #endif
+
     @MainActor
     func testStreamBufferMarkdownAndMainQueue() async throws {
         try requireBenchmark()
@@ -320,11 +512,16 @@ final class NativeRuntimeBenchmarkTests: XCTestCase {
     }
 
     private func requireBenchmark() throws {
-        let environment = ProcessInfo.processInfo.environment
         try XCTSkipUnless(
-            EnsembyteApp.isUnitTestHost && environment["ENSEMBYTE_NATIVE_BENCHMARK"] == "1",
+            ProcessInfo.processInfo.environment["ENSEMBYTE_NATIVE_BENCHMARK"] == "1",
             "Use scripts/test_swift.sh --native-benchmark to collect native runtime timings."
         )
+        try requireIsolatedHost()
+    }
+
+    private func requireIsolatedHost() throws {
+        try XCTSkipUnless(EnsembyteApp.isUnitTestHost, "Use the isolated Debug XCTest host.")
+        let environment = ProcessInfo.processInfo.environment
         let home = URL(fileURLWithPath: try XCTUnwrap(environment["HOME"])).resolvingSymlinksInPath()
         let support = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory,
                                                             in: .userDomainMask).first)

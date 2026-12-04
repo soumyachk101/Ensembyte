@@ -14,6 +14,7 @@
 - HydraCookbook+Resolve.swift resolves recipes against installed providers and model catalogs.
 - HydraProcessRestartFixture.swift writes synthetic checkpoints and reconciles them in fresh Debug children on a marked temporary profile.
 - LegacyMigration.swift copies settings and history from the earlier app name once.
+- PersistenceRestartBenchmark.swift measures a fresh Debug child reopening a marked synthetic library and transcript.
 - Storage+Attachments.swift adds imported attachments to the SwiftUI composer binding.
 - UpdateChecker.swift discovers available stable release artifacts.
 - Browser/ owns the in-app browser state and presentation.

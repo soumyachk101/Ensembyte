@@ -157,6 +157,26 @@ The following run used an Apple M5 with 16 GiB RAM, macOS 27.2.1, Python
 The table measures fake Python subprocesses. At higher worker counts the
 same number of messages is divided across more processes.
 
+### Native mock-provider workload
+
+Run this profile from the Swift worktree on a quiet Apple silicon Mac.
+Each of the six workloads splits 1,000 or 10,000 synthetic messages across
+1, 4, or 8 local shell processes. The production Codex adapter reads the
+messages through stdio. The profile measures dispatch to last completion,
+external CPU time and post-batch RSS, and stop to confirmed exit after each
+child acknowledges a separate active turn. RSS sums the child snapshots
+and can count shared pages more than once.
+
+```sh
+scripts/test_swift.sh --native-provider-benchmark "$provider_results"
+xcrun xcresulttool export attachments --path "$provider_results/Test.xcresult" --output-path "$provider_results/Attachments"
+python3 scripts/compare_swift_native_benchmarks.py --provider-workload-only --baseline "$baseline_results" --candidate "$provider_results" --tolerance-percent 25
+```
+
+Repeat the run with a fresh result directory on the same Mac. Each metric
+records 20 samples with median and nearest-rank p95. Both profiles must
+include all 24 metrics.
+
 ### Native runtime benchmarks
 
 From the Swift worktree, run the benchmarks on a quiet Apple silicon Mac.
@@ -181,13 +201,13 @@ metric with median and nearest-rank p95. Set the test result beside its
 | Stream and layout | Times native buffer append/drain, incremental Markdown parsing and SwiftUI offscreen fitting size in the app host. Measures how long a main queue block waits during that combined workload. Interactive frame rate requires a displayed-window profile. |
 | Provider cancellation | Measures the production subprocess stop and wait after a synthetic child acknowledges readiness. The fixture uses no provider account. |
 | Transcript load and salvage | Times warmed reads and partial recovery of disposable 1,000- and 10,000-message histories through the production turn reader. |
+| Persistence restart | One isolated child saves the synthetic library and a 1,000- or 10,000-message transcript. A second child reopens the same profile and validates its identity and transcript. The sample measures spawn to validated readiness. Filesystem caches can remain warm. |
 | Versioned library reopen and recovery | Times reopening a synthetic 1,000-thread library after an injected write interruption before rename. A second metric covers detection of a truncated primary, explicit backup restoration, and a fresh store reopen. Setup and simulated failure writes run outside the timed interval. |
 
 Use `--storage-benchmark` for the transcript load and salvage subset. The
 native host figures describe the measured boundaries. Production startup
 targets, idle background services, input-to-WindowServer presentation,
-display frame rate, and end-to-end process restart require a separate
-interactive profile.
+display frame rate, and end-to-end recovery with normal app services require a separate interactive profile.
 
 To gate regressions, run and export two full native profiles in separate
 result directories on the same quiet Mac. Choose the allowed p95 increase
@@ -198,7 +218,7 @@ python3 scripts/compare_swift_native_benchmarks.py --baseline "$baseline_results
 ```
 
 The gate compares the toolchain and platform recorded in both verification
-files and requires all 20 metrics with matching units and 20 samples each.
+files and requires the original 20 metrics with matching units and 20 samples each. Add `--require-persistence-restart` to require both restart metrics in both profiles.
 It emits JSON with both revisions, working-tree state and per-metric p95
 results. A threshold breach returns a failing exit status. Use fresh, clean
 checkouts for evidence tied to a commit. This gate runs on demand.
