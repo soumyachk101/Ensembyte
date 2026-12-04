@@ -17,6 +17,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - Issue66Tests.swift tests draft recovery, workspace scope, rename and encoding handling, and native editor undo and redo around a concurrent disk edit.
 - HydraCookbookTests.swift tests recipe structure, availability, and effort selection.
 - HydraGoalEffectsTests.swift checks restart worktree preservation, project-scoped recovery fences, and exact forge publication evidence.
+- HydraGoalInterruptionIntegrationTests.swift checks restart recovery across local worktree, fake provider, patch, push, and intercepted merge effects.
 - HydraGoalCheckpointTests.swift tests durable task ownership, bounded retries, restart recovery, and publication evidence.
 - HydraGoalStoreTests.swift checks durable competing claims, stale revisions, and preservation of unreadable goal journals.
 - HydraRuntimeGraphTests.swift tests attempt ownership, retries, timeout reporting, landing ownership, and worktree cleanup.
