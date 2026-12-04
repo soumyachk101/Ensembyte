@@ -7,6 +7,7 @@
 - IDESectionView+Files.swift maps file extensions to tree icons and editor language labels.
 - IDESectionView+Changes.swift polls Git for the active workspace and presents the selected file diff.
 - IDESectionView+Terminal.swift displays the existing terminal session for the active thread.
-- IDETextEditor.swift forwards AppKit typing and completion from the mounted buffer's undo manager to IDEEditorStore.
+- IDEEditorSyntax.swift schedules incremental parsing, applies temporary AppKit colors, and rejects stale outline locations.
+- IDETextEditor.swift forwards typing and undo into IDEEditorStore and routes outline and line navigation to the mounted editor.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md
