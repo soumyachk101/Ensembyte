@@ -109,6 +109,9 @@ The top-level assembly. Knows about everything.
 - App entry and lifecycle, settings model and defaults. GitHubConnection supplies GitHub credentials to the login environment for app-owned GitHub operations. The login environment checks expiry at use and keeps the credential out of terminal and provider processes.
 - Project library, thread runtime, and capture system.
 - The runtime layer: `ThreadRuntime`, `AutoContinue`, and `LimitHandoff` that drive background agent execution and recovery.
+- Account-capable sessions keep their launch account for reuse and reopen. Usage observations retain their account and reading time. Recent history stays in memory for the current app session.
+- A thread document stores the continuation under a per-thread lock. A claim compares the expected disk state before it commits. Automatic continuation checks the bound upstream session and a provider principal. Codex supplies the principal when its account endpoint provides the user ID. A claim restored after restart requires review.
+- An approved handoff commits its destination identity with cancellation of the source wait. Startup restores the unsent draft to that destination and preserves any existing draft or explicit discard.
 - Every feature view: sidebar, chat, composer, changes, terminal, palette, settings, usage, tour.
 - `IDEEditorStore` restores workspace-scoped drafts and presents both the editor and disk changes against the last saved version before overwrite approval. Rename, deletion, and unreadable disk copies leave the editor buffer available for Save Copy when workspace access permits.
 - `IDETextEditor` uses one native undo manager per mounted buffer. AppKit typing and undo/redo completion update the same workspace buffer and use the same save-time revision checks. The Changes tab polls Git independently of editor buffers.

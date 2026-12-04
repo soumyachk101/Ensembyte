@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation and the provider, interaction, and Hydra value models.
- * [OUTPUT]: Defines projects, conversation metadata, and the library snapshot.
+ * [OUTPUT]: Defines projects, conversation metadata with provider account ownership and login principals, and the library snapshot.
  * [POS]: Supplies persisted library data to Storage and project state to App.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -151,6 +151,9 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
     var worktreePath: String?
     var branch: String?
     var providerSessionID: String?
+    var providerAccountID: UUID?
+    /// The verified login that started this session, when the provider supplied a subject.
+    var providerAccountPrincipal: ProviderAccountPrincipal?
     var providerResumeAt: String?
     var isPinned: Bool
     var isArchived: Bool
@@ -282,6 +285,8 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
         worktreePath = container.value(.worktreePath, default: nil)
         branch = container.value(.branch, default: nil)
         providerSessionID = container.value(.providerSessionID, default: nil)
+        providerAccountID = try container.decodeIfPresent(UUID.self, forKey: .providerAccountID)
+        providerAccountPrincipal = container.value(.providerAccountPrincipal, default: nil)
         providerResumeAt = container.value(.providerResumeAt, default: nil)
         isPinned = container.value(.isPinned, default: false)
         isArchived = container.value(.isArchived, default: false)
