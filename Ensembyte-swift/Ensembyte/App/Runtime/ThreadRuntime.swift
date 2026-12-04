@@ -3367,13 +3367,20 @@ final class ThreadRuntime {
         return await hydraGoalJournal.load()
     }
 
-    func beginHydraGoalPublication(operationID: UUID, projectID: UUID, candidateCommit: String,
-                                   remote: String? = nil, sourceBranch: String? = nil, targetBranch: String? = nil) async -> Bool {
-        guard hydraGoalAllowsPublication, let goalID = persistedHydraGoal?.id else { return false }
+    func beginHydraGoalPublication(operationID: UUID, goalID: UUID,
+                                   evidence: HydraCandidateVerification.Evidence, sourceBranch: String) async -> Bool {
+        let candidate = evidence.candidate
+        guard hydraGoalAllowsPublication, persistedHydraGoal?.id == goalID,
+              evidence.permits(candidate: candidate, policy: evidence.policy),
+              let records = Self.hydraCandidateVerificationRecords(evidence) else { return false }
         return await hydraGoalJournal.update(goalID: goalID) {
-            $0.beginPublication(operationID: operationID, projectID: projectID, candidateCommit: candidateCommit,
-                                remote: remote, sourceBranch: sourceBranch, targetBranch: targetBranch,
-                                remoteWriteAuthorized: false, at: .now)
+            for record in records where !$0.verification.contains(record) {
+                guard $0.recordVerification(record) else { return false }
+            }
+            return $0.beginPublication(operationID: operationID, projectID: candidate.projectID,
+                                       candidateCommit: candidate.commit, remote: candidate.remote,
+                                       sourceBranch: sourceBranch, targetBranch: candidate.targetBranch,
+                                       remoteWriteAuthorized: false, at: .now)
         }
     }
 
@@ -3385,9 +3392,15 @@ final class ThreadRuntime {
     }
 
     func installHydraPublicationLaunchGate(
-        _ gate: HydraPublicationLaunchGate, operationID: UUID, goalID: UUID
+        _ gate: HydraPublicationLaunchGate, operationID: UUID? = nil, goalID: UUID? = nil
     ) -> Bool {
-        guard hydraPublicationLaunchGate == nil, hydraGoalPublicationIsAuthorized(operationID, goalID: goalID),
+        let authorized: Bool
+        if let operationID, let goalID {
+            authorized = hydraGoalPublicationIsAuthorized(operationID, goalID: goalID)
+        } else {
+            authorized = operationID == nil && goalID == nil && hydraGoalAllowsPublication && !hydraGraphStopRequested
+        }
+        guard hydraPublicationLaunchGate == nil, authorized,
               app?.settings.registerHydraPublication(gate) == true else { return false }
         hydraPublicationLaunchGate = gate
         return true
@@ -3522,9 +3535,23 @@ final class ThreadRuntime {
         }
     }
 
-    func recordHydraGoalVerification(_ evidence: HydraGoalCheckpoint.VerificationEvidence) async -> Bool {
-        guard let goalID = persistedHydraGoal?.id else { return false }
-        return await hydraGoalJournal.update(goalID: goalID) { $0.recordVerification(evidence) }
+    func recordHydraCandidateVerification(_ evidence: HydraCandidateVerification.Evidence, goalID: UUID) async -> Bool {
+        guard let records = Self.hydraCandidateVerificationRecords(evidence), !records.isEmpty else { return false }
+        return await hydraGoalJournal.update(goalID: goalID) {
+            for record in records where !$0.verification.contains(record) {
+                guard $0.recordVerification(record) else { return false }
+            }
+            return true
+        }
+    }
+
+    private static func hydraCandidateVerificationRecords(
+        _ evidence: HydraCandidateVerification.Evidence
+    ) -> [HydraGoalCheckpoint.VerificationEvidence]? {
+        try? evidence.results.enumerated().map { index, result in
+            try .init(candidateCommit: evidence.candidate.commit, command: "\(index + 1). \(result.command.name)",
+                      exitCode: Int(result.exitCode), recordedAt: evidence.recordedAt, candidate: evidence.candidate)
+        }
     }
 
     private func persistHydraGraphCompletion(

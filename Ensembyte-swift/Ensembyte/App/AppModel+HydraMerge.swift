@@ -1,18 +1,14 @@
 /**
- * [INPUT]: Uses Hydra goal checkpoints, worktree evidence, and guarded forge operations.
- * [OUTPUT]: Claims graph publication before remote writes and records only confirmed merge results.
- * [POS]: Coordinates Hydra's optional automatic repository landing.
+ * [INPUT]: Uses approved project verification, worktree evidence, Hydra journals, and guarded forge operations.
+ * [OUTPUT]: Publishes only verified candidates and sends requests without atomic base guards to manual review.
+ * [POS]: Coordinates Hydra's optional repository publication.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
 import Foundation
 
-// With "Merge when the team is done" on, a Hydra lead's finished job lands by itself: the
-// files the lead and its heads changed go out as a commit on a branch of their own, the
-// branch is pushed, a merge request is opened and merged with the forge's CLI, and the
-// checkout is brought up to date. The checkout never changes branch for any of it: the
-// commit is built from a snapshot of the working tree, so nothing running in the checkout
-// meanwhile is disturbed, and nothing uncommitted that is not the team's goes along.
+// Hydra prepares a commit containing the team's files and verifies it in a detached snapshot
+// before pushing its branch and opening a review request. The source checkout stays in place.
 
 /// A head whose work a merge takes, for the note the merge popover reads.
 struct HydraMergeHead {
@@ -25,7 +21,6 @@ struct HydraMergeHead {
 
 /// What merging one project's share of a Hydra job came to.
 private enum HydraProjectMerge {
-    case merged
     case alreadyOnMain
     case failed
     /// Not now, and nothing to tell: the checkout is mid-rebase or mid-merge, or the lead
@@ -237,8 +232,10 @@ extension AppModel {
         var goalPublicationID: UUID?
         var goalPublicationOwner: UUID?
         var checkedRepository: URL?
+        let verificationLaunch = HydraPublicationLaunchGate()
         let remoteLaunch = HydraPublicationLaunchGate()
         defer {
+            runtime.removeHydraPublicationLaunchGate(verificationLaunch)
             remoteLaunch.revoke()
             runtime.removeHydraPublicationLaunchGate(remoteLaunch)
             if let operationID = goalPublicationID {
@@ -302,10 +299,13 @@ extension AppModel {
 
         do {
             let origin = try await git.verifiedOrigin()
-            checkedRepository = Self.hydraPublicationRepository(origin)
+            guard let publicationRepository = Self.hydraPublicationRepository(origin),
+                  Self.hydraPublicationForge(publicationRepository) != nil else {
+                return fail("Hydra paused publication.", "This remote needs manual publication and merge review.")
+            }
+            checkedRepository = publicationRepository
             let status = await git.status()
             let target = try await git.remoteDefaultBranch(at: origin)
-            let current = status?.branch
             // On the default branch the commit goes to a branch of its own, made and pushed
             // without ever being checked out; on any other branch it is that branch's.
             let branch = Self.hydraBranchName(for: lead)
@@ -314,31 +314,28 @@ extension AppModel {
 
             // A commit landing while the work is prepared (the user's, in a terminal) moves
             // HEAD under it. That is no reason to stop: the work is prepared again on top.
-            var prepared: (commit: String, message: String, files: [DiffFile])?
+            var prepared: (commit: String, head: String, sourceTree: String, message: String, files: [DiffFile])?
             // The text engine writes the message from the patch; a retry with the same
             // patch reuses it rather than asking again.
             var described: (patch: String, message: String)?
             for _ in 0..<3 {
                 let head = try await git.commitHash()
                 advance(.committing)
+                guard let sourceTree = try await Self.hydraPublicationSourceTree(
+                    git: git, selectedPaths: sorted, checkoutHead: head
+                ) else {
+                    return fail("Hydra paused publication.", "Review staged changes to the team's files before publishing.")
+                }
+                guard try await Set(git.changedPaths(from: head, to: sourceTree)).isSubset(of: Set(sorted)) else {
+                    return fail("Hydra paused publication.", "The captured tree includes files outside the team's recorded work.")
+                }
                 // On the default branch the work is built on the remote as it is now, so a
                 // checkout that fell behind never sends a request that conflicts on the forge.
-                var parent = head
-                var tree: String?
-                if remoteBase != head {
-                    let remote = remoteBase
-                    guard let rebased = try await git.captureTree(paths: sorted, onto: remote, from: head) else {
-                        let files = sorted.count == 1 ? "a file" : "files"
-                        return fail("Hydra did not merge: `\(target)` changed the same lines.", "The remote changed \(files) the team changed too, in the same places. The work is in the checkout: bring `\(target)` in (`git pull`), settle the overlap, and the merge goes out by itself.")
-                    }
-                    parent = remote
-                    tree = rebased.tree
-                }
-                let captured: String
-                if let tree {
-                    captured = tree
-                } else {
-                    captured = try await git.captureTree(paths: sorted)
+                let parent = remoteBase
+                guard let captured = try await git.hydraPublicationTree(
+                    sourceTree: sourceTree, checkoutHead: head, targetHead: remoteBase
+                ) else {
+                    return fail("Hydra paused publication.", "The target and candidate changed the same files. Sync the checkout and review the overlap.")
                 }
                 // A lead can resume while gathering or capturing files: it has work under
                 // way again, and this job goes out with it once it finishes.
@@ -351,13 +348,11 @@ extension AppModel {
                 }
 
                 guard let checkpoint = runtime.hydraUnmergedTurns.last?.endCheckpoint,
-                      try Set(sorted).isDisjoint(with: await git.changedPaths(from: checkpoint, to: captured))
+                      try Set(sorted).isDisjoint(with: await git.changedPaths(from: checkpoint, to: sourceTree))
                 else {
                     return fail("Hydra paused the merge.", "The captured files differ from the turn checkpoint. Review them before publishing.")
                 }
                 let patch = (try? await git.diff(from: parent, to: captured)) ?? ""
-                // A whole job's patch is big and parsing it counts every line: off the main
-                // actor, so the chat stays live while the work goes out.
                 let files = await Task.detached(priority: .utility) { DiffParser.parse(patch) }.value
                 advance(.describing)
                 let message: String
@@ -371,80 +366,121 @@ extension AppModel {
                 // Writing the branch to a commit prepared from `head` drops anything committed
                 // since: HEAD is read again, and a checkout that moved is prepared again.
                 guard try await git.commitHash() == head else { continue }
-                prepared = (commit, message, files)
+                prepared = (commit, head, sourceTree, message, files)
                 break
             }
             guard let prepared else {
-                return fail("Hydra did not merge: the checkout kept moving.", "Commits kept landing on `\(current ?? target)` while the team's work was prepared. The work is in the checkout and goes out on the next try.", retryable: true)
+                return fail("Hydra did not merge: the checkout kept moving.", "Commits kept landing on `\(status?.branch ?? target)` while the team's work was prepared. The work is in the checkout and goes out on the next try.", retryable: true)
             }
-            let files = prepared.files
             let subject = TextCleanup.singleLine(prepared.message, limit: 72)
 
             let remote = try await git.remoteBranchHead(branch, at: origin)
             let pendingRef = "refs/ensembyte/pending-push/\(branch)"
             let sentRef = "refs/ensembyte/pushed/\(branch)"
+            let reviewRef = "refs/ensembyte/requested-review/\(branch)"
             let pending = try? await git.commitHash(of: pendingRef)
             let sent = try? await git.commitHash(of: sentRef)
             guard remote == sent || remote == pending else { throw GitError.staleRemoteBranch }
-            guard mayWriteRemote() else { return .deferred }
-            var publicationRepository: URL?
-            if let goal = runtime.persistedHydraGoal,
-               work.turnIDs.contains(goal.sourceTurnID) || !Set(work.headIDs).isDisjoint(with: goal.tasks.flatMap {
-                   $0.attempts.compactMap(\.binding.headID)
-               }) {
-                guard let repository = checkedRepository,
-                      Self.hydraPublicationForge(repository) != nil else {
-                    return fail("Hydra paused publication.", "This remote cannot verify the exact goal publication.")
+            if let remote, (try? await git.commitHash(of: reviewRef)) == remote,
+               try await git.commitHash(of: "\(remote)^") == remoteBase,
+               try await git.treeHash(of: remote) == git.treeHash(of: prepared.commit) {
+                return .deferred
+            }
+            guard let policy = settings.hydraVerificationPolicy(for: project) else {
+                return fail("Hydra paused publication.", "Approve verification commands for this project before publishing.")
+            }
+            guard mayWriteRemote(),
+                  runtime.installHydraPublicationLaunchGate(verificationLaunch) else { return .deferred }
+            let candidate = try HydraCandidateVerification.Candidate(
+                projectID: project.id, commit: prepared.commit, targetCommit: remoteBase,
+                remote: publicationRepository.absoluteString, targetBranch: target
+            )
+            let goal = runtime.persistedHydraGoal.flatMap { goal in
+                let owned = work.turnIDs.contains(goal.sourceTurnID) || !Set(work.headIDs).isDisjoint(with: goal.tasks.flatMap {
+                    $0.attempts.compactMap(\.binding.headID)
+                })
+                return owned ? goal : nil
+            }
+            let verifyAuthorization: @Sendable () async -> Bool = { [self, runtime, projectID = project.id] in
+                await hydraMayWriteVerifiedRemote(runtime, projectID: projectID, repository: publicationRepository,
+                                                  policy: policy, operationID: nil, goalID: nil)
+            }
+            runtime.hydraMergeStage = stage("Verifying the exact candidate")
+            let evidence: HydraCandidateVerification.Evidence
+            do {
+                let root = Git(policy.repositoryPath)
+                let commonDirectoryArguments = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+                let sourceObjects = try await git.output(commonDirectoryArguments)
+                guard try await root.output(commonDirectoryArguments) == sourceObjects else {
+                    return fail("Hydra paused publication.", "The checkout is no longer part of the approved project repository.")
                 }
-                let check = try await git.run(["diff", "--no-ext-diff", "--no-textconv", "--check",
-                                              "\(prepared.commit)^", prepared.commit, "--"], timeout: 20)
-                let evidence = try HydraGoalCheckpoint.VerificationEvidence(
-                    candidateCommit: prepared.commit, command: "git diff --check", exitCode: Int(check.status), recordedAt: .now
-                )
-                guard await runtime.recordHydraGoalVerification(evidence), check.succeeded, mayWriteRemote(),
-                      runtime.persistedHydraGoal?.id == goal.id else {
-                    return fail("Hydra paused publication.", "The candidate did not pass its recorded Git diff check.")
-                }
+                evidence = try await HydraCandidateVerifier.verify(candidate, policy: policy, repository: root.directory,
+                                                                   authorize: verifyAuthorization, launchGate: verificationLaunch)
+            } catch is CancellationError {
+                return fail("Hydra paused verification.", "Verification was cancelled before publication.")
+            } catch {
+                return fail("Hydra paused verification.", error.localizedDescription)
+            }
+            runtime.removeHydraPublicationLaunchGate(verificationLaunch)
+            guard evidence.permits(candidate: candidate, policy: policy) else {
+                if let goal { _ = await runtime.recordHydraCandidateVerification(evidence, goalID: goal.id) }
+                let detail = evidence.failedResult.map { "\($0.command.name) exited with status \($0.exitCode)." }
+                return fail("Hydra paused publication.", detail ?? "Verification did not produce a successful result for the candidate.")
+            }
+            guard await verifyAuthorization(),
+                  await Self.hydraPublicationSnapshotIsCurrent(
+                    git: git, origin: origin, target: target, targetCommit: remoteBase,
+                    checkoutHead: prepared.head, selectedPaths: sorted, sourceTree: prepared.sourceTree
+                  ) else {
+                return fail("Hydra paused publication.", "The checkout or target changed during verification.", retryable: true)
+            }
+            if let goal {
                 let operationID = UUID()
                 guard await runtime.beginHydraGoalPublication(
-                    operationID: operationID, projectID: project.id, candidateCommit: prepared.commit,
-                    remote: repository.absoluteString, sourceBranch: branch, targetBranch: target
+                    operationID: operationID, goalID: goal.id, evidence: evidence, sourceBranch: branch
                 ) else { return .deferred }
-                publicationRepository = repository
                 goalPublicationID = operationID
                 goalPublicationOwner = goal.id
                 guard runtime.installHydraPublicationLaunchGate(remoteLaunch, operationID: operationID, goalID: goal.id),
                       await runtime.recordHydraGoalPublicationMayLaunch(operationID: operationID) else {
                     return fail("Hydra paused publication.", "The journal did not authorize the remote write.")
                 }
+            } else {
+                guard runtime.installHydraPublicationLaunchGate(remoteLaunch) else { return .deferred }
             }
             guard mayWriteRemote() else { return fail("Hydra paused publication.", "The goal or merge settings changed.") }
-            let authorize: @Sendable () async -> Bool = { [self, runtime, projectID = project.id, repository = checkedRepository,
+            let authorize: @Sendable () async -> Bool = { [self, runtime, projectID = project.id,
                                                           operationID = goalPublicationID, goalID = goalPublicationOwner] in
-                await hydraMayWriteRemote(runtime, projectID: projectID, repository: repository,
-                                          operationID: operationID, goalID: goalID)
+                guard await Self.hydraPublicationSnapshotIsCurrent(
+                    git: git, origin: origin, target: target, targetCommit: remoteBase,
+                    checkoutHead: prepared.head, selectedPaths: sorted, sourceTree: prepared.sourceTree
+                ) else { return false }
+                return await hydraMayWriteVerifiedRemote(runtime, projectID: projectID, repository: publicationRepository,
+                                                         policy: policy, operationID: operationID, goalID: goalID)
             }
             try await git.updateRef(pendingRef, to: prepared.commit, expecting: pending)
-            guard mayWriteRemote() else { return fail("Hydra paused publication.", "The goal or merge settings changed.") }
             advance(.pushing)
             try await git.pushBranch(branch, commit: prepared.commit, expectingRemoteHead: remote, origin: origin,
-                                     authorizeEffect: authorize, launchGate: publicationRepository == nil ? nil : remoteLaunch)
+                                     authorizeEffect: authorize, launchGate: remoteLaunch)
             try await git.updateRef(sentRef, to: prepared.commit, expecting: sent)
 
             guard mayWriteRemote() else { return fail("Hydra paused publication.", "The goal or merge settings changed.") }
-            let body = mergeRequestBody(for: lead, files: files, through: Set(work.turnIDs), runtime: runtime)
+            let body = mergeRequestBody(for: lead, files: prepared.files, through: Set(work.turnIDs), runtime: runtime)
             advance(.opening)
             let requestURL: URL?
             do {
-                if let publicationRepository {
-                    try await git.requireHydraPublicationHead(branch, commit: prepared.commit, origin: origin)
-                    guard mayWriteRemote() else { throw CancellationError() }
-                    requestURL = try await createPinnedHydraRequest(repository: publicationRepository, git: git,
-                                                                    title: subject, body: body, source: branch, target: target,
-                                                                    remoteLaunch: remoteLaunch)
-                } else {
-                    requestURL = try await hydraCreateMergeRequest(git: git, title: subject, body: body, source: branch, target: target)
-                }
+                requestURL = try await createPinnedHydraRequest(
+                    repository: publicationRepository, git: git, title: subject, body: body,
+                    source: branch, target: target, remoteLaunch: remoteLaunch,
+                    authorize: {
+                        do {
+                            try await git.requireHydraPublicationHead(branch, commit: prepared.commit, origin: origin)
+                        } catch {
+                            return false
+                        }
+                        return await authorize()
+                    }
+                )
             } catch let error as HydraMergeRequestError {
                 if case .gitLabAuth = error {
                     return fail("Hydra pushed \(branch) but could not open a merge request.", error.localizedDescription)
@@ -453,75 +489,75 @@ extension AppModel {
             } catch {
                 return fail("Hydra pushed \(branch) but could not open a merge request.", "\(error.localizedDescription)\n\nThe work is in the checkout and on `\(branch)`; the next try opens the request.", retryable: true)
             }
-            guard let url = requestURL,
-                  let link = MergeRequestLink(url: url) else {
+            guard let url = requestURL, let link = MergeRequestLink(url: url),
+                  Self.hydraRequest(link, belongsTo: publicationRepository) else {
                 return fail("Hydra pushed \(branch) but could not open a merge request.", "The forge did not say where the request is. The next try opens it again.", retryable: true)
             }
-            if let publicationRepository, let operationID = goalPublicationID {
-                guard Self.hydraRequest(link, belongsTo: publicationRepository),
-                      await runtime.recordHydraGoalPublicationRequest(operationID: operationID, requestURL: url) else {
+            if let operationID = goalPublicationID {
+                guard await runtime.recordHydraGoalPublicationRequest(operationID: operationID, requestURL: url) else {
                     return fail("Hydra paused publication.", "The returned request could not be bound to the goal.")
                 }
             }
-            advance(.merging)
-            do {
-                guard mayWriteRemote() else { throw GitError.mergeNeedsManualReview }
-                try await git.mergePullRequest(
-                    link, origin: origin, source: branch, target: target, expectedHead: prepared.commit,
-                    authorizeEffect: authorize, launchGate: publicationRepository == nil ? nil : remoteLaunch
-                )
-            } catch GitError.unexpectedMergeTarget {
-                return fail("Hydra paused the merge.", GitError.unexpectedMergeTarget.localizedDescription, label: link.label, url: url)
-            } catch GitError.mergeNeedsManualReview {
-                return fail("Hydra paused the merge.", GitError.mergeNeedsManualReview.localizedDescription, label: link.label, url: url)
-            } catch {
-                return fail("Hydra opened \(link.label) but could not merge it.", "\(url.absoluteString)\n\n\(error.localizedDescription)\n\nThe next try brings the request up to date with `\(target)` and merges it.", label: link.label, url: url, retryable: true)
+            guard await observeHydraPublication(link, checkout: checkout, head: prepared.commit, source: branch, target: target) == .open else {
+                return fail("Hydra paused publication.", "Check that the request matches the verified branch and commit.",
+                            label: link.label, url: url)
             }
-
-            let mergedRef = "refs/ensembyte/merged/\(branch)"
             if let operationID = goalPublicationID {
-                guard let merge = await verifiedHydraPublicationMerge(link, checkout: checkout, head: prepared.commit,
-                                                                      source: branch, target: target),
-                      await runtime.finishHydraGoalPublication(operationID: operationID, mergeCommit: merge) else {
-                    return fail("Hydra could not record the merge outcome.", "The exact merge commit could not be confirmed.", label: link.label, url: url)
+                guard await runtime.markHydraGoalPublicationUncertain(operationID: operationID) else {
+                    return fail("Hydra paused publication.", "Check the open request and the goal journal.", label: link.label, url: url)
                 }
                 goalPublicationID = nil
-                try? await git.updateRef(mergedRef, to: prepared.commit)
-            } else {
-                try await git.updateRef(mergedRef, to: prepared.commit)
             }
-
-            var lines = ["\(url.absoluteString)", "", Self.filesLine(files) + " landed on `\(target)` from `\(branch)`."]
-            if !work.heads.isEmpty {
-                lines.append("")
-                lines.append("Heads")
-                for head in work.heads {
-                    if head.files.isEmpty {
-                        lines.append("- \(head.name) (\(head.index)): \(head.task) — no files")
-                    } else {
-                        lines.append("- \(head.name) (\(head.index)): \(head.task) — \(head.files.count == 1 ? "1 file" : "\(head.files.count) files"): \(head.files.joined(separator: ", "))")
-                    }
-                }
-            }
-            // What the merge left out (files written outside the checkout, build output,
-            // ignored or missing paths, a sibling chat's files) is not said: none of it
-            // was this merge's to take, and every line about it read as if something
-            // had gone wrong.
-            advance(.syncing)
-            let checkoutStatus = try? await git.output(["status", "--porcelain", "--untracked-files=all"])
-            if current == target, checkoutStatus?.isEmpty == true, (try? await git.pullFastForward()) != nil {
-                lines.append("The checkout is up to date.")
-            } else {
-                lines.append("The local checkout and index were preserved. Sync them when ready.")
-            }
-            runtime.recordHydraMerge(HydraMergeRecord(at: .now, outcome: .merged, project: project.name, label: link.label, url: url, files: files.count, detail: nil))
-            note(leadID, title("Hydra merged \(link.label)"), lines.joined(separator: "\n"))
-            existingRuntime(for: leadID)?.noteDiffChanged()
-            return .merged
+            try? await git.updateRef(reviewRef, to: prepared.commit)
+            // The supported forge merge APIs can pin a source SHA, but cannot pin the
+            // base SHA in the same server-side transaction. Hand review back to the user.
+            let commands = evidence.results.map(\.command.name).joined(separator: ", ")
+            return fail("Hydra opened \(link.label) for review.",
+                        "\(url.absoluteString)\n\n\(commands) passed for `\(candidate.commit)` against `\(candidate.targetCommit)`. Review and merge the request on the forge. The automated merge API cannot require the verified target commit.",
+                        label: link.label, url: url)
         } catch GitError.staleRemoteBranch {
             return fail("Hydra paused the merge.", GitError.staleRemoteBranch.localizedDescription)
+        } catch is CancellationError {
+            return fail("Hydra paused publication.", "Verification, the checkout, or the target changed before publication.", retryable: !Task.isCancelled)
         } catch {
             return fail("Hydra could not merge the team's work.", "\(error.localizedDescription)\n\nThe work is in the checkout; the next try sends it again.", retryable: true)
+        }
+    }
+
+    private func hydraMayWriteVerifiedRemote(
+        _ runtime: ThreadRuntime, projectID: UUID, repository: URL, policy: HydraCandidateVerification.Policy,
+        operationID: UUID?, goalID: UUID?
+    ) -> Bool {
+        guard let project = project(projectID), settings.hydraVerificationPolicy(for: project) == policy else { return false }
+        return hydraMayWriteRemote(runtime, projectID: projectID, repository: repository,
+                                   operationID: operationID, goalID: goalID)
+    }
+
+    nonisolated static func hydraPublicationSourceTree(
+        git: Git, selectedPaths: [String], checkoutHead: String
+    ) async throws -> String? {
+        let staged = try await git.output(["diff", "--cached", "--name-only", "--no-renames", "-z"])
+        guard Set(selectedPaths).isDisjoint(with: staged.split(separator: "\0").map(String.init)) else { return nil }
+        return try await git.captureTree(paths: selectedPaths, onto: checkoutHead, from: checkoutHead)?.tree
+    }
+
+    nonisolated static func hydraPublicationSnapshotIsCurrent(
+        git: Git, origin: String, target: String, targetCommit: String,
+        checkoutHead: String, selectedPaths: [String], sourceTree: String
+    ) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        do {
+            guard try await git.verifiedOrigin() == origin,
+                  !(await git.hasOperationInProgress()),
+                  try await git.commitHash() == checkoutHead,
+                  let currentTree = try await hydraPublicationSourceTree(git: git, selectedPaths: selectedPaths, checkoutHead: checkoutHead),
+                  currentTree == sourceTree,
+                  try await git.commitHash() == checkoutHead,
+                  try await git.remoteDefaultBranch(at: origin) == target,
+                  try await git.remoteBranchHead(target, at: origin) == targetCommit else { return false }
+            return !Task.isCancelled
+        } catch {
+            return false
         }
     }
 
@@ -578,7 +614,7 @@ extension AppModel {
 
     private func createPinnedHydraRequest(
         repository: URL, git: Git, title: String, body: String, source: String, target: String,
-        remoteLaunch: HydraPublicationLaunchGate
+        remoteLaunch: HydraPublicationLaunchGate, authorize: @Sendable () async -> Bool
     ) async throws -> URL? {
         let tool: String
         let args: [String]
@@ -600,10 +636,15 @@ extension AppModel {
             throw GitError.mergeNeedsManualReview
         }
         guard let executable = LoginEnvironment.which(tool) else { throw ShellError("\(tool) was not found on your PATH.") }
+        guard await authorize(), !Task.isCancelled else { throw CancellationError() }
         let result = try await Shell.run(executable, args, in: git.directory, environment: environment, timeout: 300,
                                          launchGate: remoteLaunch)
         if !result.succeeded, let existing = Git.existingRequestURL(in: result, web: repository) {
             return existing
+        }
+        if !result.succeeded, tool == "glab", Self.isGitLabAuthFailure(result) {
+            throw HydraMergeRequestError.gitLabAuth(host: repository.host ?? "GitLab", branch: source,
+                                                     detail: result.failureMessage)
         }
         try Git.check(result)
         return Self.hydraMergeRequestURL(from: result)
@@ -622,6 +663,7 @@ extension AppModel {
               let result = await observeHydraPublication(request, checkout: checkout, head: record.candidateCommit,
                                                           source: source, target: target) else { return false }
         switch result {
+        case .open: return false
         case .merged(let commit):
             return await runtime.resolveHydraGoalPublication(operationID: operationID, mergeCommit: commit)
         case .closedWithoutMerge:
@@ -632,16 +674,8 @@ extension AppModel {
         }
     }
 
-    private func verifiedHydraPublicationMerge(
-        _ request: MergeRequestLink, checkout: String, head: String, source: String, target: String
-    ) async -> String? {
-        guard case .merged(let commit)? = await observeHydraPublication(
-            request, checkout: checkout, head: head, source: source, target: target
-        ) else { return nil }
-        return commit
-    }
-
     private enum HydraPublicationObservation: Equatable {
+        case open
         case merged(String)
         case closedWithoutMerge
     }
@@ -705,6 +739,7 @@ extension AppModel {
             guard let value = try? JSONDecoder().decode(Response.self, from: data),
                   value.headRefOid == head, value.headRefName == source,
                   value.baseRefName == target, !value.isCrossRepository else { return nil }
+            if value.state == "OPEN" { return .open }
             if value.state == "CLOSED", value.mergeCommit == nil { return .closedWithoutMerge }
             guard value.state == "MERGED" else { return nil }
             merge = value.mergeCommit?.oid
@@ -721,6 +756,7 @@ extension AppModel {
             guard let value = try? JSONDecoder().decode(Response.self, from: data),
                   value.sha == head, value.source_branch == source,
                   value.target_branch == target, value.source_project_id == value.target_project_id else { return nil }
+            if value.state == "opened" { return .open }
             if value.state == "closed", value.merge_commit_sha == nil { return .closedWithoutMerge }
             guard value.state == "merged" else { return nil }
             merge = value.merge_commit_sha
@@ -746,87 +782,11 @@ extension AppModel {
         }
     }
 
-    /// Opens the merge request for a Hydra branch. On GitLab this wraps `glab mr create`
-    /// rather than calling `Git.createPullRequest` straight: glab answers a missing or
-    /// expired token with `401 Unauthorized` next to a recovery file, which used to land in
-    /// the timeline as-is. The token is checked with `glab auth status` first, a 401
-    /// re-checks it (it may have been refreshed while the push ran) and otherwise tells
-    /// the user how to sign in again, and any other failure that left a recovery file is
-    /// retried once with `--recover` so its saved options are picked up. Squash and
-    /// source-branch removal are explicit for GitLab team merges.
-    private func hydraCreateMergeRequest(git: Git, title: String, body: String, source: String, target: String) async throws -> URL? {
-        guard await git.forge() == .gitlab, LoginEnvironment.which("glab") != nil else {
-            return try await git.createPullRequest(title: title, body: body, source: source, target: target)
-        }
-        let host = await git.remoteWebURL()?.host ?? "your GitLab host"
-        // An explicit project keeps glab from resolving the wrong one; it names the same
-        // origin remote glab would use on its own. Any credentials embedded in the remote
-        // stay out of the arguments.
-        var arguments = ["mr", "create", "--title", title, "--description", body, "--yes", "--squash-before-merge"]
-        if var web = await git.remoteWebURL(), web.host != nil {
-            if web.user != nil, var components = URLComponents(url: web, resolvingAgainstBaseURL: false) {
-                components.user = nil
-                components.password = nil
-                if let stripped = components.url { web = stripped }
-            }
-            arguments += ["--repo", web.absoluteString]
-        }
-        arguments += ["--source-branch", source, "--target-branch", target]
-
-        // No token on file means `mr create` can only fail with a 401: say how to sign in
-        // instead of running into it.
-        if let detail = await hydraGitLabAuthFailure(in: git.directory) {
-            throw HydraMergeRequestError.gitLabAuth(host: host, branch: source, detail: detail)
-        }
-
-        var failure = try await Shell.run(tool: "glab", arguments, in: git.directory, timeout: 300)
-        if failure.succeeded { return Self.hydraMergeRequestURL(from: failure) }
-        // The chat's branch already has an open request from an earlier try: the push just
-        // brought it up to date, so that request is the one to merge.
-        if let existing = Git.existingRequestURL(in: failure, web: await git.remoteWebURL()) { return existing }
-        if Self.isGitLabAuthFailure(failure) {
-            // The token may have been refreshed while the push ran: check again before
-            // giving up, and retry with the explicit options when it is good now.
-            if await hydraGitLabAuthFailure(in: git.directory) == nil {
-                let retry = try await Shell.run(tool: "glab", arguments, in: git.directory, timeout: 300)
-                if retry.succeeded { return Self.hydraMergeRequestURL(from: retry) }
-                failure = retry
-            }
-            if Self.isGitLabAuthFailure(failure) {
-                throw HydraMergeRequestError.gitLabAuth(host: host, branch: source, detail: failure.failureMessage)
-            }
-        }
-        // A failure that saved its options is retried once with `--recover`, which loads
-        // them back from the recovery file.
-        if Self.mentionsRecoverFile(failure) {
-            let retry = try await Shell.run(tool: "glab", arguments + ["--recover"], in: git.directory, timeout: 300)
-            if retry.succeeded { return Self.hydraMergeRequestURL(from: retry) }
-            failure = retry
-        }
-        throw HydraMergeRequestError.creationFailed(failure.failureMessage)
-    }
-
-    /// The reason `glab auth status` gives for not being signed in, or nil when the token
-    /// is good. Runs in the checkout so glab checks the host the merge goes to.
-    private func hydraGitLabAuthFailure(in directory: URL) async -> String? {
-        // A throw means glab itself could not run here; let the creation attempt surface
-        // that. A non-zero exit is glab reporting it is not signed in.
-        guard let status = try? await Shell.run(tool: "glab", ["auth", "status"], in: directory, timeout: 30) else { return nil }
-        if status.succeeded { return nil }
-        let message = status.failureMessage
-        return message.isEmpty ? "glab is not signed in to this GitLab host." : message
-    }
-
     /// Whether glab's output is an authentication refusal: the 401 the merge used to fail with.
     private static func isGitLabAuthFailure(_ result: ShellResult) -> Bool {
         let text = (result.output + "\n" + result.errorOutput).lowercased()
         return text.contains("401") || text.contains("unauthorized")
             || (text.contains("authentication") && (text.contains("failed") || text.contains("expired") || text.contains("invalid") || text.contains("required")))
-    }
-
-    /// Whether glab's output points at a recovery file its failed creation left behind.
-    private static func mentionsRecoverFile(_ result: ShellResult) -> Bool {
-        (result.output + "\n" + result.errorOutput).lowercased().contains("recover")
     }
 
     /// The merge request's page in glab's output, parsed the same way `Git` does.
@@ -1189,12 +1149,6 @@ extension AppModel {
         note(leadID, "Hydra has no files left to merge.", "The checkout has no remaining changes from this job to send. No new merge request was needed.")
     }
 
-    private static func filesLine(_ files: [DiffFile]) -> String {
-        let additions = files.reduce(0) { $0 + $1.additions }
-        let deletions = files.reduce(0) { $0 + $1.deletions }
-        return "\(files.count == 1 ? "1 file" : "\(files.count) files") (+\(additions) −\(deletions))"
-    }
-
     /// A note from Hydra in the lead's timeline, and word of it when the chat is out of view.
     private func note(_ leadID: UUID, _ title: String, _ body: String) {
         // The note lands under the id the merging pill has been drawn with, so the timeline
@@ -1218,15 +1172,11 @@ extension AppModel {
 private enum HydraMergeRequestError: LocalizedError {
     /// glab is not signed in, or GitLab answered 401: the token is missing or expired.
     case gitLabAuth(host: String, branch: String, detail: String)
-    /// glab failed for any other reason, recovery retry included.
-    case creationFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .gitLabAuth(let host, let branch, let detail):
             return "GitLab refused the login (401 Unauthorized) for \(host): the token glab signs in with is missing or expired.\n\n\(detail)\n\nSign back in with `glab auth login --hostname \(host)` (or export a valid GITLAB_TOKEN), then ask for the merge again. The branch `\(branch)` is already pushed, so the team's work is safe."
-        case .creationFailed(let message):
-            return message
         }
     }
 }

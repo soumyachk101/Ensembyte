@@ -15,9 +15,12 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - IDEConflictOverwriteTests.swift checks byte-for-byte backups, review revisions, and editor state after an approved overwrite.
 - IDESaveAsTests.swift checks exclusive file creation, source preservation, and workspace boundaries.
 - Issue66Tests.swift tests draft recovery, workspace scope, rename and encoding handling, and native editor undo and redo around a concurrent disk edit.
+- HydraCandidateVerificationTests.swift verifies exact detached checkouts, evidence identity, validation failures, launch revocation, and timeout with local Git.
 - HydraCookbookTests.swift tests recipe structure, availability, and effort selection.
+- HydraVerificationSettingsTests.swift checks that project-scoped verification requires approval and supports persistent revocation.
 - HydraGoalEffectsTests.swift checks restart worktree preservation, project-scoped recovery fences, and exact forge publication evidence.
 - HydraGoalInterruptionIntegrationTests.swift checks restart recovery across local worktree, fake provider, patch, push, and intercepted merge effects.
+- HydraPublicationVerificationIntegrationTests.swift checks that publication denies target movement and concurrent edits to candidate paths.
 - HydraGoalCheckpointTests.swift tests durable task ownership, bounded retries, restart recovery, and publication evidence.
 - HydraGoalStoreTests.swift checks durable competing claims, stale revisions, and preservation of unreadable goal journals.
 - HydraRuntimeGraphTests.swift tests attempt ownership, retries, timeout reporting, landing ownership, and worktree cleanup.

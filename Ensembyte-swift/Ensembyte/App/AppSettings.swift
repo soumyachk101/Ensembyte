@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Reads preferences from UserDefaults through the CaptureRun suite when active.
- * [OUTPUT]: Provides observable preferences and revokes registered Hydra publication launches on opt-out.
+ * [OUTPUT]: Provides observable preferences and project-scoped Hydra verification approvals.
  * [POS]: Stores app-wide preferences for settings views and runtime consumers.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -186,6 +186,7 @@ final class AppSettings {
         static let hydraAlwaysHeads = "hydraAlwaysHeads"
         static let hydraIsolateHeads = "hydraIsolateHeads"
         static let hydraAutoMerge = "hydraAutoMerge"
+        static let hydraVerificationApprovals = "hydraVerificationApprovals"
         static let hydraReviewHeads = "hydraReviewHeads"
         static let hydraAutoClearFinished = "hydraAutoClearFinished"
         static let hydraAutoHidesIdleHeads = "hydraAutoHidesIdleHeads"
@@ -215,6 +216,7 @@ final class AppSettings {
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var hydraPublicationGates: [ObjectIdentifier: HydraPublicationLaunchGate] = [:]
+    private var hydraVerificationApprovals: [String: HydraCandidateVerification.Policy] = [:]
 
     /// The provider last chosen in a composer's model picker (or by a Hydra pair): what a
     /// new thread starts on when there is no thread to follow. Not a setting of its own
@@ -666,12 +668,55 @@ final class AppSettings {
     /// merge request and lands, and the checkout is brought up to date. Off unless asked.
     var hydraAutoMerge: Bool {
         didSet {
-            if !hydraAutoMerge {
-                for gate in hydraPublicationGates.values { gate.revoke() }
-                hydraPublicationGates.removeAll()
-            }
+            if !hydraAutoMerge { revokeHydraPublicationLaunches() }
             defaults.set(hydraAutoMerge, forKey: Key.hydraAutoMerge)
         }
+    }
+
+    func hydraVerificationPolicy(for project: Project) -> HydraCandidateVerification.Policy? {
+        guard project.path.hasPrefix("/"),
+              let approved = hydraVerificationApprovals[project.id.uuidString],
+              approved.projectID == project.id,
+              approved.repositoryPath == HydraCandidateVerification.Command.canonicalPath(project.path) else { return nil }
+        return approved
+    }
+
+    func approveHydraVerification(for project: Project, commands: [HydraCandidateVerification.Command]) throws {
+        guard project.path.hasPrefix("/") else { throw CocoaError(.fileReadInvalidFileName) }
+        let policy = try HydraCandidateVerification.Policy(
+            projectID: project.id, repositoryPath: project.path, commands: commands
+        )
+        let key = project.id.uuidString
+        guard hydraVerificationApprovals[key] != policy else { return }
+        var approvals = hydraVerificationApprovals
+        approvals[key] = policy
+        let data = try JSONEncoder().encode(approvals)
+        guard data.count <= Self.hydraVerificationApprovalBytes else { throw CocoaError(.fileWriteOutOfSpace) }
+        revokeHydraPublicationLaunches()
+        hydraVerificationApprovals = approvals
+        defaults.set(data, forKey: Key.hydraVerificationApprovals)
+    }
+
+    func revokeHydraVerification(for project: Project) {
+        guard hydraVerificationApprovals[project.id.uuidString] != nil else { return }
+        revokeHydraPublicationLaunches()
+        hydraVerificationApprovals.removeValue(forKey: project.id.uuidString)
+        store(hydraVerificationApprovals, forKey: Key.hydraVerificationApprovals)
+    }
+
+    private static let hydraVerificationApprovalBytes = 1_048_576
+
+    private static func loadHydraVerificationApprovals(from defaults: UserDefaults) -> [String: HydraCandidateVerification.Policy] {
+        guard let data = defaults.data(forKey: Key.hydraVerificationApprovals),
+              data.count <= hydraVerificationApprovalBytes,
+              let approvals = try? JSONDecoder().decode([String: HydraCandidateVerification.Policy].self, from: data)
+        else { return [:] }
+        return approvals
+    }
+
+    private func revokeHydraPublicationLaunches() {
+        for gate in hydraPublicationGates.values { gate.revoke() }
+        hydraPublicationGates.removeAll()
     }
 
     func registerHydraPublication(_ gate: HydraPublicationLaunchGate) -> Bool {
@@ -891,6 +936,7 @@ final class AppSettings {
             to: Self.hydraGraphProviderSlotsRange
         )
         hydraAutoMerge = defaults.object(forKey: Key.hydraAutoMerge) as? Bool ?? false
+        hydraVerificationApprovals = Self.loadHydraVerificationApprovals(from: defaults)
         hydraReviewHeads = defaults.object(forKey: Key.hydraReviewHeads) as? Bool ?? false
         hydraAutoClearFinished = defaults.object(forKey: Key.hydraAutoClearFinished) as? Bool ?? false
         hydraAutoHidesIdleHeads = defaults.object(forKey: Key.hydraAutoHidesIdleHeads) as? Bool ?? false

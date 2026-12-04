@@ -7,9 +7,10 @@
 - FileChangeSummary.swift counts file changes for turn summaries.
 - GitHub.swift defines GitHub resource, authentication, and redacted error models.
 - Hydra.swift defines Hydra configuration, head records, delegation briefs, and prompt admission.
+- HydraCandidateVerification.swift binds locally approved commands and observed results to the exact candidate, target, and project.
 - HydraCookbook.swift defines provider and model recipes for Hydra pairs.
 - HydraDelegationStream.swift decodes legacy delegation entries as they arrive.
-- HydraGoalCheckpoint.swift records goal definitions, owned operations, outcomes, and retained effect fences.
+- HydraGoalCheckpoint.swift records goal definitions, exact verification evidence, owned operations, and retained effect fences.
 - HydraTaskScheduler.swift validates dependencies and reserves capacity for live attempts.
 - Library.swift defines persistent projects, threads, and library metadata.
 - MCP.swift defines MCP transport, catalog, and connection models.
