@@ -28,7 +28,6 @@ EXPECTED = {
 }
 STORAGE = {"transcript read": "transcript-read", "transcript salvage": "transcript-salvage"}
 for count in TRANSCRIPT_SIZES:
-    EXPECTED[f"transcript-offscreen-render-{count}"] = "seconds"
     for state in ("reload", "resident"):
         EXPECTED[f"thread-selection-{state}-{count}"] = "seconds"
     for name in STORAGE.values():

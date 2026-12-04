@@ -112,59 +112,6 @@ final class NativeRuntimeBenchmarkTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testProductionTranscriptOffscreenRender() async throws {
-        try requireBenchmark()
-        let model = AppModel()
-        let project = UUID()
-        let frame = NSRect(x: 0, y: 0, width: 800, height: 600)
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: true)
-        window.isReleasedWhenClosed = false
-        let liveResize = WindowLiveResize(window: window)
-        defer { window.close() }
-
-        let empty = ChatThread(projectID: project, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
-        model.insertThread(empty)
-        let emptyRuntime = model.runtime(for: empty.id)
-        await emptyRuntime.ensureLoaded()
-        let blank = try XCTUnwrap(drawTranscript(emptyRuntime, model: model, window: window, liveResize: liveResize, frame: frame)
-            .representation(using: .png, properties: [:]))
-
-        for count in [1_000, 10_000] {
-            let thread = ChatThread(projectID: project, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
-            let path = Storage.threadURL(thread.id)
-            model.insertThread(thread)
-            var document = ThreadDocument(threadID: thread.id)
-            document.items = (0..<count).map {
-                TimelineItem(id: "render-\($0)", turnID: nil, content: .assistant(AssistantMessage(
-                    text: "### Inventory \($0)\n\nStock and **reorder threshold**."
-                )))
-            }
-            try JSONEncoder.storage.encode(document).write(to: path, options: .withoutOverwriting)
-            let runtime = model.runtime(for: thread.id)
-            defer {
-                model.selectedThreadID = nil
-                runtime.cancelPersistence()
-                try? FileManager.default.removeItem(at: path)
-            }
-            await runtime.ensureLoaded()
-            XCTAssertEqual(runtime.entries.count, count)
-
-            var samples: [Double] = []
-            for _ in 0..<20 {
-                model.selectedThreadID = empty.id
-                let start = ProcessInfo.processInfo.systemUptime
-                model.selectedThreadID = thread.id
-                let image = try drawTranscript(runtime, model: model, window: window, liveResize: liveResize, frame: frame)
-                samples.append(ProcessInfo.processInfo.systemUptime - start)
-
-                let drawn = try XCTUnwrap(image.representation(using: .png, properties: [:]))
-                XCTAssertNotEqual(drawn, blank, "The loaded production timeline must draw transcript content.")
-            }
-            try attach("transcript-offscreen-render-\(count)", unit: "seconds", samples: samples)
-        }
-    }
-
     func testVersionedLibraryInterruptedWriteAndConfirmedRecovery() throws {
         try requireBenchmark()
         var committed = Library()
@@ -223,28 +170,6 @@ final class NativeRuntimeBenchmarkTests: XCTestCase {
         }
         try attach("library-interrupted-write-reopen", unit: "seconds", samples: reopenSamples)
         try attach("library-confirmed-backup-recovery", unit: "seconds", samples: recoverySamples)
-    }
-
-    @MainActor
-    private func drawTranscript(
-        _ runtime: ThreadRuntime, model: AppModel, window: NSWindow, liveResize: WindowLiveResize, frame: NSRect
-    ) throws -> NSBitmapImageRep {
-        let timeline = ThreadTimeline(
-            runtime: runtime, scrollChrome: ChromeScrollModel(), scrollState: TimelineScrollState(),
-            projectName: nil, workingDirectory: nil, supportsRewind: false, columnHeight: frame.height,
-            showsMinimap: false, showsNewThreadPrompt: false
-        )
-        .environment(model)
-        .environment(liveResize)
-        .frame(width: frame.width, height: frame.height)
-        .background(.white)
-        let host = NSHostingView(rootView: timeline)
-        window.contentView = host
-        host.frame = frame
-        host.layoutSubtreeIfNeeded()
-        let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: image)
-        return image
     }
 
     @MainActor

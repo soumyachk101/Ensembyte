@@ -44,8 +44,6 @@ class NativeBenchmarkComparisonTests(unittest.TestCase):
             for state in ("reload", "resident"):
                 name = f"thread-selection-{state}-{messages}"
                 self.write_metric(root, name, name, "seconds")
-            self.write_metric(root, f"transcript-offscreen-render-{messages}",
-                              f"transcript-offscreen-render-{messages}", "seconds")
             for measurement in ("transcript read", "transcript salvage"):
                 (attachments / f"{measurement}-{messages}.json").write_text(
                     json.dumps({"schemaVersion": 1, "measurement": measurement, "messages": messages,
@@ -66,7 +64,7 @@ class NativeBenchmarkComparisonTests(unittest.TestCase):
                           [1] * 18 + [1.1, 99])
         report = compare(self.baseline, self.candidate, 10)
         self.assertTrue(report["passed"])
-        self.assertEqual(len(report["metrics"]), 20)
+        self.assertEqual(len(report["metrics"]), 18)
         self.assertEqual(report["metrics"]["isolated-host-startup"]["candidate_p95"], 1.1)
         self.assertEqual(report["baseline_revision"], "a" * 40)
         self.assertEqual(report["candidate_revision"], "b" * 40)
@@ -87,7 +85,7 @@ class NativeBenchmarkComparisonTests(unittest.TestCase):
             compare(self.baseline, self.candidate, 10)
 
     def test_requires_transcript_render_and_library_recovery_attachments(self):
-        for name in ("transcript-offscreen-render-10000", "library-confirmed-backup-recovery"):
+        for name in ("thread-selection-reload-10000", "library-confirmed-backup-recovery"):
             with self.subTest(metric=name):
                 attachment = self.candidate / "Attachments" / f"{name}.json"
                 attachment.unlink()

@@ -175,7 +175,6 @@ metric with median and nearest-rank p95. Set the test result beside its
 | --- | --- |
 | Host startup and idle CPU/RSS | Each fresh Debug app-host process reports time to AppKit's launch callback. After 250 ms of settling it measures CPU over one second and samples current resident memory. The host skips the interactive window, provider services and library bootstrap. The filesystem cache can stay warm across child processes. |
 | Thread selection | Measures selecting a thread and awaiting its production runtime for 1,000 and 10,000 saved rows. Reports a runtime reload and a resident-runtime switch separately. The reload uses a self-contained history and a warm filesystem. The measurement stops before the chat view paints. |
-| Transcript drawing | Times resident-thread selection through the production SwiftUI timeline's AppKit layout and bitmap capture. It renders an 800 × 600 viewport of histories with 1,000 and 10,000 saved rows in an unordered benchmark window. PNG encoding and the blank-frame comparison run outside the timed interval. |
 | Stream and layout | Times native buffer append/drain, incremental Markdown parsing and SwiftUI offscreen fitting size in the app host. Measures how long a main queue block waits during that combined workload. Interactive frame rate requires a displayed-window profile. |
 | Provider cancellation | Measures the production subprocess stop and wait after a synthetic child acknowledges readiness. The fixture uses no provider account. |
 | Transcript load and salvage | Times warmed reads and partial recovery of disposable 1,000- and 10,000-message histories through the production turn reader. |
@@ -196,7 +195,7 @@ python3 scripts/compare_swift_native_benchmarks.py --baseline "$baseline_results
 ```
 
 The gate compares the toolchain and platform recorded in both verification
-files and requires all 20 metrics with matching units and 20 samples each.
+files and requires all 18 metrics with matching units and 20 samples each.
 It emits JSON with both revisions, working-tree state and per-metric p95
 results. A threshold breach returns a failing exit status. Use fresh, clean
 checkouts for evidence tied to a commit. This gate runs on demand.
