@@ -98,6 +98,41 @@ final class HydraProcessRestartTests: XCTestCase {
         XCTAssertEqual(repeated, recovered)
     }
 
+    func testApplicationRecoveryRestoresTranscriptApprovalAndDirtyEditorTogether() async throws {
+        try await verifyApplicationRestart(messages: 1_000)
+    }
+
+    func testMeasureFullLocalApplicationRestart() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ENSEMBYTE_NATIVE_BENCHMARK"] == "1",
+                          "Use scripts/test_swift.sh --native-application-restart-benchmark.")
+        for messages in [1_000, 10_000] {
+            var samples: [Double] = []
+            for _ in 0..<20 {
+                samples.append(try await verifyApplicationRestart(messages: messages))
+            }
+            let metric = RestartMetric(measurement: "application-restart-\(messages)", samples: samples)
+            let attachment = XCTAttachment(data: try JSONEncoder().encode(metric), uniformTypeIdentifier: "public.json")
+            attachment.name = metric.measurement
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    @discardableResult
+    private func verifyApplicationRestart(messages: Int) async throws -> Double {
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let root = workspace.directory.resolvingSymlinksInPath()
+        let interrupted = try await interrupt(.dirtyWorktree, in: root, applicationMessages: messages) { _ in }
+        let result = try await observeRecovery(in: root, applicationMessages: messages)
+        try assertInterruptedTask(result.checkpoint, previous: interrupted, kind: .dispatch)
+        XCTAssertTrue(result.startup.fenced)
+        XCTAssertEqual(result.startup.application, .init(messages: messages, pendingApprovals: 1,
+                                                         providerProcessRetired: true, dirtyEditorRestored: true))
+        XCTAssertEqual(try contents(in: root.appending(path: "owned-worktree")), "uncommitted fixture edit\n")
+        return result.elapsed
+    }
+
     func testMeasureRestartToReconciledCheckpoint() async throws {
         let environment = ProcessInfo.processInfo.environment
         try XCTSkipUnless(environment["ENSEMBYTE_NATIVE_BENCHMARK"] == "1" && EnsembyteApp.isUnitTestHost,
@@ -161,10 +196,10 @@ final class HydraProcessRestartTests: XCTestCase {
     }
 
     private func interrupt(
-        _ scenario: Fixture.Scenario, in root: URL,
+        _ scenario: Fixture.Scenario, in root: URL, applicationMessages: Int? = nil,
         inspect: @MainActor (HydraGoalCheckpoint) async throws -> Void
     ) async throws -> HydraGoalCheckpoint {
-        let child = try Child(.hold(scenario), in: root)
+        let child = try Child(.hold(scenario), in: root, applicationMessages: applicationMessages)
         defer { child.closeInput() }
         let reply = try await child.receive()
         guard case .committed(let identity) = reply else { throw unexpected(reply) }
@@ -189,11 +224,11 @@ final class HydraProcessRestartTests: XCTestCase {
         return (recovery.checkpoint, recovery.startup)
     }
 
-    private func observeRecovery(in root: URL) async throws -> (
+    private func observeRecovery(in root: URL, applicationMessages: Int? = nil) async throws -> (
         checkpoint: HydraGoalCheckpoint, startup: Fixture.Startup, elapsed: Double
     ) {
         let started = ProcessInfo.processInfo.systemUptime
-        let child = try Child(.recover, in: root)
+        let child = try Child(.recover, in: root, applicationMessages: applicationMessages)
         defer { child.closeInput() }
         let reply = try await child.receive()
         guard case .recovered(let identity, let startup) = reply else { throw unexpected(reply) }
@@ -260,8 +295,8 @@ final class HydraProcessRestartTests: XCTestCase {
         private let request: Fixture.Request
         private(set) var emittedUptime: TimeInterval?
 
-        init(_ mode: Fixture.Mode, in root: URL) throws {
-            request = Fixture.Request(invocationID: UUID(), mode: mode)
+        init(_ mode: Fixture.Mode, in root: URL, applicationMessages: Int? = nil) throws {
+            request = Fixture.Request(invocationID: UUID(), mode: mode, applicationMessages: applicationMessages)
             let encoded = try JSONEncoder().encode(request).base64EncodedString()
             process.executableURL = try XCTUnwrap(Bundle.main.executableURL)
             process.currentDirectoryURL = root

@@ -25,6 +25,7 @@ enum HydraProcessRestartFixture {
     struct Request: Codable, Sendable {
         let invocationID: UUID
         let mode: Mode
+        var applicationMessages: Int? = nil
     }
 
     struct Identity: Codable, Sendable {
@@ -48,6 +49,7 @@ enum HydraProcessRestartFixture {
         let allowsMaintenance: Bool
         let fenced: Bool
         let worktreeNames: [String]
+        var application: ApplicationRestartBenchmarkFixture.Ready? = nil
     }
 
     enum Event: Codable, Sendable {
@@ -79,6 +81,15 @@ enum HydraProcessRestartFixture {
                 guard let leadID = UUID(uuidString: root.lastPathComponent) else {
                     throw FixtureError("Invalid disposable fixture root.")
                 }
+                if let messages = request.applicationMessages {
+                    guard messages == 1_000 || messages == 10_000 else {
+                        throw FixtureError("Invalid application benchmark workload.")
+                    }
+                    if case .hold(let scenario) = request.mode, scenario != .dirtyWorktree {
+                        throw FixtureError("Application recovery requires a dirty worktree fixture.")
+                    }
+                    try ApplicationRestartBenchmarkFixture.validateStorage(in: root)
+                }
                 let profile = root.appending(path: "profile")
                 let store = HydraGoalStore(root: profile)
                 switch request.mode {
@@ -91,11 +102,13 @@ enum HydraProcessRestartFixture {
                           try await store.leadThreadIDs() == [leadID] else {
                         throw FixtureError("Missing isolated fixture journal.")
                     }
-                    try await recover(store: store, leadID: leadID, request: request)
+                    try await recover(store: store, root: root, leadID: leadID, request: request)
                 }
                 Darwin.exit(EXIT_SUCCESS)
             } catch {
-                let explanation = (error as? FixtureError)?.message ?? "Fixture I/O failed (\((error as NSError).code))."
+                let explanation = (error as? FixtureError)?.message
+                    ?? (error as? ApplicationRestartBenchmarkFixture.CheckFailed)?.errorDescription
+                    ?? "Fixture I/O failed (\((error as NSError).code))."
                 try? respond(.failed(explanation), invocationID: invocationID)
                 Darwin.exit(EXIT_FAILURE)
             }
@@ -146,6 +159,11 @@ enum HydraProcessRestartFixture {
         case .dirtyWorktree:
             _ = try await git(["worktree", "add", "--detach", worktree.path, commit], in: repository, home: root)
             try Data("uncommitted fixture edit\n".utf8).write(to: worktree.appending(path: "tracked.txt"), options: .atomic)
+            if let messages = request.applicationMessages {
+                try await ApplicationRestartBenchmarkFixture.prepare(
+                    root: root, worktree: worktree, projectID: projectID, leadID: leadID, messages: messages
+                )
+            }
         case .publication:
             try await markPublication(journal, goalID: goal.id, taskID: task.id, attemptID: attemptID,
                                       projectID: projectID, commit: commit, at: now)
@@ -187,16 +205,30 @@ enum HydraProcessRestartFixture {
     }
 
     @MainActor
-    private static func recover(store: HydraGoalStore, leadID: UUID, request: Request) async throws {
+    private static func recover(store: HydraGoalStore, root: URL, leadID: UUID, request: Request) async throws {
         let app = AppModel(hydraGoalStore: store)
+        if request.applicationMessages != nil {
+            guard await app.loadLocalLibrary(), app.thread(leadID) != nil else {
+                throw FixtureError("Application fixture library failed to load.")
+            }
+        }
         let allowsMaintenance = await app.reconcileHydraStartup()
+        let application: ApplicationRestartBenchmarkFixture.Ready?
+        if let messages = request.applicationMessages {
+            application = try await ApplicationRestartBenchmarkFixture.recover(
+                using: app, root: root, leadID: leadID, messages: messages
+            )
+        } else {
+            application = nil
+        }
         guard let saved = try await store.load(leadThreadID: leadID),
               let projectID = saved.publications.last?.projectID ?? saved.tasks.first?.attempts.last?.binding.projectID else {
             throw FixtureError("Missing persisted fixture checkpoint after startup.")
         }
+        let otherLead = application == nil ? leadID : UUID()
         let startup = Startup(allowsMaintenance: allowsMaintenance,
-                              fenced: app.hydraPublicationIsFenced(projectID: projectID, excluding: leadID),
-                              worktreeNames: app.orphanedHydraWorktreeNames.sorted())
+                              fenced: app.hydraPublicationIsFenced(projectID: projectID, excluding: otherLead),
+                              worktreeNames: app.orphanedHydraWorktreeNames.sorted(), application: application)
         try respond(.recovered(Identity(saved), startup), invocationID: request.invocationID)
     }
 

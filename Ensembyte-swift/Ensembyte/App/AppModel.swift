@@ -331,11 +331,12 @@ final class AppModel {
         childIDs(of: parentID).compactMap(thread)
     }
 
-    func bootstrap() async {
-        guard !isLibraryLoaded else { return }
+    /// Loads the local library and restores in-memory workspace state before service startup.
+    func loadLocalLibrary() async -> Bool {
+        guard !isLibraryLoaded else { return false }
         if let libraryLoad {
             _ = await libraryLoad.value
-            return
+            return false
         }
         let load = Task.detached(priority: .userInitiated) { Storage.loadLibrary() }
         libraryLoad = load
@@ -349,7 +350,7 @@ final class AppModel {
             } catch {
                 libraryStartupError = "Ensembyte could not create the first library revision."
                 libraryLoad = nil
-                return
+                return false
             }
         case .loaded(let stored):
             library = stored
@@ -357,7 +358,7 @@ final class AppModel {
             libraryRecovery = recovery
             libraryStartupError = nil
             libraryLoad = nil
-            return
+            return false
         }
         libraryRecovery = nil
         libraryStartupError = nil
@@ -386,8 +387,15 @@ final class AppModel {
         // so the first click into a conversation never parses its history on the main thread.
         let recent = threads.filter { !$0.isArchived && !$0.isInPanel }.sorted { $0.updatedAt > $1.updatedAt }.prefix(12).map(\.id)
         warmDocuments(recent)
+        return true
+    }
+
+    func bootstrap() async {
+        guard await loadLocalLibrary() else { return }
         #if DEBUG
         if let fixture = InteractivePerformanceFixture.active {
+            _ = await reconcileHydraStartup()
+            await autoContinue.reconcile(threads.map(\.id))
             await fixture.startLocalServices()
             return
         }
