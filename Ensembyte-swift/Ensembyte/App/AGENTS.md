@@ -3,7 +3,7 @@
 
 - AppCommands.swift connects native menu commands to the active workspace and opens Mission Control from the main window.
 - AppDelegate.swift routes macOS lifecycle events and starts isolated Debug fixtures before interactive services.
-- AppModel.swift owns the project library and reconciles Hydra journals before startup maintenance.
+- AppModel.swift owns the project library, scopes local transcript search, and reconciles Hydra journals before startup maintenance.
 - AppModel+Hydra.swift prepares head worktrees, records landing intent, and protects recovery-owned copies.
 - AppModel+HydraMerge.swift gates candidate publication and checks interrupted requests through the forge.
 - AppModel+HydraPairs.swift applies configured provider pairs to chat model selection.
@@ -23,7 +23,11 @@
 - Browser/ owns the in-app browser state and presentation.
 - Captures/ supplies app capture modes and fixtures.
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
-- Views/ presents workspace features and their actions. Chat/HydraMissionControlView.swift routes live controls through the lead runtime and orphan recovery through AppModel. Chat/HydraMissionControlSnapshot.swift projects dependencies, pages the journal picker, and matches displayed checkpoints against current orphan recovery.
+- Views/ presents workspace features and their actions.
+- Views/Chat/HydraMissionControlView.swift routes live goal controls through the lead runtime and orphan recovery through AppModel.
+- Views/Chat/HydraMissionControlSnapshot.swift projects dependencies and matches displayed checkpoints against current orphan recovery.
+- Views/Palette/CommandPalette.swift routes commands and switches to explicit conversation search.
+- Views/Palette/ConversationSearchView.swift filters and pages redacted conversation and artifact excerpts, rechecks library scope, and controls the rebuildable search cache.
 - Window/ coordinates native windows and window-owned state.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

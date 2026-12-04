@@ -389,7 +389,8 @@ struct LibraryStore: Sendable {
         }
     }
 
-    static func readRegularFile(_ url: URL) throws -> Data? {
+    static func readRegularFile(_ url: URL, maximumBytes: Int? = nil) throws -> Data? {
+        let byteLimit = min(Self.maximumBytes, maximumBytes ?? Self.maximumBytes)
         let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else {
             let code = errno
@@ -401,12 +402,12 @@ struct LibraryStore: Sendable {
         var metadata = stat()
         guard fstat(descriptor, &metadata) == 0 else { throw Self.posixError(errno) }
         guard metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw StoreError.invalidStoragePath }
-        guard metadata.st_size >= 0, metadata.st_size <= Self.maximumBytes else {
+        guard metadata.st_size >= 0, metadata.st_size <= byteLimit else {
             throw StoreError.oversizedLibrary
         }
         var data = Data()
-        while let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty {
-            guard chunk.count <= Self.maximumBytes - data.count else { throw StoreError.oversizedLibrary }
+        while let chunk = try handle.read(upToCount: min(1024 * 1024, byteLimit - data.count + 1)), !chunk.isEmpty {
+            guard chunk.count <= byteLimit - data.count else { throw StoreError.oversizedLibrary }
             data.append(chunk)
         }
         return data

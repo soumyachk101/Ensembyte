@@ -28,6 +28,12 @@ It connects directly to local coding agent CLIs (Claude Code, Codex, Cursor, Gro
 
 ---
 
+## Local content search
+
+Open the command palette and select **Search Content** to search saved conversation text and workspace-relative Markdown and text artifacts recorded in those conversations. Filter by project, navigate results with the arrow keys, and press Return to open the conversation or artifact.
+
+Search uses a private, rebuildable SQLite cache. It indexes completed assistant prose and eligible user messages after credential redaction. It checks live workspace membership and artifact revisions before opening results. Known credential patterns, hidden files, and sensitive artifact paths are excluded. Search applies limits to large transcripts, artifacts, and result pages. The **Search Index** menu can delete or rebuild the cache while preserving the source files and transcripts.
+
 ## Installation
 
 The Apple silicon (`arm64`) `.dmg` is available from the releases page. Check the release notes for its signing status.
