@@ -4604,6 +4604,13 @@ final class ThreadRuntime {
         }
     }
 
+    #if DEBUG
+    func receiveDisplayedBenchmarkDelta(id: String, text: String) {
+        guard EnsembyteApp.isUnitTestHost, InteractivePerformanceFixture.active != nil else { return }
+        queueDelta(id, .message, text)
+    }
+    #endif
+
     private func queueDelta(_ id: String, _ kind: RuntimeStreamBuffer.Kind, _ text: String) {
         if entryIndex[id] == nil {
             switch kind {

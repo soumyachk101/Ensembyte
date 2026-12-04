@@ -225,11 +225,20 @@ sample. The test uses disposable directories and local Git. It covers
 Hydra startup recovery. Provider reconnection and editor restoration
 have separate correctness fixtures.
 
+Use `--native-application-restart-benchmark` for an integrated local
+startup profile at 1,000 and 10,000 messages. It validates the recovered
+library, transcript, retired provider process identity, inspectable
+approval, Hydra journal fence, and unsaved editor draft in the same
+isolated restart. It uses account-free fixtures and local Git. Export
+attachments as above and compare both sizes with
+`compare_swift_native_benchmarks.py --application-restart-only`.
+
 ### Displayed-window benchmark
 
 ```sh
 scripts/test_swift.sh --displayed-benchmark "$displayed_results"
 xcrun xcresulttool export attachments --path "$displayed_results/Test.xcresult" --output-path "$displayed_results/Attachments"
+python3 scripts/summarize_swift_displayed_benchmarks.py "$displayed_results"
 ```
 
 This opt-in profile creates visible windows in isolated Debug child
@@ -237,7 +246,7 @@ processes. Use a logged-in graphical session and a display with a working
 ScreenCaptureKit stream. The fixture reads its own window and synthetic data.
 
 The runner starts five children per transcript size. Readiness covers the
-library, selected transcript, and local mock-provider handshake. The
+library, selected transcript, local startup recovery, and local mock-provider handshake. The
 first observed frame includes capture subscription latency. The window
 receives keyboard thread switches and scroll events. A timeline marker
 correlates each observed frame with the input that produced it. The
@@ -257,6 +266,14 @@ the fixture observed these latencies across five launches per size.
 All 60 switch inputs per size produced matched frames. Of 300 scroll
 inputs per size, 78 and 56 respectively produced matched frames. Scroll
 intervals describe those observations and include gaps between matches.
+
+Run `scripts/test_swift.sh --displayed-load-benchmark "$load_results"`
+for five displayed profiles per transcript size at each of 1, 4, and 8
+concurrent mock subprocesses. The production Codex adapter delivers
+synthetic fragments to the selected timeline's stream buffer while it
+scrolls. The receipt records the number of fragments received from each
+worker during scrolling and reports unmatched presentation events.
+This measures the selected timeline under stream load.
 
 ### Native runtime comparisons
 

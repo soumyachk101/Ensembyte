@@ -74,6 +74,7 @@ struct InteractiveBenchmarkProfile: Sendable {
     struct Request: Codable, Equatable, Sendable {
         var launchID = UUID()
         let messageCount: Int
+        var streamWorkers: Int? = nil
     }
 
     let request: Request
@@ -88,6 +89,7 @@ struct InteractiveBenchmarkProfile: Sendable {
               let raw = environment[environmentKey],
               let request = try? JSONDecoder().decode(Request.self, from: Data(raw.utf8)),
               request.messageCount == 1_000 || request.messageCount == 10_000,
+              [0, 1, 4, 8].contains(request.streamWorkers ?? 0),
               let path = environment["HOME"], path.hasPrefix("/"), environment["CFFIXED_USER_HOME"] == path
         else { return nil }
 

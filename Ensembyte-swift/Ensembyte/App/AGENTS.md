@@ -8,8 +8,10 @@
 - AppModel+HydraMerge.swift gates candidate publication and checks interrupted requests through the forge.
 - AppModel+HydraPairs.swift applies configured provider pairs to chat model selection.
 - AppSettings.swift stores app preferences and project-scoped verification approvals.
+- ApplicationRestartBenchmarkFixture.swift seeds and then validates an interrupted conversation, provider identity, approval, and editor draft through local startup in an isolated child.
 - AppUpdater.swift verifies and stages release artifacts before sending them to the installer.
 - EnsembyteApp.swift selects the interactive scene or the isolated XCTest host.
+- DisplayedBenchmarkProviderLoad.swift feeds synthetic Codex subprocess deltas into the isolated displayed timeline while it scrolls.
 - GitHubConnection.swift coordinates GitHub credentials and connection state.
 - HydraCookbook+Resolve.swift resolves recipes against installed providers and model catalogs.
 - HydraProcessRestartFixture.swift writes synthetic checkpoints and reconciles them in fresh Debug children on a marked temporary profile and timestamps the recovery receipt.
