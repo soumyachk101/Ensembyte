@@ -7,13 +7,13 @@
 - build_changelog.py generates the website changelog from release notes.
 - build_project_symbol_catalogue.py generates the app’s project-symbol catalogue.
 - check_swift_credentials.py scans Swift source, its Git index, and app bundles with redacted diagnostics.
-- compare_swift_native_benchmarks.py compares native XCTest benchmark exports against an explicit p95 tolerance.
+- compare_swift_native_benchmarks.py compares native XCTest runtime or mock-provider exports against an explicit p95 tolerance. Runtime profiles can require both restart metrics.
 - deploy_site.sh deploys the project site.
 - hydra_heads.py runs the Hydra head workflow.
 - og-home.html defines the homepage social preview.
 - package_dmg.sh checks credentials and creates the macOS disk image.
 - posters_and_qa.py generates video posters and checks capture outputs.
-- prepare_swift_xctestrun.py isolates XCTest environments and enables selected native benchmarks.
+- prepare_swift_xctestrun.py isolates XCTest environments and enables opt-in offscreen, displayed, and Hydra restart benchmarks.
 - publish_release.sh publishes prepared release artifacts.
 - quick_run.sh builds and launches the development app.
 - release.sh builds and packages the production app.

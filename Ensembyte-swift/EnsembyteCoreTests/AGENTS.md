@@ -22,7 +22,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - HydraGoalEffectsTests.swift checks restart worktree preservation, project-scoped recovery fences, and exact forge publication evidence.
 - HydraGoalInterruptionIntegrationTests.swift checks restart recovery across local effects. Startup fixtures cover orphaned journals, competing ownership, missing worktrees, and preserved edits and drafts.
 - HydraMissionControlTests.swift checks dependency status at the task limit, restart recovery, cancellation, bounded journal paging, and orphan action fences for checkpoint revisions and lead ownership.
-- HydraProcessRestartTests.swift forces interruption in isolated Debug app children and checks durable restart reconciliation across dispatch, dirty worktree, and publication boundaries.
+- HydraProcessRestartTests.swift forces interruption in isolated Debug app children and checks durable restart reconciliation across dispatch, dirty worktree, and publication boundaries. The opt-in benchmark times each boundary to a validated child receipt.
 - HydraPublicationVerificationIntegrationTests.swift checks that publication denies target movement and concurrent edits to candidate paths.
 - HydraGoalCheckpointTests.swift tests durable task ownership, bounded retries, restart recovery, and publication evidence with a conflicting launch flag.
 - HydraGoalStoreTests.swift checks durable competing claims, stale revisions, and preservation of unreadable goal journals.
@@ -42,7 +42,10 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ReleaseManifestTests.swift tests Ed25519 trust, release binding, file verification, download isolation, and redirect policy with synthetic data.
 - ReleaseRollbackTests.swift exercises install failure rollback and cleanup in a temporary directory.
 - NativeStorageBenchmarkTests.swift measures isolated turn loading and partial salvage with synthetic transcripts.
-- NativeRuntimeBenchmarkTests.swift measures isolated host resources, timeline grouping and assistant-row rasterization, transcript selection, library recovery, stream layout, and provider shutdown.
+- NativeRuntimeBenchmarkTests.swift measures isolated host resources, timeline grouping and assistant-row rasterization, transcript selection, library recovery, two-process persistence restart, stream layout, and provider shutdown.
+- NativeDisplayedBenchmarkTests.swift checks the disposable profile and correlates startup and interaction samples with compositor observations.
+- NativeProviderWorkloadBenchmarkTests.swift checks fixture ownership and records opt-in resource and cancellation distributions across six native workloads.
+- ProviderWorkloadFixture.swift drives synthetic Codex children through the production adapter and reads resource counters for the owned children.
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.
 - ReorderLayoutTests.swift tests index changes during reordering.
 - RuntimeLifecycleTests.swift checks terminal turn claims, live approval ownership, and retirement of interrupted-turn reads.

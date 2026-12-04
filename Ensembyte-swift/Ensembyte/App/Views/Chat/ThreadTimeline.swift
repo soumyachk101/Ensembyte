@@ -1,9 +1,18 @@
+/**
+ * [INPUT]: Uses runtime transcript entries, window and scroll state, and Debug benchmark hooks.
+ * [OUTPUT]: Renders the active transcript and reports observed scroll geometry to the fixture.
+ * [POS]: Owns timeline grouping, row mounting, and viewport behavior.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
 struct ThreadTimeline: View, Equatable {
     @Environment(AppModel.self) private var model
     @Environment(WindowLiveResize.self) private var liveResize
+    #if DEBUG
+    @Environment(\.chatColumnIsShown) private var benchmarkColumnIsShown
+    #endif
     @Environment(\.reserveSlideLeading) private var reserveSlideLeading
     @Environment(\.reserveSlideOffset) private var reserveSlideOffset
     let runtime: ThreadRuntime
@@ -534,6 +543,11 @@ struct ThreadTimeline: View, Equatable {
             ScrollViewProbe {
                 tracking.probe = $0
                 TimelineTopFade.attach(to: $0.enclosingScrollView)
+                #if DEBUG
+                if let scroll = $0.enclosingScrollView {
+                    InteractivePerformanceFixture.active?.register(scrollView: scroll, thread: runtime.threadID)
+                }
+                #endif
             }
             .frame(width: 0, height: 0)
         }
@@ -587,7 +601,21 @@ struct ThreadTimeline: View, Equatable {
         .defaultScrollAnchor(.bottom, for: .alignment)
         .defaultScrollAnchor(anchorsBottomOnGrowth ? .bottom : .top, for: .sizeChanges)
 
-        return applyScrollModifiers(scroll, blocks: blocks, visible: visible, lastEntryMarker: lastEntryMarker)
+        let timeline = applyScrollModifiers(scroll, blocks: blocks, visible: visible, lastEntryMarker: lastEntryMarker)
+        #if DEBUG
+        return timeline.overlay(alignment: .topLeading) {
+            if InteractivePerformanceFixture.active != nil, benchmarkColumnIsShown {
+                BenchmarkTimelineMarker(thread: runtime.threadID)
+                    .frame(width: CGFloat(BenchmarkMarkerView.width), height: CGFloat(BenchmarkMarkerView.cell))
+                    .padding(.top, 60)
+                    .padding(.leading, 12)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        #else
+        return timeline
+        #endif
     }
 
     private func applyScrollModifiers(_ content: some View, blocks: [DisplayBlock], visible: [DisplayBlock], lastEntryMarker: String) -> some View {
@@ -653,6 +681,12 @@ struct ThreadTimeline: View, Equatable {
             // never the reader scrolling, and never a reason to freeze the rows.
             let nudging = tracking.isNudging
             tracking.noteNudgeSeen()
+            #if DEBUG
+            if benchmarkColumnIsShown, !nudging, old.contentHeight == new.contentHeight,
+               old.containerHeight == new.containerHeight, abs(old.offset - new.offset) > 1 {
+                InteractivePerformanceFixture.active?.timelineScrolled(runtime.threadID)
+            }
+            #endif
             // Movement with no phase behind it: wheel ticks. Content growing under a
             // resting reader is not scrolling.
             if !nudging, new.centerY != old.centerY, new.contentHeight == old.contentHeight, !tracking.isCoasting {
