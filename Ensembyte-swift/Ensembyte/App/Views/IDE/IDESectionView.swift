@@ -45,7 +45,11 @@ struct IDESectionView: View {
             defer { model.localSearchFileRequest = nil }
             guard model.selectedThreadID == request.threadID,
                   model.localSearchScope[request.threadID] == request.scope,
-                  model.workingDirectory == request.target.workspace, let url else { return }
+                  model.workingDirectory == request.target.workspace else { return }
+            guard let url else {
+                model.showToast("This artifact changed before the editor could open it.")
+                return
+            }
             tab = .files
             selectedFile = url.path
         }

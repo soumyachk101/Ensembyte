@@ -18,6 +18,7 @@ struct ConversationSearchView: View {
     @State private var revision = 0
     @State private var changingCache = false
     @State private var indexDeleted = false
+    @State private var openingResultID: String?
     @State private var response: (Request, LocalSearchService.Results)?
     @State private var failure: (Request, String)?
     @FocusState private var queryFocused: Bool
@@ -48,7 +49,14 @@ struct ConversationSearchView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search conversations and artifacts", text: $query)
+                TextField("Search conversations and artifacts", text: Binding(
+                    get: { query }, set: { value in
+                        clearResults()
+                        page = 0
+                        indexDeleted = false
+                        query = value
+                    }
+                ))
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($queryFocused)
@@ -71,7 +79,13 @@ struct ConversationSearchView: View {
             }
 
             HStack {
-                Picker("Project", selection: $projectID) {
+                Picker("Project", selection: Binding(
+                    get: { projectID }, set: { value in
+                        clearResults()
+                        page = 0
+                        projectID = value
+                    }
+                )) {
                     Text("All projects").tag(UUID?.none)
                     ForEach(model.projects) { project in
                         Text(project.name).tag(Optional(project.id))
@@ -126,9 +140,17 @@ struct ConversationSearchView: View {
 
             if let result, page > 0 || result.hasNextPage {
                 HStack {
-                    Button("Previous Page") { page -= 1 }.disabled(page == 0)
+                    Button("Previous Page") {
+                        clearResults()
+                        page -= 1
+                    }
+                    .disabled(page == 0)
                     Text("Page \(page + 1)").foregroundStyle(.secondary)
-                    Button("Next Page") { page += 1 }.disabled(!result.hasNextPage)
+                    Button("Next Page") {
+                        clearResults()
+                        page += 1
+                    }
+                    .disabled(!result.hasNextPage)
                 }
             }
             if let omitted = result?.omittedThreads, omitted > 0 {
@@ -139,13 +161,12 @@ struct ConversationSearchView: View {
         }
         .padding(16)
         .onAppear { queryFocused = true }
-        .onChange(of: query) {
-            page = 0
-            indexDeleted = false
-        }
-        .onChange(of: projectID) { page = 0 }
         .onChange(of: model.projects.map(\.id)) {
-            if let projectID, model.project(projectID) == nil { self.projectID = nil }
+            if let projectID, model.project(projectID) == nil {
+                clearResults()
+                page = 0
+                self.projectID = nil
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: Storage.searchSourceDidChange).receive(on: RunLoop.main)) { _ in
             revision &+= 1
@@ -183,13 +204,35 @@ struct ConversationSearchView: View {
 
     private func open(_ match: LocalSearchService.Match, for current: Request) {
         guard request == current, current.isReady, current.scope[match.threadID] == match.scope else { return }
-        model.openSearchResult(match)
+        guard let target = match.artifact else {
+            model.openSearchResult(match)
+            return
+        }
+        openingResultID = match.id
+        Task {
+            let url = await model.localSearch.currentArtifactURL(target)
+            guard openingResultID == match.id else { return }
+            openingResultID = nil
+            guard model.isCommandPalettePresented, request == current else { return }
+            guard url != nil else {
+                clearResults()
+                model.showToast("This artifact changed. Search results are refreshing.")
+                revision &+= 1
+                return
+            }
+            model.openSearchResult(match)
+        }
+    }
+
+    private func clearResults() {
+        response = nil
+        failure = nil
+        openingResultID = nil
     }
 
     private func clear(rebuild: Bool) {
         changingCache = true
-        response = nil
-        failure = nil
+        clearResults()
         Task {
             do {
                 try await model.localSearch.clearCache()
