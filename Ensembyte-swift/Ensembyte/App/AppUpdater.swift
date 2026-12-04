@@ -237,7 +237,6 @@ final class AppUpdater {
     private static let relaunchVersionKey = "appUpdater_pendingRelaunchVersion"
     private static let installedVersionFloorKey = "appUpdater_installedVersionFloor"
     private static let maximumImageBytes: Int64 = 2_000_000_000
-    private static let maximumManifestBytes: Int64 = 65_536
     /// How long the app may stay alive after the handoff before the installer is called off.
     private static let handoffTimeout: TimeInterval = 25
 
@@ -311,31 +310,23 @@ final class AppUpdater {
               let key = try? Curve25519.Signing.PublicKey(rawRepresentation: raw)
         else { throw UpdateInstallError("The installed app has no trusted release signing key.") }
 
-        let metadata = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        try FileManager.default.createDirectory(
-            at: metadata, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
-        )
-        defer { try? FileManager.default.removeItem(at: metadata) }
-        func readSidecar(_ suffix: String, limit: Int64) async throws -> Data {
-            let name = assetName + suffix
-            let url = update.downloadURL.deletingLastPathComponent().appending(path: name)
-            guard ReleaseAssetURLPolicy.isPublishedAsset(
-                url, repository: UpdateChecker.projectURL, tag: update.tag, name: name
-            ) else { throw UpdateInstallError("The release metadata URL is invalid.") }
-            let destination = metadata.appending(path: name)
-            try await Downloader(maximumBytes: limit).download(url, to: destination)
-            return try Data(contentsOf: destination)
-        }
-        let manifest = try await readSidecar(".manifest.json", limit: Self.maximumManifestBytes)
-        let signature = try await readSidecar(".manifest.sig", limit: 64)
-        let requirements = ReleaseManifestVerifier.Requirements(
-            expectedVersion: update.version, installedVersion: AppInfo.version,
-            lastInstalledVersion: UserDefaults.standard.string(forKey: Self.installedVersionFloorKey),
-            architecture: "arm64", artifactName: assetName, maximumArtifactBytes: Self.maximumImageBytes
-        )
-        return try await ReleaseUpdatePipeline.prepare(
-            manifest: manifest, signature: signature, trustedPublicKey: key,
-            requirements: requirements, now: .now, temporaryDirectory: metadata,
+        return try await ReleaseUpdatePipeline.prepareFetchingMetadata(
+            artifactName: assetName, trustedPublicKey: key,
+            requirements: {
+                ReleaseManifestVerifier.Requirements(
+                    expectedVersion: update.version, installedVersion: AppInfo.version,
+                    lastInstalledVersion: UserDefaults.standard.string(forKey: Self.installedVersionFloorKey),
+                    architecture: "arm64", artifactName: assetName, maximumArtifactBytes: Self.maximumImageBytes
+                )
+            },
+            temporaryDirectory: FileManager.default.temporaryDirectory,
+            downloadSidecar: { name, destination, limit in
+                let url = update.downloadURL.deletingLastPathComponent().appending(path: name)
+                guard ReleaseAssetURLPolicy.isPublishedAsset(
+                    url, repository: UpdateChecker.projectURL, tag: update.tag, name: name
+                ) else { throw UpdateInstallError("The release metadata URL is invalid.") }
+                try await Downloader(maximumBytes: limit).download(url, to: destination)
+            },
             download: { destination, signedLength in
                 let transfer = Downloader(maximumBytes: signedLength) { fraction in
                     Task { @MainActor in UpdateInstallProgress.shared.noteDownloadProgress(fraction) }

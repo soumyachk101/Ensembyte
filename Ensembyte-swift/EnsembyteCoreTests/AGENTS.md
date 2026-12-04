@@ -38,8 +38,8 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ProviderProcessLifecycleTests.swift exercises RPC deadlines, framing, shared stream backpressure, process fingerprint comparison, and owned child shutdown.
 - ProviderAccountUsageTests.swift checks scoped usage observations, stale reads, and bounded account history.
 - ProviderAccountPrincipalTests.swift verifies authenticated principal comparison and account-home scoping.
-- ReleaseManifestTests.swift tests Ed25519 trust, release binding, file verification, download isolation, and redirect policy with synthetic data.
-- ReleaseRollbackTests.swift exercises install failure rollback and cleanup in a temporary directory.
+- ReleaseManifestTests.swift tests Ed25519 trust, release binding, file verification, ordered sidecar fetches, download isolation, and redirect policy with synthetic data.
+- ReleaseRollbackTests.swift runs the installer against disposable bundles to check failure both before and after the original bundle moves.
 - NativeStorageBenchmarkTests.swift measures isolated turn loading and partial salvage with synthetic transcripts.
 - NativeRuntimeBenchmarkTests.swift measures isolated host resources, timeline grouping and assistant-row rasterization, transcript selection, library recovery, two-process persistence restart, stream layout, and provider shutdown.
 - NativeDisplayedBenchmarkTests.swift checks the disposable profile and correlates startup and interaction samples with compositor observations.
