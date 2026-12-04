@@ -40,6 +40,18 @@ class DisplayedBenchmarkSummaryTests(unittest.TestCase):
         self.assertEqual(report["threadSwitch"]["missing_reasons"], {"timeout": 1})
         self.assertEqual(report["stream_deltas_per_worker"]["median"], 50)
 
+    def test_reports_scroll_geometry_and_early_timer_wakes_when_present(self):
+        result = receipt()
+        result["receipt"]["samples"][-1]["scrollGeometry"] = {"layoutChanges": 2, "stableDisplacementPoints": 14}
+        result["receipt"]["scrollStreamActivity"] = {
+            "timersArmed": 3, "timerWakesWhileScrolling": 2, "timerWakesBeforeCurrentDeadline": 1, "rowsDrained": 4
+        }
+        report = summarize([result])["messages-1000-workers-1"]
+        self.assertEqual(report["scrollGeometry"]["layoutChanges"], 2)
+        self.assertEqual(report["scrollGeometry"]["stableDisplacementPoints"], 14)
+        self.assertEqual(report["scrollStreamActivity"]["timerWakesBeforeCurrentDeadline"], 1)
+        self.assertNotIn("scrollStreamActivity", summarize([receipt()])["messages-1000-workers-1"])
+
     def test_rejects_duplicate_or_unqualified_observations(self):
         result = receipt()
         with self.assertRaisesRegex(ValueError, "duplicate"):

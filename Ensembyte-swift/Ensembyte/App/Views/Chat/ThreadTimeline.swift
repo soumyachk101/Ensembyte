@@ -682,9 +682,11 @@ struct ThreadTimeline: View, Equatable {
             let nudging = tracking.isNudging
             tracking.noteNudgeSeen()
             #if DEBUG
-            if benchmarkColumnIsShown, !nudging, old.contentHeight == new.contentHeight,
-               old.containerHeight == new.containerHeight, abs(old.offset - new.offset) > 1 {
-                InteractivePerformanceFixture.active?.timelineScrolled(runtime.threadID)
+            if benchmarkColumnIsShown, !nudging {
+                let layoutChanged = old.contentHeight != new.contentHeight || old.containerHeight != new.containerHeight
+                InteractivePerformanceFixture.active?.timelineScrolled(
+                    runtime.threadID, points: Double(new.offset - old.offset), layoutChanged: layoutChanged
+                )
             }
             #endif
             // Movement with no phase behind it: wheel ticks. Content growing under a

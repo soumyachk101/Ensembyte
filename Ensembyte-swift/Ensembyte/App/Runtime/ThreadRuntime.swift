@@ -4658,9 +4658,20 @@ final class ThreadRuntime {
             return
         }
         guard flushTask == nil else { return }
+        #if DEBUG
+        InteractivePerformanceFixture.active?.streamTimerArmed(thread: threadID)
+        #endif
         flushTask = Task { [weak self] in
             try? await Task.sleep(for: remaining)
             guard !Task.isCancelled else { return }
+            #if DEBUG
+            if let self, let fixture = InteractivePerformanceFixture.active {
+                let scrolling = ScrollActivity.shared.isScrolling
+                let currentDelay = Self.flushDelay(for: streamBuffer.peakProseBytes, scrolling: scrolling)
+                let early = ContinuousClock.now - lastFlushAt < .milliseconds(currentDelay)
+                fixture.streamTimerWoke(thread: threadID, scrolling: scrolling, beforeCurrentDeadline: early)
+            }
+            #endif
             self?.flushDeltas()
         }
     }
@@ -4719,6 +4730,9 @@ final class ThreadRuntime {
         flushTask = nil
         let deltas = streamBuffer.drain()
         guard !deltas.isEmpty else { return }
+        #if DEBUG
+        InteractivePerformanceFixture.active?.streamDrained(thread: threadID, rows: deltas.count)
+        #endif
         lastFlushAt = .now
         var heard = false
         var streamedRows: [(id: String, delta: String)] = []

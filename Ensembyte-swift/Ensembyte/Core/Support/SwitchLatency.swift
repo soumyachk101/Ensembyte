@@ -124,6 +124,11 @@ struct DisplayedBenchmarkCorrelation {
         case firstFrame, threadSwitch, scroll
     }
 
+    struct ScrollGeometry: Codable {
+        fileprivate(set) var layoutChanges = 0
+        fileprivate(set) var stableDisplacementPoints: Double = 0
+    }
+
     struct Sample: Codable {
         let kind: Kind
         let token: Int
@@ -131,6 +136,7 @@ struct DisplayedBenchmarkCorrelation {
         fileprivate(set) var candidateAt: TimeInterval?
         fileprivate(set) var presentedAt: TimeInterval?
         fileprivate(set) var missingReason: String?
+        fileprivate(set) var scrollGeometry: ScrollGeometry?
 
         var elapsed: TimeInterval? { presentedAt.map { $0 - startedAt } }
     }
@@ -146,6 +152,21 @@ struct DisplayedBenchmarkCorrelation {
         let token = samples.count + 1
         samples.append(Sample(kind: kind, token: token, startedAt: time))
         return token
+    }
+
+    mutating func scrollMoved(_ token: Int, points: Double, layoutChanged: Bool) -> Bool {
+        guard let index = pendingIndex(token), samples[index].kind == .scroll, points.isFinite else { return false }
+        if layoutChanged {
+            var geometry = samples[index].scrollGeometry ?? ScrollGeometry()
+            geometry.layoutChanges += 1
+            samples[index].scrollGeometry = geometry
+            return false
+        }
+        guard abs(points) > 1 else { return false }
+        var geometry = samples[index].scrollGeometry ?? ScrollGeometry()
+        geometry.stableDisplacementPoints += abs(points)
+        samples[index].scrollGeometry = geometry
+        return true
     }
 
     mutating func candidate(_ token: Int, at time: TimeInterval) {
