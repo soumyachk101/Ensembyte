@@ -100,6 +100,17 @@ class TestXCTestEnvironment(unittest.TestCase):
             self.assertEqual(isolated[key]["ENSEMBYTE_NATIVE_STORAGE_BENCHMARK"], "1")
             self.assertEqual(isolated[key]["ENSEMBYTE_NATIVE_BENCHMARK"], "1")
 
+    def test_displayed_benchmark_is_explicit_and_keeps_host_isolation(self):
+        target = self.fixture_target()
+        target["TestingEnvironmentVariables"] = {}
+        result = self.prepare({"EnsembyteCoreTests": target}, "--displayed-benchmark")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        isolated = plistlib.loads(self.output.read_bytes())["EnsembyteCoreTests"]
+        self.check_target(isolated)
+        for key in ("EnvironmentVariables", "TestingEnvironmentVariables"):
+            self.assertEqual(isolated[key]["ENSEMBYTE_DISPLAYED_BENCHMARK"], "1")
+            self.assertNotIn("ENSEMBYTE_NATIVE_BENCHMARK", isolated[key])
+
     def test_rejects_an_unusable_git_executable_before_creating_the_plan(self):
         git = self.root / "non-executable"
         git.write_bytes(b"fixture")

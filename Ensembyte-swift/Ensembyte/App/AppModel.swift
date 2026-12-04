@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host mode.
+ * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host modes.
  * [OUTPUT]: Coordinates projects, threads, startup, persistence, and recovery for library and orphaned Hydra journals.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision. Startup and refresh reconcile the Hydra inventory before maintenance.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -385,6 +385,12 @@ final class AppModel {
         // so the first click into a conversation never parses its history on the main thread.
         let recent = threads.filter { !$0.isArchived && !$0.isInPanel }.sorted { $0.updatedAt > $1.updatedAt }.prefix(12).map(\.id)
         warmDocuments(recent)
+        #if DEBUG
+        if let fixture = InteractivePerformanceFixture.active {
+            await fixture.startLocalServices()
+            return
+        }
+        #endif
         await settings.loadKeychainInBackground()
         await LoginEnvironment.load()
         // Needs the login PATH for gh and gives every later process the account's token.

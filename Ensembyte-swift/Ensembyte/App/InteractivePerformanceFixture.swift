@@ -1,0 +1,545 @@
+/**
+ * [INPUT]: Uses a marked Debug profile, the production window and timeline, and ScreenCaptureKit.
+ * [OUTPUT]: Emits a JSON receipt for startup, observed thread switches, and scroll updates.
+ * [POS]: Drives only synthetic transcripts and local startup services in a disposable child process.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+#if DEBUG
+import AppKit
+import CoreMedia
+import CoreVideo
+import Darwin
+@preconcurrency import ScreenCaptureKit
+import SwiftUI
+import Synchronization
+
+@MainActor
+final class InteractivePerformanceFixture {
+    struct Receipt: Codable {
+        var schemaVersion = 1
+        let request: InteractiveBenchmarkProfile.Request
+        let processID: Int32
+        let windowNumber: Int
+        let readyAt: TimeInterval
+        let captureRequestedAt: TimeInterval?
+        let captureStartedAt: TimeInterval?
+        let captureFailure: String?
+        let deliveredFrames: Int
+        let completeFrames: Int
+        let timestampedFrames: Int
+        let visibleFrames: Int
+        let idleCPUPercent: Double
+        let idleResidentBytes: UInt64
+        let samples: [DisplayedBenchmarkCorrelation.Sample]
+        let scrollFrameIntervals: [TimeInterval]
+    }
+
+    private enum Failure: Error {
+        case unsafeProfile, invalidFixture, localService, transcriptNotReady
+    }
+
+    private struct TimelineTarget {
+        weak var marker: BenchmarkMarkerView?
+        weak var scrollView: NSScrollView?
+    }
+
+    private struct Input {
+        let token: Int
+        let kind: DisplayedBenchmarkCorrelation.Kind
+        let thread: UUID
+    }
+
+    private static let fixedPath = "/usr/bin:/bin:/usr/sbin:/sbin"
+    private static let providerScript = """
+        #!/bin/sh
+        test "$1" = app-server || exit 2
+        IFS= read -r request || exit 3
+        case "$request" in *'"initialize"'*) ;; *) exit 4 ;; esac
+        printf '%s\\n' '{"id":1,"result":{}}'
+        IFS= read -r notification || exit 5
+        case "$notification" in *'"initialized"'*) ;; *) exit 6 ;; esac
+        IFS= read -r request || exit 7
+        case "$request" in *'"model/list"'*) ;; *) exit 8 ;; esac
+        printf '%s\\n' '{"id":2,"result":{"data":[{"id":"fixture-model","displayName":"Synthetic local model","isDefault":true}]}}'
+        # Leave the pipe open until the production client closes the connection.
+        IFS= read -r ignored
+        """
+    private(set) static var active: InteractivePerformanceFixture?
+    nonisolated static var now: TimeInterval { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
+
+    private let profile: InteractiveBenchmarkProfile
+    private let model: AppModel
+    private let window: NSWindow
+    private var correlation: DisplayedBenchmarkCorrelation
+    private var timelines: [UUID: TimelineTarget] = [:]
+    private var pending: Input?
+    private var firstFrame: Int?
+    private var captureRequestedAt: TimeInterval?
+    private var captureStartedAt: TimeInterval?
+    private var captureFailure: String?
+    private var stream: SCStream?
+    private var captureOutput: BenchmarkCaptureOutput?
+    private var localServiceReady = false
+    private var visibleFrames = 0
+
+    private init(profile: InteractiveBenchmarkProfile, model: AppModel, window: NSWindow) {
+        self.profile = profile
+        self.model = model
+        self.window = window
+        correlation = DisplayedBenchmarkCorrelation(window: window.windowNumber)
+    }
+
+    nonisolated static func messages(count: Int, thread: Int) -> [TimelineItem] {
+        (0..<count).map { index in
+            let content: TimelineItem.Content
+            if index.isMultiple(of: 2) {
+                content = .user(UserMessage(text: "Inspect synthetic inventory \(thread), batch \(index / 2)."))
+            } else {
+                content = .assistant(AssistantMessage(text: """
+                    **Inventory \(thread), batch \(index / 2)**
+
+                    - Prepared the local fixture.
+                    - Verified the synthetic item counts.
+
+                    `fixture-status: ready`
+                    """))
+            }
+            return TimelineItem(id: "fixture-\(thread)-\(index)", turnID: nil,
+                                date: Date(timeIntervalSince1970: 1_799_000_000 + Double(index)), content: content)
+        }
+    }
+
+    private static func threadID(for index: Int) -> UUID {
+        UUID(uuid: (0x81, 0x16, 0xa1, 0xf6, 0xe4, 0x93, 0x45, 0x4b, 0x8e, 0xef, 0, 0, 0, 0, 0, UInt8(index)))
+    }
+
+    private static func projectDirectory(in profile: InteractiveBenchmarkProfile) -> URL {
+        profile.workspace.appending(path: "synthetic-project", directoryHint: .isDirectory)
+    }
+
+    private static func providerExecutable(in profile: InteractiveBenchmarkProfile) -> URL {
+        profile.workspace.appending(path: "synthetic-provider")
+    }
+
+    static func prepare(_ profile: InteractiveBenchmarkProfile) throws {
+        let manager = FileManager.default
+        let projectDirectory = projectDirectory(in: profile)
+        try manager.createDirectory(at: profile.workspace, withIntermediateDirectories: false,
+                                    attributes: [.posixPermissions: 0o700])
+        try manager.createDirectory(at: projectDirectory, withIntermediateDirectories: false)
+        let threads = profile.storageRoot.appending(path: "threads", directoryHint: .isDirectory)
+
+        let project = Project(name: "Synthetic inventory", path: projectDirectory.path)
+        var library = Library()
+        library.projects = [project]
+        for index in 0..<2 {
+            var thread = ChatThread(projectID: project.id, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+            thread.id = threadID(for: index)
+            thread.title = "Synthetic inventory \(index + 1)"
+            thread.updatedAt = Date(timeIntervalSince1970: 1_800_000_000 - Double(index))
+            thread.lastStatus = .completed
+            thread.hydraEnabled = false
+            library.threads.append(thread)
+        }
+        try LibraryStore(root: profile.storageRoot).save(library)
+        try manager.createDirectory(at: threads, withIntermediateDirectories: false)
+        for (index, thread) in library.threads.enumerated() {
+            var document = ThreadDocument(threadID: thread.id)
+            document.items = messages(count: profile.request.messageCount, thread: index)
+            try JSONEncoder.storage.encode(document).write(
+                to: threads.appending(path: "\(thread.id.uuidString).json"), options: .withoutOverwriting
+            )
+        }
+        let executable = providerExecutable(in: profile)
+        try Data(Self.providerScript.utf8).write(to: executable, options: .withoutOverwriting)
+        try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        try JSONEncoder().encode(profile.request).write(
+            to: profile.workspace.appending(path: "request.json"), options: .withoutOverwriting
+        )
+    }
+
+    static func run() async -> Never {
+        do {
+            guard let profile = InteractiveBenchmarkProfile.current, CaptureRun.outputDirectory == nil else {
+                throw Failure.unsafeProfile
+            }
+            try validatePreparedProfile(profile)
+            guard let defaults = CaptureRun.defaults else { throw Failure.unsafeProfile }
+            defaults.set(true, forKey: "hasSeenTour")
+            defer { defaults.removePersistentDomain(forName: profile.defaultsSuite) }
+            let outcome: Receipt
+            do {
+                NSApp.setActivationPolicy(.regular)
+                let windows = WindowManager.shared
+                let window = windows.makeBenchmarkWindow()
+                let fixture = InteractivePerformanceFixture(profile: profile, model: windows.model, window: window)
+                active = fixture
+                outcome = try await fixture.measure(using: windows)
+                window.orderOut(nil)
+            }
+            try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(outcome))
+            defaults.removePersistentDomain(forName: profile.defaultsSuite)
+            exit(EXIT_SUCCESS)
+        } catch {
+            try? FileHandle.standardError.write(contentsOf: Data("Displayed benchmark child: \(error)\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+    }
+
+    private static func validatePreparedProfile(_ profile: InteractiveBenchmarkProfile) throws {
+        let threads = profile.storageRoot.appending(path: "threads", directoryHint: .isDirectory)
+        for directory in [profile.workspace, profile.storageRoot, threads, projectDirectory(in: profile)] {
+            var metadata = stat()
+            guard lstat(directory.path, &metadata) == 0, metadata.st_uid == getuid(),
+                  metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else { throw Failure.unsafeProfile }
+        }
+        let manifest = profile.workspace.appending(path: "request.json")
+        let executable = providerExecutable(in: profile)
+        guard let data = try LibraryStore.readRegularFile(manifest),
+              try JSONDecoder().decode(InteractiveBenchmarkProfile.Request.self, from: data) == profile.request,
+              try LibraryStore.readRegularFile(executable) == Data(providerScript.utf8) else {
+            throw Failure.invalidFixture
+        }
+    }
+
+    func startLocalServices() async {
+        let environment = [
+            "HOME": profile.home.path, "CFFIXED_USER_HOME": profile.home.path, "PATH": Self.fixedPath,
+        ]
+        do {
+            try await model.providers.loadBenchmarkCatalog(executable: Self.providerExecutable(in: profile),
+                                                           environment: environment)
+            localServiceReady = model.providers.models(for: .codex).map(\.id) == ["fixture-model"]
+        } catch {
+            localServiceReady = false
+        }
+    }
+
+    private func measure(using windows: WindowManager) async throws -> Receipt {
+        let startup = begin(.firstFrame)
+        firstFrame = startup
+        correlation.candidate(startup, at: Self.now)
+        windows.presentBenchmarkWindow(window)
+        async let capture: Void = startCapture()
+        model.openThreadOnLaunch()
+        await model.bootstrap()
+
+        guard localServiceReady else { throw Failure.localService }
+        guard model.isLibraryLoaded, let selected = model.selectedThreadID else { throw Failure.invalidFixture }
+        let runtime = model.runtime(for: selected)
+        await runtime.ensureLoaded()
+        guard runtime.entries.count == profile.request.messageCount else { throw Failure.transcriptNotReady }
+        let readyUptime = ProcessInfo.processInfo.systemUptime
+        let readyAt = Self.now
+        mark("Benchmark Ready", token: 0, at: readyAt)
+        await capture
+
+        // Allow the production timeline's initial history expansion and scroll hold to settle.
+        try await Task.sleep(for: .seconds(2))
+        for _ in 0..<12 {
+            try await measureSwitch()
+        }
+        try await Task.sleep(for: .seconds(2))
+        for _ in 0..<60 {
+            measureScroll()
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        try await Task.sleep(for: .milliseconds(400))
+        supersedePending()
+        if let stream { try? await stream.stopCapture() }
+        try await Task.sleep(for: .seconds(2))
+        let idle = try await AppDelegate.sampleBenchmarkIdle(readyUptime: readyUptime)
+        let counters = captureOutput?.counters
+        let missingReason = captureFailure ?? (visibleFrames == 0 ? "no-visible-compositor-frame" : "no-correlated-frame")
+        let samples = correlation.finished(reason: missingReason)
+        let scrollFrames = samples.filter { $0.kind == .scroll }.compactMap(\.presentedAt).sorted()
+        let intervals = zip(scrollFrames.dropFirst(), scrollFrames).map { later, earlier in later - earlier }
+        return Receipt(request: profile.request, processID: getpid(), windowNumber: correlation.window, readyAt: readyAt,
+                       captureRequestedAt: captureRequestedAt, captureStartedAt: captureStartedAt,
+                       captureFailure: captureFailure, deliveredFrames: counters?.delivered ?? 0,
+                       completeFrames: counters?.complete ?? 0, timestampedFrames: counters?.timestamped ?? 0,
+                       visibleFrames: visibleFrames, idleCPUPercent: idle.idleCPUPercent,
+                       idleResidentBytes: idle.idleResidentBytes, samples: samples,
+                       scrollFrameIntervals: intervals)
+    }
+
+    private func measureSwitch() async throws {
+        supersedePending()
+        let token = begin(.threadSwitch)
+        let order = model.sidebarThreads
+        guard let index = order.firstIndex(where: { $0.id != model.selectedThreadID }), index < 2,
+              let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                timestamp: Self.now, windowNumber: window.windowNumber, context: nil,
+                characters: String(index + 1), charactersIgnoringModifiers: String(index + 1),
+                isARepeat: false, keyCode: [18, 19][index]) else {
+            correlation.miss(token, reason: "switch-input-unavailable")
+            return
+        }
+        pending = Input(token: token, kind: .threadSwitch, thread: order[index].id)
+        NSApp.sendEvent(event)
+        let deadline = Self.now + (captureFailure == nil ? 0.45 : 0.12)
+        while !correlation.isPresented(token), Self.now < deadline {
+            try await Task.sleep(for: .milliseconds(8))
+        }
+        if pending?.token == token { pending = nil }
+        if model.selectedThreadID != order[index].id {
+            correlation.miss(token, reason: "switch-input-not-routed")
+        } else if !correlation.isPresented(token) {
+            correlation.miss(token, reason: captureFailure ?? "switch-presentation-timeout")
+        }
+    }
+
+    private func measureScroll() {
+        supersedePending()
+        let token = begin(.scroll)
+        guard let thread = model.selectedThreadID, let scroll = timelines[thread]?.scrollView,
+              scroll.window === window,
+              let cgEvent = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 36, wheel2: 0, wheel3: 0),
+              let event = NSEvent(cgEvent: cgEvent) else {
+            correlation.miss(token, reason: "scroll-input-unavailable")
+            return
+        }
+        pending = Input(token: token, kind: .scroll, thread: thread)
+        scroll.scrollWheel(with: event)
+    }
+
+    private func supersedePending() {
+        guard let input = pending else { return }
+        correlation.miss(input.token, reason: "no-timeline-update-before-next-input")
+        pending = nil
+    }
+
+    func register(marker: BenchmarkMarkerView, thread: UUID) {
+        guard marker.window === window else { return }
+        timelines[thread, default: TimelineTarget()].marker = marker
+        timelineVisible(thread)
+    }
+
+    func register(scrollView: NSScrollView, thread: UUID) {
+        guard scrollView.window === window else { return }
+        timelines[thread, default: TimelineTarget()].scrollView = scrollView
+    }
+
+    func timelineVisible(_ thread: UUID) {
+        guard pending?.kind == .threadSwitch else { return }
+        markTimelineCandidate(thread)
+    }
+
+    func timelineScrolled(_ thread: UUID) {
+        guard pending?.kind == .scroll else { return }
+        markTimelineCandidate(thread)
+    }
+
+    private func markTimelineCandidate(_ thread: UUID) {
+        guard let input = pending, input.thread == thread, model.selectedThreadID == thread,
+              model.existingRuntime(for: thread)?.entries.count == profile.request.messageCount,
+              let marker = timelines[thread]?.marker, marker.window === window,
+              !marker.isHiddenOrHasHiddenAncestor else { return }
+        let at = Self.now
+        correlation.candidate(input.token, at: at)
+        mark("Benchmark Timeline Candidate", token: input.token, at: at)
+        marker.setToken(input.token)
+        pending = nil
+    }
+
+    private func begin(_ kind: DisplayedBenchmarkCorrelation.Kind) -> Int {
+        let at = Self.now
+        let token = correlation.begin(kind, at: at)
+        switch kind {
+        case .firstFrame: mark("Benchmark Window Order", token: token, at: at)
+        case .threadSwitch: mark("Benchmark Switch Input", token: token, at: at)
+        case .scroll: mark("Benchmark Scroll Input", token: token, at: at)
+        }
+        return token
+    }
+
+    private func mark(_ name: StaticString, token: Int, at time: TimeInterval) {
+        DisplayedBenchmarkSignposts.mark(name, launch: profile.request.launchID, window: correlation.window, token: token, at: time)
+    }
+
+    private func startCapture() async {
+        guard window.screen != nil, correlation.window > 0 else {
+            captureFailure = "no-windowserver-display"
+            return
+        }
+        captureRequestedAt = Self.now
+        do {
+            let content = try await SCShareableContent.currentProcess
+            guard let ownWindow = content.windows.first(where: { Int($0.windowID) == correlation.window }) else {
+                captureFailure = "fixture-window-unavailable-for-capture"
+                return
+            }
+            let filter = SCContentFilter(desktopIndependentWindow: ownWindow)
+            let config = SCStreamConfiguration()
+            let size = window.frame.size
+            guard size.width >= 2, size.height >= 2 else {
+                captureFailure = "invalid-fixture-window-size"
+                return
+            }
+            config.width = Int(size.width / 2) * 2
+            config.height = Int(size.height / 2) * 2
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.colorSpaceName = CGColorSpace.sRGB
+            config.ignoreShadowsSingleWindow = true
+            config.showsCursor = false
+            let output = BenchmarkCaptureOutput { [weak self] frame in
+                Task { @MainActor in self?.accept(frame) }
+            } onStop: { [weak self] in
+                Task { @MainActor in self?.captureFailure = "compositor-stream-stopped" }
+            }
+            let stream = SCStream(filter: filter, configuration: config, delegate: output)
+            try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: .init(label: "org.ensembyte.benchmark-capture"))
+            captureOutput = output
+            self.stream = stream
+            try await stream.startCapture()
+            captureStartedAt = Self.now
+        } catch {
+            let failure = error as NSError
+            captureFailure = "compositor-capture-unavailable (\(failure.domain) \(failure.code))"
+        }
+    }
+
+    private func accept(_ frame: BenchmarkCaptureOutput.Frame) {
+        guard window.screen != nil, window.isVisible, window.occlusionState.contains(.visible) else { return }
+        visibleFrames += 1
+        if let token = firstFrame,
+           correlation.observe(window: correlation.window, token: token, at: frame.time) {
+            firstFrame = nil
+            mark("Benchmark Compositor Frame", token: token, at: frame.time)
+            return
+        }
+        if let token = frame.token,
+           correlation.observe(window: correlation.window, token: token, at: frame.time) {
+            mark("Benchmark Compositor Frame", token: token, at: frame.time)
+        }
+    }
+}
+
+struct BenchmarkTimelineMarker: NSViewRepresentable {
+    let thread: UUID
+
+    func makeNSView(context: Context) -> BenchmarkMarkerView { BenchmarkMarkerView(thread: thread) }
+
+    func updateNSView(_ marker: BenchmarkMarkerView, context: Context) {
+        InteractivePerformanceFixture.active?.register(marker: marker, thread: thread)
+    }
+}
+
+final class BenchmarkMarkerView: NSView {
+    nonisolated static let cell = 6
+    nonisolated static let width = cell * 11
+    private let thread: UUID
+    private var token = 0
+
+    init(thread: UUID) {
+        self.thread = thread
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        InteractivePerformanceFixture.active?.register(marker: self, thread: thread)
+    }
+
+    func setToken(_ value: Int) {
+        token = value
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard token > 0 else { return }
+        var colors: [NSColor] = [.magenta, .cyan]
+        for bit in 0..<8 {
+            let mask = 1 << bit
+            colors.append((token & mask) == 0 ? .black : .white)
+        }
+        colors.append(.red)
+        let cell = CGFloat(Self.cell)
+        for (index, color) in colors.enumerated() {
+            color.setFill()
+            NSBezierPath(rect: NSRect(x: CGFloat(index) * cell, y: 0, width: cell, height: cell)).fill()
+        }
+    }
+}
+
+private final class BenchmarkCaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate {
+    struct Counters: Sendable {
+        var delivered = 0
+        var complete = 0
+        var timestamped = 0
+    }
+
+    struct Frame: Sendable {
+        let time: TimeInterval
+        let token: Int?
+    }
+
+    let emit: @Sendable (Frame) -> Void
+    let onStop: @Sendable () -> Void
+    private let frameCounts = Mutex(Counters())
+    var counters: Counters { frameCounts.withLock { $0 } }
+
+    init(emit: @escaping @Sendable (Frame) -> Void, onStop: @escaping @Sendable () -> Void) {
+        self.emit = emit
+        self.onStop = onStop
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: any Error) { onStop() }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen else { return }
+        frameCounts.withLock { $0.delivered += 1 }
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let frame = attachments.first, let status = frame[.status] as? Int,
+              status == SCFrameStatus.complete.rawValue else { return }
+        frameCounts.withLock { $0.complete += 1 }
+        guard let stamp = frame[.displayTime] as? UInt64, stamp > 0,
+              let image = CMSampleBufferGetImageBuffer(buffer) else { return }
+        frameCounts.withLock { $0.timestamped += 1 }
+        emit(Frame(time: CMClockMakeHostTimeFromSystemUnits(stamp).seconds, token: Self.readToken(image)))
+    }
+
+    private static func readToken(_ image: CVPixelBuffer) -> Int? {
+        guard CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        guard let pixels = CVPixelBufferGetBaseAddress(image)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let width = CVPixelBufferGetWidth(image)
+        let height = CVPixelBufferGetHeight(image)
+        let strideBytes = CVPixelBufferGetBytesPerRow(image)
+        let cell = BenchmarkMarkerView.cell
+        guard width > BenchmarkMarkerView.width else { return nil }
+
+        // The stream is sized in window points. Scan above the viewport midpoint for the marker's prefix.
+        for y in stride(from: 0, to: height / 2, by: 3) {
+            let row = pixels.advanced(by: y * strideBytes)
+            for x in stride(from: 0, to: width - BenchmarkMarkerView.width, by: 3) {
+                let first = row.advanced(by: x * 4)
+                guard first[0] > 220, first[1] < 35, first[2] > 220 else { continue }
+                let second = first.advanced(by: cell * 4)
+                let last = first.advanced(by: 10 * cell * 4)
+                guard second[0] > 220, second[1] > 220, second[2] < 35,
+                      last[0] < 35, last[1] < 35, last[2] > 220 else { continue }
+                var token = 0
+                for bit in 0..<8 {
+                    let color = first.advanced(by: (bit + 2) * cell * 4)
+                    if color[0] > 220, color[1] > 220, color[2] > 220 {
+                        token |= 1 << bit
+                    } else if color[0] >= 35 || color[1] >= 35 || color[2] >= 35 {
+                        token = 0
+                        break
+                    }
+                }
+                if token > 0 { return token }
+            }
+        }
+        return nil
+    }
+}
+#endif

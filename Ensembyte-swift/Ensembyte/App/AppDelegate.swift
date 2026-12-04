@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses AppKit lifecycle events, the window model, editor recovery, MCP approval requests, and Debug benchmark requests.
+ * [INPUT]: Uses AppKit lifecycle events, the window model, editor recovery, MCP approval requests, and isolated Debug benchmark requests.
  * [OUTPUT]: Coordinates launch, continuation after wake, editor recovery at quit, notifications, MCP confirmation, and Debug host fixtures.
  * [POS]: Connects operating-system events to interactive services and isolates the XCTest host.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -16,6 +16,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if EnsembyteApp.isUnitTestHost {
             #if DEBUG
             if HydraProcessRestartFixture.runIfRequested() { return }
+            if ProcessInfo.processInfo.environment[InteractiveBenchmarkProfile.environmentKey] != nil {
+                Task { await InteractivePerformanceFixture.run() }
+                return
+            }
             if let request = ProcessInfo.processInfo.environment[PersistenceRestartBenchmark.environmentKey] {
                 Task { await PersistenceRestartBenchmark.run(request) }
                 return
@@ -58,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     #if DEBUG
-    private struct BenchmarkHostSample: Encodable {
+    struct BenchmarkHostSample: Codable {
         let readyUptime: Double
         let idleCPUPercent: Double
         let idleResidentBytes: UInt64
@@ -71,19 +75,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             do {
                 // Let the startup run loop settle before sampling the process at idle.
                 try await Task.sleep(for: .milliseconds(250))
-                let idleStart = ProcessInfo.processInfo.systemUptime
-                let cpuStart = try cpuSeconds()
-                try await Task.sleep(for: .seconds(1))
-                let cpu = try cpuSeconds() - cpuStart
-                let interval = ProcessInfo.processInfo.systemUptime - idleStart
-                let sample = BenchmarkHostSample(readyUptime: ready, idleCPUPercent: cpu / interval * 100,
-                                                 idleResidentBytes: try residentBytes())
+                let sample = try await sampleBenchmarkIdle(readyUptime: ready)
                 try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(sample))
                 exit(EXIT_SUCCESS)
             } catch {
                 exit(EXIT_FAILURE)
             }
         }
+    }
+
+    static func sampleBenchmarkIdle(readyUptime: Double) async throws -> BenchmarkHostSample {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let cpuStart = try cpuSeconds()
+        try await Task.sleep(for: .seconds(1))
+        let cpu = try cpuSeconds() - cpuStart
+        let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+        return BenchmarkHostSample(readyUptime: readyUptime, idleCPUPercent: cpu / elapsed * 100,
+                                   idleResidentBytes: try residentBytes())
     }
 
     private static func cpuSeconds() throws -> Double {

@@ -204,10 +204,42 @@ metric with median and nearest-rank p95. Set the test result beside its
 | Persistence restart | One isolated child saves the synthetic library and a 1,000- or 10,000-message transcript. A second child reopens the same profile and validates its identity and transcript. The sample measures spawn to validated readiness. Filesystem caches can remain warm. |
 | Versioned library reopen and recovery | Times reopening a synthetic 1,000-thread library after an injected write interruption before rename. A second metric covers detection of a truncated primary, explicit backup restoration, and a fresh store reopen. Setup and simulated failure writes run outside the timed interval. |
 
-Use `--storage-benchmark` for the transcript load and salvage subset. The
-native host figures describe the measured boundaries. Production startup
-targets, idle background services, input-to-WindowServer presentation,
-display frame rate, and end-to-end recovery with normal app services require a separate interactive profile.
+Use `--storage-benchmark` for the transcript load and salvage subset.
+
+### Displayed-window benchmark
+
+```sh
+scripts/test_swift.sh --displayed-benchmark "$displayed_results"
+xcrun xcresulttool export attachments --path "$displayed_results/Test.xcresult" --output-path "$displayed_results/Attachments"
+```
+
+This opt-in profile creates visible windows in isolated Debug child
+processes. Use a logged-in graphical session and a display with a working
+ScreenCaptureKit stream. The fixture reads its own window and synthetic data.
+
+The runner starts five children per transcript size. Readiness covers the
+library, selected transcript, and local mock-provider handshake. The
+first observed frame includes capture subscription latency. The window
+receives keyboard thread switches and scroll events. A timeline marker
+correlates each observed frame with the input that produced it. The
+receipts preserve missing-frame reasons and observed update intervals.
+After capture stops, a one-second sample records app-process CPU and RSS.
+The fixture substitutes one local provider handshake for account-backed
+startup services. Its startup and idle timings describe that boundary.
+
+On an Apple M5 MacBook Air with 16 GiB, macOS 27.2.1, and Xcode 27.2,
+the fixture observed these latencies across five launches per size.
+
+| Messages | Startup median / p95 | Switch median / p95 | Observed scroll interval median / p95 | Idle app RSS median |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 430 / 588 ms | 36 / 62 ms | 17 / 34 ms | 182 MB |
+| 10,000 | 874 / 902 ms | 128 / 138 ms | 34 / 74 ms | 410 MB |
+
+All 60 switch inputs per size produced matched frames. Of 300 scroll
+inputs per size, 78 and 56 respectively produced matched frames. Scroll
+intervals describe those observations and include gaps between matches.
+
+### Native runtime comparisons
 
 To gate regressions, run and export two full native profiles in separate
 result directories on the same quiet Mac. Choose the allowed p95 increase
