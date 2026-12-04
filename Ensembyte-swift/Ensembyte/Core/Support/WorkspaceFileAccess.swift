@@ -40,6 +40,7 @@ struct WorkspaceFileAccess: Sendable {
     struct Revision: Equatable, Sendable {
         private let identity: WorkspaceDirectory.Identity
         private let size: off_t
+        let isReadOnly: Bool
         private let modifiedSeconds: Int
         private let modifiedNanoseconds: Int
         private let changedSeconds: Int
@@ -48,6 +49,7 @@ struct WorkspaceFileAccess: Sendable {
         init(_ info: stat) {
             identity = WorkspaceDirectory.Identity(info)
             size = info.st_size
+            isReadOnly = info.st_mode & 0o222 == 0
             modifiedSeconds = Int(info.st_mtimespec.tv_sec)
             modifiedNanoseconds = Int(info.st_mtimespec.tv_nsec)
             changedSeconds = Int(info.st_ctimespec.tv_sec)

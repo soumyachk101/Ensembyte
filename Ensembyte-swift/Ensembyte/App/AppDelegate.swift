@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses AppKit application events, the window model, and MCP tool approval requests.
- * [OUTPUT]: Coordinates launch, wake reconciliation, termination, notifications, and secure MCP confirmation.
+ * [INPUT]: Uses AppKit application events, the window model, editor recovery, and MCP tool approval requests.
+ * [OUTPUT]: Coordinates launch, account continuation after wake, recovery flush before quit, notifications, and secure MCP confirmation.
  * [POS]: Connects operating-system events and approval presentation to the app.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -87,12 +87,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// two of git and one model call, and losing it half-way leaves the work unmerged
     /// until the user's next message. Capped, so a stuck merge never holds the quit.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model, model.isAnyHydraMergeRunning else { return .terminateNow }
+        guard let model, model.isAnyHydraMergeRunning || model.ideEditor.hasPendingRecovery else {
+            return .terminateNow
+        }
         Task { @MainActor in
             let deadline = Date.now.addingTimeInterval(4 * 60)
             while model.isAnyHydraMergeRunning, Date.now < deadline {
                 try? await Task.sleep(for: .milliseconds(250))
             }
+            await model.ideEditor.flushRecovery()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

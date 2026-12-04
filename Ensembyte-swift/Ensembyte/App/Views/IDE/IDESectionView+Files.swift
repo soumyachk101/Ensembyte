@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses file extensions extracted from workspace paths.
+ * [OUTPUT]: Provides IDEFileIcon symbols and language labels.
+ * [POS]: Supplies file presentation metadata to the Files tab.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// The IDE tree's per-type adornments: the SF Symbol a file's extension

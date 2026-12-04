@@ -1,13 +1,20 @@
+/**
+ * [INPUT]: Uses editor buffers, their workspace scopes, and app-private storage.
+ * [OUTPUT]: Loads draft recovery and serializes bounded atomic background writes.
+ * [POS]: Preserves unreadable recovery and keeps file I/O off the main actor.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// The IDE pane's persisted editor state: the open buffers and the selection,
 /// one file on disk under `StoragePaths.directory("ide")`.
-struct IDEPaneState: Codable {
+struct IDEPaneState: Codable, Sendable {
     var files: [FileState]
     var selectedPath: String?
 
     /// One `OpenFile`'s fields, mirrored 1:1 for the buffer.
-    struct FileState: Codable {
+    struct FileState: Codable, Sendable {
+        var workspace: String?
         var path: String
         var text: String
         var savedSnapshot: String?
@@ -18,50 +25,146 @@ struct IDEPaneState: Codable {
 }
 
 extension IDEEditorStore {
-    /// The pane state's file, under the app's Application Support folder.
     private var stateURL: URL {
-        StoragePaths.directory("ide").appendingPathComponent("editorState.json")
+        let directory = stateDirectory ?? StoragePaths.root.appendingPathComponent("ide", isDirectory: true)
+        return directory.appendingPathComponent("editorState.json")
     }
 
-    /// Restores the open files and selection from disk. A missing or corrupt
-    /// file leaves the state empty; this never throws.
-    func loadState() {
-        guard let data = try? Data(contentsOf: stateURL),
-              let state = try? JSONDecoder().decode(IDEPaneState.self, from: data) else { return }
+    func loadState() async {
+        guard !recoveryLoaded else { return }
+        if let recoveryLoadTask {
+            await recoveryLoadTask.value
+            return
+        }
+        let url = stateURL
+        let task = Task { [weak self] in
+            let result = await IDERecoveryFile.read(url)
+            guard let self else { return }
+            switch result {
+            case .missing:
+                break
+            case .snapshot(let state):
+                restore(state)
+            case .preserved(let reason):
+                recoveryBlocked = true
+                recoveryError = reason
+            }
+            recoveryLoaded = true
+            recoveryLoadTask = nil
+        }
+        recoveryLoadTask = task
+        await task.value
+    }
+
+    private func restore(_ state: IDEPaneState) {
         openFiles = state.files.map { file in
             OpenFile(
+                workspace: file.workspace,
                 path: file.path,
                 text: file.text,
                 savedSnapshot: file.savedSnapshot,
                 diskSnapshot: file.diskSnapshot,
-                editedText: file.editedText
+                editedText: file.editedText,
+                hasDiskChange: file.hasDiskChange
             )
-        }
-        // `hasDiskChange` keeps its on-disk value: a drift that landed while
-        // the app was closed resurfaces as the banner, not silently.
-        for index in openFiles.indices {
-            openFiles[index].hasDiskChange = state.files[index].hasDiskChange
         }
         selectedPath = state.selectedPath
     }
 
-    /// Writes the open files and selection to disk, atomically; a failed
-    /// encode or write is dropped.
     func persistState() {
-        let state = IDEPaneState(
-            files: openFiles.map { file in
-                IDEPaneState.FileState(
-                    path: file.path,
-                    text: file.text,
-                    savedSnapshot: file.savedSnapshot,
-                    diskSnapshot: file.diskSnapshot,
-                    editedText: file.editedText,
-                    hasDiskChange: file.hasDiskChange
-                )
-            },
-            selectedPath: selectedPath
-        )
-        guard let data = try? JSONEncoder().encode(state) else { return }
-        try? data.write(to: stateURL, options: .atomic)
+        guard recoveryLoaded, !recoveryBlocked else { return }
+        recoveryNeedsWrite = true
+        guard recoveryWriteTask == nil else { return }
+        recoveryWriteTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(200))
+            await self?.writePendingRecovery()
+        }
+    }
+
+    var hasPendingRecovery: Bool { recoveryWriteTask != nil }
+
+    func flushRecovery() async {
+        await recoveryWriteTask?.value
+    }
+
+    private func writePendingRecovery() async {
+        defer { recoveryWriteTask = nil }
+        // A mutation during a write sets the flag again. The same task publishes the next snapshot.
+        while recoveryNeedsWrite {
+            recoveryNeedsWrite = false
+            let state = IDEPaneState(
+                files: openFiles.filter(\.isDirty).map { file in
+                    IDEPaneState.FileState(
+                        workspace: file.workspace,
+                        path: file.path,
+                        text: file.text,
+                        savedSnapshot: file.savedSnapshot,
+                        diskSnapshot: file.diskSnapshot,
+                        editedText: file.editedText,
+                        hasDiskChange: file.hasDiskChange
+                    )
+                },
+                selectedPath: selectedPath
+            )
+            recoveryError = await IDERecoveryFile.write(state, to: stateURL)
+        }
+    }
+}
+
+private enum IDERecoveryFile {
+    private static let byteLimit = 32 * 1_024 * 1_024
+    private static let tooLarge = "Editor drafts exceed the recovery limit. Save a file to free space."
+
+    enum LoadResult: Sendable {
+        case missing
+        case snapshot(IDEPaneState)
+        case preserved(String)
+    }
+
+    @concurrent
+    static func read(_ url: URL) async -> LoadResult {
+        do {
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            var data = Data()
+            while data.count <= byteLimit,
+                  let chunk = try file.read(upToCount: min(64 * 1_024, byteLimit + 1 - data.count)),
+                  !chunk.isEmpty {
+                data.append(chunk)
+            }
+            guard data.count <= byteLimit else {
+                return .preserved("The editor recovery file exceeds its size limit. It was preserved. Save new drafts as separate files.")
+            }
+            return .snapshot(try JSONDecoder().decode(IDEPaneState.self, from: data))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return .missing
+        } catch let error as POSIXError where error.code == .ENOENT {
+            return .missing
+        } catch {
+            return .preserved("The editor recovery file could not be read. It was preserved. Save new drafts as separate files.")
+        }
+    }
+
+    @concurrent
+    static func write(_ state: IDEPaneState, to url: URL) async -> String? {
+        var budget = byteLimit
+        for file in state.files {
+            let fields = [file.path, file.text, file.editedText, file.workspace ?? "",
+                          file.savedSnapshot ?? "", file.diskSnapshot ?? ""]
+            for field in fields {
+                let size = field.utf8.count
+                guard size <= budget else { return tooLarge }
+                budget -= size
+            }
+        }
+        do {
+            let data = try JSONEncoder().encode(state)
+            guard data.count <= byteLimit else { return tooLarge }
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            return nil
+        } catch {
+            return "Editor drafts could not be saved for recovery. Save the files before closing."
+        }
     }
 }

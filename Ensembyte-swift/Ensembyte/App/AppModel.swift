@@ -172,9 +172,6 @@ final class AppModel {
         providers = ProviderRegistry(settings: settings)
         mcp = MCPStore()
         terminals = TerminalStore()
-        if !CaptureRun.isEnabled {
-            ideEditor.loadState()
-        }
         browser = BrowserStore()
         sidebar = SidebarLayout()
         autoContinue = AutoContinue(app: self)
