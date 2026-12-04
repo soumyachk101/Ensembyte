@@ -2,6 +2,7 @@
 > L2 | Parent: ../../../../AGENTS.md
 
 - HydraGoalStore.swift inventories lead journals during startup and commits checkpoints under the lead's record lock before external work starts.
+- LocalSearchIndex.swift indexes scoped conversation entries in a bounded, rebuildable SQLite cache and returns only identifiers.
 - LibraryStore.swift validates and versions library snapshots, preserves prior revisions, and restores selected recovery candidates.
 - Storage.swift writes turn evidence and thread heads under a record lock. It rejects stale snapshot writers and preserves the stored continuation checkpoint. DiskWriter exposes the same lock for goals.
 - TokenLedger.swift aggregates local provider usage and persists daily token spend.
