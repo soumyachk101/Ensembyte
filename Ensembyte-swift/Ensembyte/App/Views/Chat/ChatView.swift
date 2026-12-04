@@ -1,3 +1,10 @@
+/**
+ * [INPUT]: Uses the selected thread, its runtime, and the saved Hydra goal checkpoint.
+ * [OUTPUT]: Displays chat controls and routes Hydra recovery and publication verification.
+ * [POS]: Connects chat controls to the selected thread runtime.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+
 import AppKit
 import SwiftUI
 
@@ -136,6 +143,9 @@ struct ChatView: View {
             // box centre in the rest, so they stay lined up with each other (see
             // `ReserveSlide` for how they get there without laying out on every frame).
             .modifier(ReserveSlide(reserve: scene.reserve, slides: scene.isMeasured && !liveResize.isActive && !holds && !switching))
+            .safeAreaInset(edge: .top, spacing: 0) {
+                hydraGoalRecovery
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 composerBottomInset(workingDirectory: workingDirectory, scene: scene, composerCentred: composerCentred, composerLift: composerLift, holds: holds, switching: switching)
             }
@@ -323,6 +333,9 @@ struct ChatView: View {
         .task(id: directory) {
             await git.refresh(directory, force: false)
         }
+        .task(id: runtime.threadID) {
+            if thread?.isHelper == false { _ = await runtime.loadHydraGoal() }
+        }
         .onChange(of: runtime.diffRevision) {
             // A diff revision means git state may have changed, so force a re-read
             // here despite the 30s freshness cache.
@@ -354,6 +367,68 @@ struct ChatView: View {
         .onAppear { sceneThreadID = runtime.threadID }
         .onChange(of: isNewThread, initial: true) { old, new in
             settleComposer(new: new, animated: old != new)
+        }
+    }
+
+    @ViewBuilder
+    private var hydraGoalRecovery: some View {
+        if let error = runtime.hydraGoalJournalFailure {
+            Label(error, systemImage: "exclamationmark.triangle")
+                .font(.caption)
+                .padding(12)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal, 16)
+                .padding(.top, Chrome.chromeTopPadding + Chrome.capsuleHeight + 8)
+        } else if let checkpoint = runtime.persistedHydraGoal {
+            let goalRuntime = runtime
+            HydraGoalRecoveryView(
+                checkpoint: checkpoint,
+                onResume: {
+                    runHydraGoalAction(on: goalRuntime, goalID: checkpoint.id) { await $0.resumeHydraGoal() }
+                },
+                onCancel: {
+                    runHydraGoalAction(on: goalRuntime, goalID: checkpoint.id) { await $0.cancelHydraGoal() }
+                },
+                onPause: {
+                    runHydraGoalAction(on: goalRuntime, goalID: checkpoint.id) { await $0.pauseHydraGoal() }
+                },
+                onRetry: { taskID in
+                    runHydraGoalAction(on: goalRuntime, goalID: checkpoint.id) { await $0.retryHydraGoalTask(taskID) }
+                },
+                onAbandonInterruptedTask: { taskID, attemptID in
+                    runHydraGoalAction(on: goalRuntime, goalID: checkpoint.id) {
+                        await $0.abandonInterruptedHydraTask(taskID, attemptID: attemptID)
+                    }
+                },
+                onAbandonPublication: { operationID in
+                    runHydraGoalAction(on: goalRuntime, goalID: checkpoint.id) {
+                        await $0.abandonInterruptedHydraPublication(operationID: operationID)
+                    }
+                },
+                onVerifyPublication: { operationID, requestURL in
+                    guard goalRuntime.persistedHydraGoal?.id == checkpoint.id else { return false }
+                    let verified = await model.reconcileHydraPublication(
+                        of: goalRuntime.threadID, operationID: operationID, requestURL: requestURL
+                    )
+                    if verified { model.showToast("Hydra confirmed the merge.") }
+                    return verified
+                }
+            )
+            .id(checkpoint.id)
+            .padding(.horizontal, 16)
+            .padding(.top, Chrome.chromeTopPadding + Chrome.capsuleHeight + 8)
+        }
+    }
+
+    private func runHydraGoalAction(
+        on goalRuntime: ThreadRuntime, goalID: UUID, action: @escaping @MainActor (ThreadRuntime) async -> Bool
+    ) {
+        Task { @MainActor in
+            guard goalRuntime.persistedHydraGoal?.id == goalID else { return }
+            guard await action(goalRuntime) else {
+                model.showToast(goalRuntime.hydraGoalJournalFailure ?? "The Hydra goal could not perform that action in its current state.")
+                return
+            }
         }
     }
 

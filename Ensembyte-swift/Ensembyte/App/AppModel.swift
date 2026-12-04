@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership, and isolated host mode.
+ * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host mode.
  * [OUTPUT]: Coordinates projects, threads, startup, recovery, and persistence.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -156,6 +156,9 @@ final class AppModel {
     /// its files forever, with the merge note still promising they go out. The sweep asks
     /// again every few minutes; it skips anything still running, so a busy chat is left alone.
     @ObservationIgnored private var hydraMergeSweepTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var hydraStartupRecoveryAllowsMaintenance = false
+    @ObservationIgnored private(set) var orphanedHydraEffectProjects: Set<UUID> = []
+    @ObservationIgnored private var orphanedHydraEffectRepositories: Set<String> = []
     private(set) var isLibraryLoaded = false
     private(set) var libraryRecovery: LibraryStore.Recovery?
     private(set) var libraryStartupError: String?
@@ -360,9 +363,11 @@ final class AppModel {
         await LoginEnvironment.load()
         // Needs the login PATH for gh and gives every later process the account's token.
         GitHubConnection.shared.start()
-        // After the login environment, so git runs with the user's PATH.
+        hydraStartupRecoveryAllowsMaintenance = await reconcileHydraStartup()
+        if !hydraStartupRecoveryAllowsMaintenance {
+            showToast("Hydra paused worktree cleanup and automatic merges. A goal journal needs inspection.")
+        }
         sweepHydraCopies()
-        // A merge the last run did not finish (the app was quit under it) goes out now.
         await resumeHydraMerges()
         // The launch sweep alone is not enough: a merge can also be missed while the app
         // stays up, and then nothing asks again until the next launch. This task asks every
@@ -407,6 +412,81 @@ final class AppModel {
         // files no thread refers to any more go, a day after they were written.
         guard !CaptureRun.isEnabled else { return }
         await Storage.sweepOrphanedAttachments()
+    }
+
+    private func reconcileHydraStartup() async -> Bool {
+        do {
+            let storage = HydraGoalStore()
+            let leads = try await storage.leadThreadIDs()
+            var complete = true
+            for leadID in leads {
+                if thread(leadID) == nil {
+                    guard let orphan = try await storage.load(leadThreadID: leadID) else {
+                        complete = false
+                        continue
+                    }
+                    preserveHydraEffectFences(orphan)
+                    continue
+                }
+                let runtime = runtime(for: leadID)
+                if !(await runtime.loadHydraGoal()) || runtime.persistedHydraGoal == nil {
+                    guard let unresolved = try await storage.load(leadThreadID: leadID) else {
+                        complete = false
+                        continue
+                    }
+                    preserveHydraEffectFences(unresolved)
+                }
+            }
+            return complete
+        } catch {
+            return false
+        }
+    }
+
+    static func hydraProjectsWithUnresolvedEffects(_ goal: HydraGoalCheckpoint) -> Set<UUID> {
+        let confirmed = Set(goal.publications.compactMap { publication -> UUID? in
+            guard case .finished(let commit?) = publication.outcome, !commit.isEmpty else { return nil }
+            return publication.projectID
+        })
+        let known = Set(goal.tasks.flatMap { $0.attempts.compactMap(\.binding.projectID) })
+            .union(goal.publications.map(\.projectID))
+        return known.subtracting(confirmed)
+    }
+
+    private static func hydraRepositoriesWithUnresolvedPublication(_ goal: HydraGoalCheckpoint) -> Set<String> {
+        Set(goal.publications.compactMap { publication in
+            switch publication.outcome {
+            case .inProgress, .recoveryRequired, .abandoned, .closedWithoutMerge:
+                return publication.remote.flatMap { hydraPublicationRepository($0) }.map(hydraPublicationRepositoryKey)
+            default:
+                return nil
+            }
+        })
+    }
+
+    private static func hydraPublicationRepositoryKey(_ url: URL) -> String {
+        url.host?.lowercased().contains("github") == true ? url.absoluteString.lowercased() : url.absoluteString
+    }
+
+    func hydraPublicationIsFenced(projectID: UUID, repository: URL? = nil, excluding leadID: UUID) -> Bool {
+        let repositoryKey = repository.map(Self.hydraPublicationRepositoryKey)
+        if orphanedHydraEffectProjects.contains(projectID)
+            || repositoryKey.map(orphanedHydraEffectRepositories.contains) == true { return true }
+        return liveRuntimes.contains { runtime in
+            guard runtime.threadID != leadID, let goal = runtime.persistedHydraGoal else { return false }
+            if let repositoryKey, Self.hydraRepositoriesWithUnresolvedPublication(goal).contains(repositoryKey) { return true }
+            return goal.requiresRecovery && Self.hydraProjectsWithUnresolvedEffects(goal).contains(projectID)
+        }
+    }
+
+    private func preserveHydraProjectFence(for leadID: UUID) {
+        guard let goal = existingRuntime(for: leadID)?.persistedHydraGoal else { return }
+        preserveHydraEffectFences(goal)
+    }
+
+    private func preserveHydraEffectFences(_ goal: HydraGoalCheckpoint) {
+        orphanedHydraEffectProjects.formUnion(Self.hydraProjectsWithUnresolvedEffects(goal))
+        orphanedHydraEffectRepositories.formUnion(Self.hydraRepositoriesWithUnresolvedPublication(goal))
     }
 
     func restoreLibraryBackup() async {
@@ -1303,9 +1383,10 @@ final class AppModel {
         if thread.isHydraHead, thread.hydra?.isFinished == false {
             finishHydraHead(id, status: .interrupted, summary: nil)
         }
+        preserveHydraProjectFence(for: id)
         discardThreadState(thread)
         threads.removeAll { $0.id == id }
-        if let project = project(thread.projectID) {
+        if thread.hydra?.graphTaskID == nil, let project = project(thread.projectID) {
             let git = Git(project.path)
             // A head's copy of the checkout was Ensembyte's to make, so it always goes.
             let worktree = removeWorktree || thread.hydra?.hasOwnCopy == true ? thread.worktreePath : nil
@@ -1318,8 +1399,7 @@ final class AppModel {
         saveLibrary()
     }
 
-    /// Deletes every archived thread at once: histories, terminals and checkpoints go with them.
-    /// Worktrees stay on disk, exactly as they do after a single delete.
+    /// Deletes archived threads. Graph worktrees and their Git checkpoints stay available for goal recovery.
     func deleteArchivedThreads() {
         deleteThreads(threads.filter(\.isArchived))
     }
@@ -1381,8 +1461,9 @@ final class AppModel {
         var cleanup: [(directory: String, threadID: UUID, copy: String?)] = []
         cleanup.reserveCapacity(removed.count)
         for thread in removed {
+            preserveHydraProjectFence(for: thread.id)
             discardThreadState(thread, deletingDocument: false)
-            if let project = project(thread.projectID) {
+            if thread.hydra?.graphTaskID == nil, let project = project(thread.projectID) {
                 cleanup.append((project.path, thread.id, thread.hydra?.hasOwnCopy == true ? thread.worktreePath : nil))
             }
         }

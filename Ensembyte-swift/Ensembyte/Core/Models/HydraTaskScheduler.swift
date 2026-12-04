@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses resolved ProviderKind, ordered task specifications, caller-supplied dates, and external resource usage.
- * [OUTPUT]: Provides HydraTaskScheduler for graph validation, resource reservations, and attempt-scoped state transitions.
+ * [OUTPUT]: Provides graph validation, resource reservations, and restoration of settled checkpoint state.
  * [POS]: Keeps Hydra admission and dependency state in Core. The caller owns provider execution and reports its outcomes.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -8,7 +8,7 @@
 import Foundation
 
 struct HydraTaskScheduler: Sendable {
-    struct TaskSpec: Equatable, Sendable {
+    struct TaskSpec: Codable, Equatable, Sendable {
         let id: String
         let dependencies: [String]
         let provider: ProviderKind
@@ -27,7 +27,7 @@ struct HydraTaskScheduler: Sendable {
         }
     }
 
-    struct Limits: Sendable {
+    struct Limits: Codable, Equatable, Sendable {
         let heads: Int
         let cpuUnits: Int
         let memoryUnits: Int
@@ -61,7 +61,7 @@ struct HydraTaskScheduler: Sendable {
 
     struct AttemptID: Hashable, Sendable {
         let taskID: String
-        private let nonce = UUID()
+        let operationID = UUID()
 
         fileprivate init(taskID: String) {
             self.taskID = taskID
@@ -73,7 +73,7 @@ struct HydraTaskScheduler: Sendable {
         let attemptID: AttemptID
     }
 
-    struct Measurements: Equatable, Sendable {
+    struct Measurements: Codable, Equatable, Sendable {
         let elapsed: TimeInterval?
         let tokens: Int?
         let costUSD: Decimal?
@@ -212,6 +212,21 @@ struct HydraTaskScheduler: Sendable {
         indices[taskID].map { entries[$0].state }
     }
 
+    mutating func restoreCompletedTask(_ taskID: String, measurements: Measurements?) {
+        guard let index = indices[taskID], case .waiting = entries[index].state else { return }
+        entries[index].state = .succeeded(measurements: measurements)
+    }
+
+    mutating func restoreUnavailableTask(_ taskID: String, reason: String) {
+        guard let index = indices[taskID], case .waiting = entries[index].state else { return }
+        fail(index, reason: reason, measurements: nil)
+    }
+
+    mutating func restoreRetryCount(_ taskID: String, retriesRemaining: Int) {
+        guard let index = indices[taskID], case .waiting = entries[index].state else { return }
+        entries[index].retriesRemaining = max(0, min(retriesRemaining, entries[index].spec.retryLimit))
+    }
+
     var hasPendingTasks: Bool {
         entries.contains { $0.state.isPending }
     }
@@ -271,6 +286,13 @@ struct HydraTaskScheduler: Sendable {
             return false
         }
         entries[index].state = .running(attempt)
+        return true
+    }
+
+    @discardableResult
+    mutating func releaseReservation(_ attempt: AttemptID) -> Bool {
+        guard let index = indices[attempt.taskID], entries[index].state == .reserved(attempt) else { return false }
+        entries[index].state = .waiting(retryAt: nil)
         return true
     }
 

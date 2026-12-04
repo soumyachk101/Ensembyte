@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses provider sessions, lifecycle gates, Hydra graph reservations, and app storage and workspace services.
+ * [INPUT]: Uses provider sessions, lifecycle gates, versioned Hydra goal claims, and workspace services.
  * [OUTPUT]: Binds provider sessions to accounts, verifies continuations, and applies provider and Hydra events to the timeline.
  * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -345,6 +345,14 @@ final class ThreadRuntime {
     @ObservationIgnored private var hydraWaiting: [(delegation: HydraDelegation, batchID: UUID, queuedAt: Date)] = []
     @ObservationIgnored private var hydraGraphs: [HydraGraphBatch] = []
     @ObservationIgnored private var hydraGraphRetry: Task<Void, Never>?
+    @ObservationIgnored private var hydraGraphDispatch: Task<Void, Never>?
+    @ObservationIgnored private var hydraGraphDispatchRequested = false
+    @ObservationIgnored private var hydraGraphDispatchOwnership = HydraGraphDispatchOwnership()
+    @ObservationIgnored private var hydraGraphFollowUpPolicy = HydraGraphFollowUpPolicy()
+    @ObservationIgnored private var hydraGraphAdmission: UUID?
+    @ObservationIgnored private var hydraGraphStopRequested = false
+    @ObservationIgnored private lazy var hydraGoalJournal = HydraRuntimeGoalJournal(leadThreadID: threadID)
+    @ObservationIgnored private(set) var hydraPublicationLaunchGate: HydraPublicationLaunchGate?
     /// How many delegated tasks wait for a head to finish before they go out, for the
     /// heads popover to say so: a team held to the cap is not a team that lost its tail.
     private(set) var hydraWaitingCount = 0
@@ -361,6 +369,7 @@ final class ThreadRuntime {
     @ObservationIgnored private var headBudgetSpent = false
     @ObservationIgnored private var headReportsNext = false
     @ObservationIgnored var hydraGraphHeadLifecycle = HydraGraphHeadLifecycle()
+    var hydraGraphStopReason: HydraGoalCheckpoint.StopReason? { hydraGraphHeadLifecycle.stopReason }
     /// The team's finished work is on its way to the remote (see `AppModel.autoMergeHydraWork`).
     var isHydraMerging = false
     /// This chat's finished work is waiting for another chat's merge to finish, and goes
@@ -415,6 +424,14 @@ final class ThreadRuntime {
         let tasks: [HydraDelegation]
         let byID: [String: HydraDelegation]
         var graph: HydraRuntimeGraph
+
+        init(goal: HydraGoalCheckpoint) throws {
+            id = goal.id
+            queuedAt = goal.createdAt
+            tasks = goal.tasks.map(\.delegation)
+            byID = Dictionary(uniqueKeysWithValues: goal.tasks.map { ($0.id, $0.delegation) })
+            graph = HydraRuntimeGraph(scheduler: try goal.makeScheduler())
+        }
     }
 
     var diffSelection: UUID?
@@ -958,7 +975,7 @@ final class ThreadRuntime {
         draft = ComposerDraft()
         // With every message going to a head, the lead stays idle for the reports.
         if dispatchSentHead(text: outgoing, attachments: attachments) { return }
-        Task { await ensureLoaded(); await startTurn(text: outgoing, attachments: attachments) }
+        Task { await startTurn(text: outgoing, attachments: attachments, explicitGraphFollowUp: true) }
     }
 
     var hasHandoffDraft: Bool { persistedHandoffDraft != nil }
@@ -1188,7 +1205,7 @@ final class ThreadRuntime {
         guard !prompt.isEmpty else { return }
         if phase == .idle {
             if handleLocalCommand(prompt.text.trimmingCharacters(in: .whitespacesAndNewlines)) { return }
-            Task { await ensureLoaded(); await startTurn(text: prompt.text, attachments: prompt.attachments) }
+            Task { await startTurn(text: prompt.text, attachments: prompt.attachments, explicitGraphFollowUp: true) }
         } else if pendingSend == nil {
             pendingSend = PendingSend(text: prompt.text, attachments: prompt.attachments)
             interrupt()
@@ -1250,7 +1267,7 @@ final class ThreadRuntime {
     /// that it is idle. Returns whether the head went out.
     private func dispatchHead(_ prompt: FollowUpPrompt, origin: HydraHeadInfo.Origin) -> Bool {
         guard let app, let thread, !thread.isArchived, let launch = app.hydraLaunch(for: thread),
-              launch.hasRoom(running: app.runningEnsembyteHeads(of: threadID)) else { return false }
+              launch.hasRoom(running: app.runningEnsembyteHeads(of: threadID) + unspawnedHydraReservations) else { return false }
         let task = TextCleanup.singleLine(prompt.text, limit: 60)
         let context = app.hydraChatContext(for: threadID)
         let leadIsWorking = phase != .idle
@@ -1264,10 +1281,10 @@ final class ThreadRuntime {
     /// as long as the lead is still at work; an idle lead takes them itself, in order.
     private func dispatchQueuedFollowUps() {
         guard phase != .idle else { return }
-        while !followUps.isEmpty {
-            let merged = mergedBundle(startingAt: 0)
+        while let index = nextAutomaticFollowUpIndex {
+            let merged = mergedBundle(startingAt: index)
             guard dispatchQueuedHead(merged) else { break }
-            _ = takeBundle(startingAt: 0)
+            _ = takeBundle(startingAt: index)
             saveRevision += 1
             scheduleSave()
         }
@@ -1279,7 +1296,7 @@ final class ThreadRuntime {
     /// then belongs to a previous session, so `resuming` skips that one guard and the
     /// prompts run again on the idle lead.
     private func flushFollowUpsIfIdle(resuming: Bool = false) {
-        guard phase == .idle, !followUpFlushScheduled, !followUps.isEmpty,
+        guard phase == .idle, !followUpFlushScheduled, nextAutomaticFollowUpIndex != nil,
               !(thread?.lastStatus == .interrupted && !resuming) else { return }
         followUpFlushScheduled = true
         Task { await startQueuedFollowUpTurn() }
@@ -1339,13 +1356,13 @@ final class ThreadRuntime {
     /// the user did not stop: completed and failed turns both drain in order, an interrupted
     /// one means the user hit stop, so the queue waits for their next word. Returns whether a turn starts.
     private func drainFollowUps(after status: TurnStatus) -> Bool {
-        guard status != .interrupted, phase == .idle, !followUps.isEmpty else { return false }
-        var next = takeBundle(startingAt: 0)
+        guard status != .interrupted, phase == .idle, let start = nextAutomaticFollowUpIndex else { return false }
+        var next = takeBundle(startingAt: start)
         saveRevision += 1
         // Skip prompts that emptied while queued (an attachment file deleted on disk still counts,
         // so only the text+attachment check applies).
-        while next.isEmpty, !followUps.isEmpty {
-            next = takeBundle(startingAt: 0)
+        while next.isEmpty, let index = nextAutomaticFollowUpIndex {
+            next = takeBundle(startingAt: index)
             saveRevision += 1
         }
         guard !next.isEmpty else {
@@ -1368,7 +1385,7 @@ final class ThreadRuntime {
         entry.item.content = .plan(plan)
         saveRevision += 1
         app?.updateThread(threadID) { $0.interactionMode = .build }
-        Task { await ensureLoaded(); await startTurn(text: "Implement the plan.", attachments: []) }
+        Task { await startTurn(text: "Implement the plan.", attachments: [], explicitGraphFollowUp: true) }
     }
 
     func dismissPlan(_ entryID: String) {
@@ -1405,7 +1422,8 @@ final class ThreadRuntime {
     /// brief to a head, shown as a pill rather than a plain bubble.
     private func startTurn(
         text: String, attachments: [Attachment], hydraHeads: [Int]? = nil,
-        hydraBrief: Bool = false, hydraTimeoutReport: Bool = false, continuationTurnID: UUID? = nil
+        hydraBrief: Bool = false, hydraTimeoutReport: Bool = false, continuationTurnID: UUID? = nil,
+        explicitGraphFollowUp: Bool = false
     ) async {
         // A new turn must not race a provider-side archive. This wait occurs before
         // claiming the idle runtime, and the same session is restored before sending.
@@ -1433,9 +1451,19 @@ final class ThreadRuntime {
                 }
                 return
             }
-            if !hydraBrief, head.status == .running, !hydraTimeoutReport {
+            if !hydraBrief, head.batchID != nil, head.status == .running, !hydraTimeoutReport {
                 appendHydraNote("This graph head is still running. Send a follow-up once it has reported.")
                 return
+            }
+            if !hydraBrief && !hydraTimeoutReport,
+               let batchID = head.batchID, let parentID = initialThread.parentThreadID {
+                let lead = app.runtime(for: parentID)
+                guard await lead.loadHydraGoal(), phase == .idle, thread == initialThread,
+                      lead.hydraAllowsManualFollowUp(headID: threadID, batchID: batchID) else {
+                    if draft.isEmpty { draft = ComposerDraft(text: text, attachments: attachments) }
+                    appendHydraNote("Review this head's interrupted task in the lead's Hydra checkpoint before sending.")
+                    return
+                }
             }
         }
         guard !initialThread.isArchived else {
@@ -1462,6 +1490,9 @@ final class ThreadRuntime {
                 app.showToast("The recovered draft could not be prepared for sending.")
                 return
             }
+        }
+        if explicitGraphFollowUp, initialThread.hydra?.graphTaskID != nil {
+            hydraGraphFollowUpPolicy.allowAfterExplicitSend(holding: followUps)
         }
         let turnIndex = (turns.map(\.index).max() ?? -1) + 1
         var turn = TurnRecord(index: turnIndex)
@@ -1666,6 +1697,19 @@ final class ThreadRuntime {
                       await currentPrincipal(codex) == principal,
                       self.session === session, acceptsContinuation(continuationTurnID, starting: true) else {
                     throw ProviderError.failed("The original account or session changed before continuation.")
+                }
+            }
+            if let head = app.thread(threadID), let batchID = head.hydra?.batchID,
+               head.hydra?.graphTaskID != nil, let leadID = head.parentThreadID {
+                let identity = sessionIdentity ?? head.providerSessionID
+                guard let lead = app.existingRuntime(for: leadID),
+                      await lead.recordHydraGraphBinding(
+                        headID: threadID, batchID: batchID,
+                        binding: .init(providerAccountID: head.providerAccountID, providerSessionID: identity)
+                      ),
+                      self.session === session, currentTurnID == turn.id, phase == .starting,
+                      app.thread(threadID)?.hydra?.status == .running else {
+                    throw ProviderError.failed("The Hydra provider session could not be checkpointed for this attempt.")
                 }
             }
             phase = .running
@@ -2952,7 +2996,11 @@ final class ThreadRuntime {
         case .notice(let notice):
             appendNotice(notice.level, notice.message)
         case .usageLimit(let resetsAt):
-            app?.autoContinue.noteLimit(threadID, resetsAt: resetsAt)
+            if hydraAllowsAutomaticContinuation {
+                app?.autoContinue.noteLimit(threadID, resetsAt: resetsAt)
+            } else if thread?.hydra?.batchID != nil, currentTurnID != nil {
+                hydraGraphHeadLifecycle.recordProviderLimit()
+            }
         case .modeChanged(let mode):
             app?.updateThread(threadID) { $0.interactionMode = mode }
         case .models(let list, _):
@@ -3292,7 +3340,7 @@ final class ThreadRuntime {
             return false
         }
         if handleLocalCommand(text) { return false }
-        Task { await ensureLoaded(); await startTurn(text: pending.text, attachments: pending.attachments) }
+        Task { await startTurn(text: pending.text, attachments: pending.attachments, explicitGraphFollowUp: true) }
         return true
     }
 
@@ -3302,6 +3350,83 @@ final class ThreadRuntime {
     /// Those continuations must finish before its files take part in a merge.
     var isReadyForHydraMerge: Bool {
         isQuiescent && turns.last?.status == .completed && !hasWorkingHeads
+    }
+
+    var persistedHydraGoal: HydraGoalCheckpoint? { hydraGoalJournal.snapshot }
+    var hydraGoalJournalFailure: String? { hydraGoalJournal.failure }
+    var hydraGoalAllowsPublication: Bool {
+        guard persistenceEnabled, hydraGoalJournal.isLoaded, hydraGoalJournal.failure == nil,
+              hydraGraphAdmission == nil else { return false }
+        guard let goal = persistedHydraGoal else { return true }
+        return goal.isComplete && !goal.isPaused
+    }
+
+    @discardableResult
+    func loadHydraGoal() async -> Bool {
+        guard persistenceEnabled else { return false }
+        return await hydraGoalJournal.load()
+    }
+
+    func beginHydraGoalPublication(operationID: UUID, projectID: UUID, candidateCommit: String,
+                                   remote: String? = nil, sourceBranch: String? = nil, targetBranch: String? = nil) async -> Bool {
+        guard hydraGoalAllowsPublication, let goalID = persistedHydraGoal?.id else { return false }
+        return await hydraGoalJournal.update(goalID: goalID) {
+            $0.beginPublication(operationID: operationID, projectID: projectID, candidateCommit: candidateCommit,
+                                remote: remote, sourceBranch: sourceBranch, targetBranch: targetBranch,
+                                remoteWriteAuthorized: false, at: .now)
+        }
+    }
+
+    func hydraGoalPublicationIsAuthorized(_ operationID: UUID, goalID: UUID) -> Bool {
+        guard persistenceEnabled, !hydraGraphStopRequested, hydraGoalJournalFailure == nil,
+              let goal = persistedHydraGoal, goal.id == goalID, !goal.requiresRecovery,
+              !goal.isPaused, !goal.isCancelled else { return false }
+        return goal.publications.contains { $0.operation.id == operationID && $0.outcome == .inProgress }
+    }
+
+    func installHydraPublicationLaunchGate(
+        _ gate: HydraPublicationLaunchGate, operationID: UUID, goalID: UUID
+    ) -> Bool {
+        guard hydraPublicationLaunchGate == nil, hydraGoalPublicationIsAuthorized(operationID, goalID: goalID),
+              app?.settings.registerHydraPublication(gate) == true else { return false }
+        hydraPublicationLaunchGate = gate
+        return true
+    }
+
+    func removeHydraPublicationLaunchGate(_ gate: HydraPublicationLaunchGate) {
+        guard hydraPublicationLaunchGate === gate else { return }
+        gate.revoke()
+        app?.settings.unregisterHydraPublication(gate)
+        hydraPublicationLaunchGate = nil
+    }
+
+    func recordHydraGoalPublicationMayLaunch(operationID: UUID) async -> Bool {
+        guard let goalID = persistedHydraGoal?.id, hydraGoalPublicationIsAuthorized(operationID, goalID: goalID)
+        else { return false }
+        return await hydraGoalJournal.update(goalID: goalID) { $0.recordPublicationMayLaunch(operationID: operationID) }
+    }
+
+    func recordHydraGoalPublicationRequest(operationID: UUID, requestURL: URL) async -> Bool {
+        guard let goalID = persistedHydraGoal?.id else { return false }
+        return await hydraGoalJournal.update(goalID: goalID) {
+            $0.recordPublicationRequest(operationID: operationID, requestURL: requestURL)
+        }
+    }
+
+    func finishHydraGoalPublication(operationID: UUID, mergeCommit: String?) async -> Bool {
+        guard let goalID = persistedHydraGoal?.id else { return false }
+        return await hydraGoalJournal.update(goalID: goalID) {
+            $0.finishPublication(operationID: operationID, mergeCommit: mergeCommit, at: .now)
+        }
+    }
+
+    func finishHydraGoalPublicationWithoutRemoteEffect(operationID: UUID) async -> Bool {
+        await finishHydraGoalPublication(operationID: operationID, mergeCommit: nil)
+    }
+
+    func markHydraGoalPublicationUncertain(operationID: UUID) async -> Bool {
+        guard let goalID = persistedHydraGoal?.id else { return false }
+        return await hydraGoalJournal.update(goalID: goalID) { $0.markPublicationUncertain(operationID: operationID) }
     }
 
     /// The auto-merge has landed these turns' work: the next merge starts from what came
@@ -3353,7 +3478,8 @@ final class ThreadRuntime {
     /// any report of its own still waiting.
     func hydraHeadFinished(
         _ headID: UUID, info: HydraHeadInfo, status: HydraHeadInfo.Status, summary: String?,
-        landing: HydraLanding? = nil, copyPath: String? = nil, retryPreparation: Bool = false
+        landing: HydraLanding? = nil, copyPath: String? = nil, retryPreparation: Bool = false,
+        graphStopReason: HydraGoalCheckpoint.StopReason? = nil
     ) {
         switch info.kind {
         case .native:
@@ -3365,47 +3491,124 @@ final class ThreadRuntime {
             // rather than holding it until some later turn ends.
             flushFollowUpsIfIdle()
         case .ensembyte:
-            if let batchID = info.batchID, let index = hydraGraphs.firstIndex(where: { $0.id == batchID }) {
-                let elapsed = info.executionStartedAt.flatMap { start in
-                    info.executionFinishedAt.map { max(0, $0.timeIntervalSince(start)) }
+            if let batchID = info.batchID, info.graphTaskID != nil {
+                Task { [weak self] in
+                    guard let self else { return }
+                    guard let recordedStatus = await self.persistHydraGraphCompletion(
+                        headID: headID, batchID: batchID, info: info, status: status, landing: landing,
+                        retryPreparation: retryPreparation, stopReason: graphStopReason
+                    ) else { return }
+                    self.deliverHydraHeadReport(
+                        headID, info: info, status: recordedStatus, summary: summary, landing: landing, copyPath: copyPath
+                    )
                 }
-                let tokens = info.tokens > 0 ? info.tokens : nil
-                let measurements: HydraTaskScheduler.Measurements? = elapsed != nil || tokens != nil
-                    ? .init(elapsed: elapsed, tokens: tokens) : nil
-                guard hydraGraphs[index].graph.finish(
-                    headID, status: status, landing: landing, measurements: measurements,
-                    retryAt: retryPreparation ? .now.addingTimeInterval(2) : nil
-                ) else { return }
+                return
             }
-            let report = HydraReport(
-                headIndex: info.index, task: info.task, origin: info.origin, status: status, text: summary ?? "",
-                landing: landing, copyPath: copyPath, elapsed: Date.now.timeIntervalSince(info.startedAt), toolCalls: info.toolCalls
-            )
-            hydraPendingReports.removeAll { $0.headIndex == info.index }
-            if let batchID = info.batchID, hydraBatches[batchID] != nil {
-                hydraBatches[batchID]?.pending.remove(headID)
-                hydraBatches[batchID]?.reports.removeAll { $0.headIndex == info.index }
-                hydraBatches[batchID]?.reports.append(report)
-            } else {
-                hydraPendingReports.append(report)
-            }
-            // A finished head makes room: for a task still waiting in a batch first, then
-            // for whatever the user queued while every head was busy.
-            spawnWaitingHeads()
-            dispatchQueuedFollowUps()
-            settleBatches()
-            // An idle lead hears at once; one the user stopped waits for their next word.
-            if phase == .idle, thread?.lastStatus != .interrupted { flushHydraReports() }
-            // After the reports: whatever is still queued behind an idle lead goes
-            // next, rather than waiting out the heads still at work.
-            flushFollowUpsIfIdle()
+            deliverHydraHeadReport(headID, info: info, status: status, summary: summary, landing: landing, copyPath: copyPath)
         }
+    }
+
+    func resolveHydraGoalPublication(operationID: UUID, mergeCommit: String) async -> Bool {
+        guard let goalID = persistedHydraGoal?.id else { return false }
+        return await hydraGoalJournal.update(goalID: goalID) {
+            $0.resolvePublicationRecovery(operationID: operationID, observedMergeCommit: mergeCommit, at: .now)
+        }
+    }
+
+    func resolveHydraGoalPublicationWithoutMerge(operationID: UUID) async -> Bool {
+        guard let goalID = persistedHydraGoal?.id else { return false }
+        return await hydraGoalJournal.update(goalID: goalID) {
+            $0.resolvePublicationWithoutMerge(operationID: operationID, at: .now)
+        }
+    }
+
+    func recordHydraGoalVerification(_ evidence: HydraGoalCheckpoint.VerificationEvidence) async -> Bool {
+        guard let goalID = persistedHydraGoal?.id else { return false }
+        return await hydraGoalJournal.update(goalID: goalID) { $0.recordVerification(evidence) }
+    }
+
+    private func persistHydraGraphCompletion(
+        headID: UUID, batchID: UUID, info: HydraHeadInfo, status: HydraHeadInfo.Status, landing: HydraLanding?,
+        retryPreparation: Bool, stopReason: HydraGoalCheckpoint.StopReason?
+    ) async -> HydraHeadInfo.Status? {
+        guard let index = hydraGraphs.firstIndex(where: { $0.id == batchID }),
+              let attempt = hydraGraphs[index].graph.attempt(for: headID) else { return nil }
+        let elapsed = info.executionStartedAt.flatMap { start in
+            info.executionFinishedAt.map { max(0, $0.timeIntervalSince(start)) }
+        }
+        let tokens = info.tokens > 0 ? info.tokens : nil
+        let measurements: HydraTaskScheduler.Measurements? = elapsed != nil || tokens != nil
+            ? .init(elapsed: elapsed, tokens: tokens) : nil
+        let result: HydraGoalCheckpoint.TaskResult
+        switch status {
+        case .running: return nil
+        case .stopped: result = .interrupted(stopReason ?? .cancelled)
+        case .failed: result = retryPreparation ? .failedBeforeProvider : .failed
+        case .completed:
+            if let landing, landing.settledCleanly {
+                if landing.isEmpty {
+                    result = .succeeded(.verifiedNoChanges)
+                } else if let tree = persistedHydraGoal?.tasks.first(where: { $0.id == attempt.taskID })?.attempts.last?.binding.resultTree {
+                    result = .succeeded(.applied(tree: tree))
+                } else {
+                    result = .failed
+                }
+            } else {
+                result = .failed
+            }
+        }
+        let saved = await hydraGoalJournal.update(goalID: batchID) {
+            $0.finishTask(attempt.taskID, attemptID: attempt.operationID, result: result, measurements: measurements, at: .now)
+        }
+        guard saved else {
+            appendHydraNote(hydraGoalJournalFailure ?? "The Hydra task outcome could not be checkpointed. Its worktree remains available.")
+            return nil
+        }
+        var retryAt: Date?
+        if retryPreparation, !hydraGraphStopRequested {
+            let retrySaved = await hydraGoalJournal.update(goalID: batchID) {
+                guard !$0.isPaused else { return false }
+                return $0.retryTask(attempt.taskID)
+            }
+            if retrySaved { retryAt = .now.addingTimeInterval(2) }
+        }
+        guard let index = hydraGraphs.firstIndex(where: { $0.id == batchID }) else { return nil }
+        let recordedStatus: HydraHeadInfo.Status = result == .failed ? .failed : status
+        guard hydraGraphs[index].graph.finish(
+            headID, status: recordedStatus, landing: landing, measurements: measurements, retryAt: retryAt
+        ) else { return nil }
+        settleHydraGraphs()
+        return recordedStatus
+    }
+
+    private func deliverHydraHeadReport(
+        _ headID: UUID, info: HydraHeadInfo, status: HydraHeadInfo.Status, summary: String?,
+        landing: HydraLanding?, copyPath: String?
+    ) {
+        let report = HydraReport(
+            headIndex: info.index, task: info.task, origin: info.origin, status: status, text: summary ?? "",
+            landing: landing, copyPath: copyPath, elapsed: Date.now.timeIntervalSince(info.startedAt), toolCalls: info.toolCalls
+        )
+        hydraPendingReports.removeAll { $0.headIndex == info.index }
+        if let batchID = info.batchID, hydraBatches[batchID] != nil {
+            hydraBatches[batchID]?.pending.remove(headID)
+            hydraBatches[batchID]?.reports.removeAll { $0.headIndex == info.index }
+            hydraBatches[batchID]?.reports.append(report)
+        } else {
+            hydraPendingReports.append(report)
+        }
+        spawnWaitingHeads()
+        dispatchQueuedFollowUps()
+        settleBatches()
+        if phase == .idle, thread?.lastStatus != .interrupted { flushHydraReports() }
+        flushFollowUpsIfIdle()
     }
 
     /// A batch with every head back and nothing left to send out hands its reports over.
     private func settleBatches() {
         for (batchID, batch) in hydraBatches where batch.pending.isEmpty
             && !hydraWaiting.contains(where: { $0.batchID == batchID })
+            && hydraGraphAdmission != batchID
             && legacyDelegationStream?.batchID != batchID
             && !hydraGraphs.contains(where: { $0.id == batchID }) {
             hydraBatches[batchID] = nil
@@ -3564,9 +3767,7 @@ final class ThreadRuntime {
         hydraBatches[batchID] = HydraBatch(pending: [])
         let queuedAt = Date.now
         if delegations.contains(where: { $0.id != nil }) {
-            if let graph = makeHydraGraph(delegations, batchID: batchID, queuedAt: queuedAt, launch: launch) {
-                hydraGraphs.append(graph)
-            }
+            admitHydraGoal(delegations, batchID: batchID, queuedAt: queuedAt, turnID: turnID, launch: launch)
         } else {
             let count = min(Self.maxDelegatedTasks, delegations.count)
             hydraWaiting += delegations.prefix(count).map { (delegation: $0, batchID: batchID, queuedAt: queuedAt) }
@@ -3695,8 +3896,8 @@ final class ThreadRuntime {
             hydraFallbackNoted = pair.id
             appendHydraNote("Hydra: \(note)")
         }
-        dispatchHydraGraphs()
-        while !hydraWaiting.isEmpty, launch.hasRoom(running: app.runningEnsembyteHeads(of: threadID)) {
+        requestHydraGraphDispatch()
+        while !hydraWaiting.isEmpty, launch.hasRoom(running: app.runningEnsembyteHeads(of: threadID) + unspawnedHydraReservations) {
             let next = hydraWaiting.removeFirst()
             let delegation = next.delegation
             // The lead's announced name is authoritative: resolving it here pins the
@@ -3711,12 +3912,25 @@ final class ThreadRuntime {
         }
     }
 
-    private func makeHydraGraph(
-        _ delegations: [HydraDelegation], batchID: UUID, queuedAt: Date, launch: HydraLaunch
-    ) -> HydraGraphBatch? {
-        guard let app, app.settings.hydraIsolateHeads else {
+    private func admitHydraGoal(
+        _ delegations: [HydraDelegation], batchID: UUID, queuedAt: Date, turnID: UUID, launch: HydraLaunch
+    ) {
+        guard persistenceEnabled, let app, app.settings.hydraIsolateHeads else {
             appendHydraNote("No graph heads went out. Select Own copy in Hydra settings to run a task graph.")
-            return nil
+            return
+        }
+        guard hydraGraphAdmission == nil, hydraGraphs.isEmpty, !isHydraMerging else {
+            appendHydraNote("Finish or cancel this lead's current Hydra goal before admitting another graph.")
+            return
+        }
+        let objective = entries.reversed().lazy.compactMap { entry -> String? in
+            guard case .user(let message) = entry.item.content, !message.isFromHydra, !message.isHydraBrief,
+                  !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return message.text
+        }.first
+        guard let objective else {
+            appendHydraNote("No graph heads went out. The original goal is unavailable.")
+            return
         }
         let limits = HydraTaskScheduler.Limits(
             heads: launch.maxHeads ?? HydraLaunch.uncappedConcurrency,
@@ -3724,61 +3938,141 @@ final class ThreadRuntime {
             memoryUnits: app.settings.hydraGraphMemoryUnits,
             providerHeads: Dictionary(uniqueKeysWithValues: ProviderKind.allCases.map { ($0, app.settings.hydraGraphProviderSlots) })
         )
-        var specs: [HydraTaskScheduler.TaskSpec] = []
-        var byID: [String: HydraDelegation] = [:]
+        var tasks: [HydraGoalCheckpoint.Task] = []
         for task in delegations {
-            guard let id = task.id, let provider = app.plannedHydraHeadProvider(from: threadID, profile: task.profile) else { return nil }
+            guard let id = task.id, let provider = app.plannedHydraHeadProvider(from: threadID, profile: task.profile),
+                  let checkpoint = try? HydraGoalCheckpoint.Task(delegation: task, provider: provider) else { return }
             guard task.cpuUnits <= limits.cpuUnits, task.memoryUnits <= limits.memoryUnits, limits.heads > 0 else {
                 appendHydraNote("No graph heads went out. Task \(id) exceeds the configured Hydra capacity.")
-                return nil
+                return
             }
-            specs.append(.init(id: id, dependencies: task.dependsOn, provider: provider,
-                               cpuUnits: task.cpuUnits, memoryUnits: task.memoryUnits, retryLimit: task.maxRetries))
-            byID[id] = task
+            tasks.append(checkpoint)
         }
-        guard let graph = try? HydraRuntimeGraph(tasks: specs, limits: limits) else {
-            appendHydraNote("No graph heads went out. The task graph is invalid.")
-            return nil
+        let goal: HydraGoalCheckpoint
+        do {
+            goal = try HydraGoalCheckpoint(id: batchID, leadThreadID: threadID, sourceTurnID: turnID,
+                                          objective: objective, tasks: tasks, limits: limits, createdAt: queuedAt)
+        } catch {
+            appendHydraNote("No graph heads went out. The goal or task graph could not be checkpointed.")
+            return
         }
-        return HydraGraphBatch(id: batchID, queuedAt: queuedAt, tasks: delegations, byID: byID, graph: graph)
+        hydraGraphAdmission = batchID
+        hydraGraphStopRequested = false
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.hydraGraphAdmission = nil
+                self.settleBatches()
+                self.updateHydraWaitingCount()
+            }
+            guard await self.hydraGoalJournal.admit(goal) else {
+                self.appendHydraNote(self.hydraGoalJournalFailure ?? "The prior Hydra goal still needs attention before a new graph can run.")
+                return
+            }
+            guard self.persistenceEnabled, !self.hydraGraphStopRequested, let thread = self.thread,
+                  !thread.isArchived, self.app?.hydraLaunch(for: thread)?.solo == false else {
+                _ = await self.hydraGoalJournal.update(goalID: goal.id) { $0.pause() }
+                return
+            }
+            self.installLiveHydraGoal(goal)
+            self.spawnWaitingHeads()
+        }
     }
 
-    private func dispatchHydraGraphs() {
-        guard let app, !hydraGraphs.isEmpty else { return }
+    private func installLiveHydraGoal(_ goal: HydraGoalCheckpoint) {
+        guard !hydraGraphs.contains(where: { $0.id == goal.id }),
+              let batch = try? HydraGraphBatch(goal: goal) else { return }
+        hydraGraphs.append(batch)
+        if hydraBatches[goal.id] == nil { hydraBatches[goal.id] = HydraBatch(pending: []) }
+    }
+
+    private var unspawnedHydraReservations: Int {
+        hydraGraphs.reduce(0) { count, batch in
+            count + max(0, batch.graph.scheduler.reservedUsage.heads - batch.graph.activeHeadIDs.count)
+        }
+    }
+
+    private func requestHydraGraphDispatch() {
+        guard !hydraGraphs.isEmpty else { return }
+        hydraGraphDispatchRequested = true
+        guard hydraGraphDispatchOwnership.claim(.dispatch) else { return }
+        hydraGraphDispatch = Task { [weak self] in
+            guard let self else { return }
+            repeat {
+                self.hydraGraphDispatchRequested = false
+                await self.dispatchHydraGraphs()
+            } while self.hydraGraphDispatchRequested && !Task.isCancelled
+            self.hydraGraphDispatch = nil
+            self.hydraGraphDispatchOwnership.release(.dispatch)
+        }
+    }
+
+    private func dispatchHydraGraphs() async {
+        guard persistenceEnabled, let app, hydraGoalJournalFailure == nil, !hydraGraphStopRequested,
+              let goal = persistedHydraGoal, !goal.isPaused, !goal.isCancelled, !goal.requiresRecovery,
+              let index = hydraGraphs.firstIndex(where: { $0.id == goal.id }) else { return }
         guard app.settings.hydraIsolateHeads else {
             cancelWaitingHydraWork()
             return
         }
         let now = Date.now
-        for index in hydraGraphs.indices {
-            let usage = hydraUsage(outsideGraphAt: index)
-            let reservations = hydraGraphs[index].graph.scheduler.reserveReady(at: now, externalUsage: usage)
-            for reservation in reservations {
-                let batchID = hydraGraphs[index].id
-                let taskID = reservation.task.id
-                guard let task = hydraGraphs[index].byID[taskID] else {
-                    hydraGraphs[index].graph.scheduler.complete(reservation.attemptID, with: .failed(reason: "The task brief is missing."))
-                    continue
-                }
-                let preferredIndex = task.name.flatMap(HydraRoster.index(named:))
-                guard let head = app.spawnEnsembyteHead(
-                    from: threadID, task: task.task, origin: .delegated, batchID: batchID,
-                    preferredIndex: preferredIndex, project: task.project, profile: task.profile,
-                    expectedProvider: reservation.task.provider, graphTaskID: taskID,
-                    brief: { persona, workplace in
-                    HydraPrompts.delegatedHeadPrompt(persona: persona, delegation: task, workplace: workplace)
-                }) else {
-                    hydraGraphs[index].graph.scheduler.complete(reservation.attemptID, with: .failed(reason: "The head could not be routed."))
-                    continue
-                }
-                let queuedAt = hydraGraphs[index].queuedAt
-                app.updateHydraHead(head.id) { $0.queuedAt = queuedAt }
-                hydraGraphs[index].graph.attach(head.id, to: reservation.attemptID)
-                hydraBatches[batchID]?.pending.insert(head.id)
+        let usage = hydraUsage(outsideGraphAt: index)
+        let reservations = hydraGraphs[index].graph.scheduler.reserveReady(at: now, externalUsage: usage)
+        for reservation in reservations {
+            guard let index = hydraGraphs.firstIndex(where: { $0.id == goal.id }) else { return }
+            let attempt = reservation.attemptID
+            let taskID = reservation.task.id
+            guard !hydraGraphStopRequested, let task = hydraGraphs[index].byID[taskID] else {
+                hydraGraphs[index].graph.scheduler.releaseReservation(attempt)
+                continue
             }
+            let headID = UUID()
+            let operationID = UUID()
+            let claimed = await hydraGoalJournal.update(goalID: goal.id) {
+                $0.beginTask(taskID, attemptID: attempt.operationID, operationID: operationID,
+                             binding: .init(headID: headID), at: .now)
+            }
+            guard let index = hydraGraphs.firstIndex(where: { $0.id == goal.id }) else { return }
+            guard claimed else {
+                hydraGraphs[index].graph.scheduler.releaseReservation(attempt)
+                continue
+            }
+            guard persistenceEnabled, !Task.isCancelled, !hydraGraphStopRequested,
+                  let lead = thread, !lead.isArchived, app.hydraLaunch(for: lead)?.solo == false else {
+                _ = await hydraGoalJournal.update(goalID: goal.id) {
+                    $0.finishTask(taskID, attemptID: attempt.operationID, result: .interrupted(.cancelled), at: .now)
+                }
+                if let current = hydraGraphs.firstIndex(where: { $0.id == goal.id }) {
+                    hydraGraphs[current].graph.scheduler.cancel(taskID: taskID)
+                }
+                continue
+            }
+            let preferredIndex = task.name.flatMap(HydraRoster.index(named:))
+            guard let head = app.spawnEnsembyteHead(
+                from: threadID, task: task.task, origin: .delegated, batchID: goal.id,
+                preferredIndex: preferredIndex, project: task.project, profile: task.profile,
+                expectedProvider: reservation.task.provider, graphTaskID: taskID, graphHeadID: headID,
+                brief: { persona, workplace in
+                    HydraPrompts.delegatedHeadPrompt(persona: persona, delegation: task, workplace: workplace)
+                }
+            ) else {
+                let recorded = await hydraGoalJournal.update(goalID: goal.id) {
+                    $0.finishTask(taskID, attemptID: attempt.operationID, result: .failed, at: .now)
+                }
+                if recorded, let current = hydraGraphs.firstIndex(where: { $0.id == goal.id }) {
+                    hydraGraphs[current].graph.scheduler.complete(attempt, with: .failed(reason: "The head could not be routed."))
+                }
+                continue
+            }
+            app.updateHydraHead(head.id) { $0.queuedAt = goal.createdAt }
+            hydraGraphs[index].graph.attach(head.id, to: attempt)
+            hydraBatches[goal.id]?.pending.insert(head.id)
         }
         settleHydraGraphs()
+        settleBatches()
+        updateHydraWaitingCount()
         scheduleHydraGraphRetry(now: now)
+        if phase == .idle, thread?.lastStatus != .interrupted { flushHydraReports() }
     }
 
     private func hydraUsage(outsideGraphAt index: Int) -> HydraTaskScheduler.Usage {
@@ -3847,12 +4141,129 @@ final class ThreadRuntime {
         }
     }
 
-    func startOwnedHydraAttempt(headID: UUID, batchID: UUID) -> Bool {
-        guard let index = hydraGraphs.firstIndex(where: { $0.id == batchID }) else { return false }
+    func recordHydraGraphBinding(headID: UUID, batchID: UUID, binding: HydraGoalCheckpoint.AttemptBinding) async -> Bool {
+        guard let attempt = hydraGraphAttempt(headID: headID, batchID: batchID) else { return false }
+        return await hydraGoalJournal.update(goalID: batchID) {
+            $0.updateAttempt(attempt.taskID, attemptID: attempt.operationID, binding: binding)
+        }
+    }
+
+    func startOwnedHydraAttempt(headID: UUID, batchID: UUID) async -> Bool {
+        guard await advanceHydraGraphEffect(headID: headID, batchID: batchID, to: .provider),
+              let index = hydraGraphs.firstIndex(where: { $0.id == batchID }) else { return false }
         return hydraGraphs[index].graph.start(headID)
     }
 
+    func recordHydraGraphLanding(headID: UUID, batchID: UUID) async -> Bool {
+        await advanceHydraGraphEffect(headID: headID, batchID: batchID, to: .landing)
+    }
+
+    func markHydraGraphLandingUncertain(headID: UUID, batchID: UUID) async -> Bool {
+        guard let attempt = hydraGraphAttempt(headID: headID, batchID: batchID) else { return false }
+        let saved = await hydraGoalJournal.update(goalID: batchID) {
+            $0.markLandingUncertain(attempt.taskID, attemptID: attempt.operationID)
+        }
+        guard saved, let index = hydraGraphs.firstIndex(where: { $0.id == batchID }) else { return false }
+        _ = hydraGraphs[index].graph.finish(headID, status: .failed, landing: nil, measurements: nil, retryAt: nil)
+        hydraBatches[batchID]?.pending.remove(headID)
+        settleHydraGraphs()
+        settleBatches()
+        updateHydraWaitingCount()
+        return true
+    }
+
+    private func advanceHydraGraphEffect(headID: UUID, batchID: UUID, to kind: HydraGoalCheckpoint.Operation.Kind) async -> Bool {
+        guard persistenceEnabled, !hydraGraphStopRequested,
+              let attempt = hydraGraphAttempt(headID: headID, batchID: batchID) else { return false }
+        let operationID = UUID()
+        let saved = await hydraGoalJournal.update(goalID: batchID) {
+            $0.advanceTask(attempt.taskID, attemptID: attempt.operationID, to: kind, operationID: operationID, at: .now)
+        }
+        return saved && persistenceEnabled && !Task.isCancelled && !hydraGraphStopRequested
+            && app?.thread(headID)?.hydra?.status == .running
+    }
+
+    private func hydraGraphAttempt(headID: UUID, batchID: UUID) -> HydraTaskScheduler.AttemptID? {
+        hydraGraphs.first(where: { $0.id == batchID })?.graph.attempt(for: headID)
+    }
+
+    func pauseHydraGoal() async -> Bool {
+        hydraPublicationLaunchGate?.revoke()
+        guard await loadHydraGoal(), let goalID = persistedHydraGoal?.id else { return false }
+        return await hydraGoalJournal.update(goalID: goalID) { $0.pause() }
+    }
+
+    func resumeHydraGoal() async -> Bool {
+        guard await loadHydraGoal(), let goalID = persistedHydraGoal?.id,
+              let app, let lead = thread, !lead.isArchived, app.settings.hydraIsolateHeads,
+              app.hydraLaunch(for: lead)?.solo == false else { return false }
+        guard await hydraGoalJournal.update(goalID: goalID, { $0.resume() }),
+              let goal = persistedHydraGoal else { return false }
+        hydraGraphStopRequested = false
+        installLiveHydraGoal(goal)
+        spawnWaitingHeads()
+        return true
+    }
+
+    func cancelHydraGoal() async -> Bool {
+        hydraPublicationLaunchGate?.revoke()
+        guard await loadHydraGoal(), let goalID = persistedHydraGoal?.id else { return false }
+        let stopped = hydraGraphStopRequested
+        hydraGraphStopRequested = true
+        guard await hydraGoalJournal.update(goalID: goalID, { $0.cancel(at: .now) }) else {
+            hydraGraphStopRequested = stopped
+            return false
+        }
+        cancelLiveWaitingHydraWork()
+        for headID in hydraGraphs.flatMap({ Array($0.graph.activeHeadIDs) }) {
+            app?.stopHydraHead(headID)
+        }
+        return true
+    }
+
+    func retryHydraGoalTask(_ taskID: String) async -> Bool {
+        guard await loadHydraGoal(), let goalID = persistedHydraGoal?.id,
+              hydraGraphs.allSatisfy({ $0.graph.activeHeadIDs.isEmpty }),
+              hydraGraphDispatchOwnership.claim(.rebuild) else { return false }
+        defer {
+            hydraGraphDispatchOwnership.release(.rebuild)
+            if hydraGraphDispatchRequested { requestHydraGraphDispatch() }
+        }
+        guard await hydraGoalJournal.update(goalID: goalID, { $0.retryTask(taskID) }),
+              let goal = persistedHydraGoal else { return false }
+        hydraGraphs.removeAll { $0.id == goalID }
+        installLiveHydraGoal(goal)
+        spawnWaitingHeads()
+        return true
+    }
+
+    func abandonInterruptedHydraTask(_ taskID: String, attemptID: UUID) async -> Bool {
+        guard await loadHydraGoal(), let goalID = persistedHydraGoal?.id else { return false }
+        return await hydraGoalJournal.update(goalID: goalID) {
+            $0.abandonInterruptedTask(taskID, attemptID: attemptID, at: .now)
+        }
+    }
+
+    func abandonInterruptedHydraPublication(operationID: UUID) async -> Bool {
+        guard await loadHydraGoal(), let goalID = persistedHydraGoal?.id else { return false }
+        return await hydraGoalJournal.update(goalID: goalID) {
+            $0.resolvePublicationRecovery(operationID: operationID, observedMergeCommit: nil, at: .now)
+        }
+    }
+
     func cancelWaitingHydraWork() {
+        hydraPublicationLaunchGate?.revoke()
+        hydraGraphStopRequested = true
+        cancelLiveWaitingHydraWork()
+        if let goal = persistedHydraGoal, !goal.isCancelled {
+            let goalID = goal.id
+            Task { [weak self] in
+                _ = await self?.hydraGoalJournal.update(goalID: goalID) { $0.cancel(at: .now) }
+            }
+        }
+    }
+
+    private func cancelLiveWaitingHydraWork() {
         hydraWaiting.removeAll()
         hydraGraphRetry?.cancel()
         hydraGraphRetry = nil
@@ -4630,7 +5041,8 @@ final class ThreadRuntime {
     var continuationSourceTurnID: UUID? { currentTurnID }
 
     private func acceptsContinuation(_ id: UUID, starting: Bool = false) -> Bool {
-        guard let checkpoint = continuationCheckpoint, checkpoint.state == .claimed(continuationTurnID: id),
+        guard hydraAllowsAutomaticContinuation,
+              let checkpoint = continuationCheckpoint, checkpoint.state == .claimed(continuationTurnID: id),
               checkpoint.principal != nil, checkpoint.owner == continuationOwner, let app, app.settings.autoContinueAfterLimit,
               let accountID = checkpoint.accountID, let account = app.providers.accounts.account(accountID),
               account.provider == checkpoint.provider, app.providers.isLiveAccount(account),
@@ -4640,7 +5052,24 @@ final class ThreadRuntime {
     }
 
     func sendClaimedContinuation(_ id: UUID) async {
+        guard hydraAllowsAutomaticContinuation else { return }
         await startTurn(text: AutoContinue.continueMessage, attachments: [], continuationTurnID: id)
+    }
+
+    private var hydraAllowsAutomaticContinuation: Bool {
+        HydraGraphHeadLifecycle.allowsAutomaticContinuation(isGraphHead: thread?.hydra?.graphTaskID != nil)
+    }
+
+    private var nextAutomaticFollowUpIndex: Int? {
+        if thread?.hydra?.graphTaskID != nil { return hydraGraphFollowUpPolicy.nextIndex(in: followUps) }
+        return followUps.indices.first
+    }
+
+    private func hydraAllowsManualFollowUp(headID: UUID, batchID: UUID) -> Bool {
+        guard let goal = persistedHydraGoal, goal.id == batchID else { return true }
+        return goal.tasks.contains { task in
+            !task.retainsLandingFence && task.attempts.contains { $0.binding.headID == headID && $0.result != nil }
+        }
     }
 
     func writeContinuation(_ checkpoint: ContinuationCheckpoint, replacing expected: ContinuationCheckpoint?) async -> Bool {
@@ -4782,7 +5211,7 @@ final class ThreadRuntime {
 
     /// Whether dropping this runtime loses nothing the saved document does not hold: no
     /// turn or session, nothing typed or mid-edit, nothing queued or owed to the lead,
-    /// no landing under way. Panel geometry and the head links of old tool rows are UI
+    /// no landing under way or Hydra project fence to retain. Panel geometry and the head links of old tool rows are UI
     /// conveniences a fresh runtime starts without, as it does after a relaunch.
     var holdsOnlyPersistedState: Bool {
         isQuiescent
@@ -4790,10 +5219,12 @@ final class ThreadRuntime {
             && draft.isEmpty && followUpEdit == nil && messageEdit == nil
             && approvals.isEmpty && questions.isEmpty
             && hydraLanding == nil && !isHydraMerging && headBudget == nil
+            && !hydraGoalJournal.retainsEffectOwnership
             && commandTrees.isEmpty && foreignCommandBases.isEmpty && commandSettles.isEmpty
     }
 
     func cancelPersistence() {
+        hydraPublicationLaunchGate?.revoke()
         persistenceEnabled = false
         historyLoad?.cancel()
         historyLoad = nil

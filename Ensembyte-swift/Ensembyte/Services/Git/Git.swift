@@ -138,7 +138,10 @@ struct Git: Sendable {
         environment extra: [String: String] = [:],
         input: Data? = nil,
         timeout: TimeInterval? = nil,
-        lane: GitLane? = nil
+        lane: GitLane? = nil,
+        beforeLaunch: @escaping @Sendable () throws -> Void = {},
+        didLaunch: @escaping @Sendable () -> Void = {},
+        launchGate: HydraPublicationLaunchGate? = nil
     ) async throws -> ShellResult {
         let command = arguments.first(where: { !$0.hasPrefix("-") }) ?? ""
         let networkCommands: Set<String> = ["push", "pull", "fetch", "clone", "ls-remote"]
@@ -159,7 +162,10 @@ struct Git: Sendable {
                         in: directory,
                         environment: resolvedEnvironment,
                         input: input,
-                        timeout: deadline + 5
+                        timeout: deadline + 5,
+                        beforeLaunch: beforeLaunch,
+                        didLaunch: didLaunch,
+                        launchGate: launchGate
                     )
                 }
                 group.addTask {
@@ -946,9 +952,12 @@ struct Git: Sendable {
     /// is merged three-way against the blobs the patch names; a file the merge cannot
     /// settle keeps conflict markers, and those paths come back. Throws when nothing
     /// could be applied at all.
-    func apply(_ patch: String) async throws -> [String] {
+    func apply(_ patch: String, landingTarget: GitLandingTarget? = nil) async throws -> [String] {
         let data = Data(patch.utf8)
-        let plain = try await run(["apply", "--binary", "--whitespace=nowarn", "-"], input: data)
+        let pinned = landingTarget?.arguments ?? []
+        let verifyTarget: @Sendable () throws -> Void = { try landingTarget?.validate() }
+        let plain = try await run(pinned + ["apply", "--binary", "--whitespace=nowarn", "-"], input: data,
+                                  beforeLaunch: verifyTarget)
         if plain.succeeded { return [] }
         // The original failure, surfaced alongside whatever the fallback adds: a failure
         // while building the fallback index must not replace it with the only error.
@@ -970,7 +979,8 @@ struct Git: Sendable {
         } catch {
             throw ShellError("The patch did not apply directly (\(originalFailure)) and the three-way fallback could not stage the working tree (\(error.localizedDescription)).")
         }
-        let merged = try await run(["apply", "--3way", "--binary", "--whitespace=nowarn", "-"], environment: environment, input: data, lane: .checkpoint)
+        let merged = try await run(pinned + ["apply", "--3way", "--binary", "--whitespace=nowarn", "-"],
+                                   environment: environment, input: data, lane: .checkpoint, beforeLaunch: verifyTarget)
         if merged.succeeded { return [] }
         // "U path" names each file left with markers; without one, nothing was applied.
         let conflicts = merged.errorOutput.split(separator: "\n").compactMap { line -> String? in

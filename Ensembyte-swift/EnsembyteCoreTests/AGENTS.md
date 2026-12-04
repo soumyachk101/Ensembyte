@@ -11,12 +11,17 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - GitHubBotTokenCacheTests.swift tests installation ID isolation, token replacement, removal, and refresh windows.
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
 - GitHubCredentialPolicyTests.swift tests source and bundle packaging policy, credential helper selection, expiry, and redaction.
-- GitSafetyTests.swift checks leased pushes, checkout preservation, and forge merge identity with local fixtures.
+- GitSafetyTests.swift checks leased pushes, including remote launch authorization, exact checkout and landing identity, and forge request and merge identity with local fixtures.
 - IDEConflictOverwriteTests.swift checks byte-for-byte backups, review revisions, and editor state after an approved overwrite.
 - IDESaveAsTests.swift checks exclusive file creation, source preservation, and workspace boundaries.
 - Issue66Tests.swift tests draft recovery, workspace scope, rename and encoding handling, and native editor undo and redo around a concurrent disk edit.
 - HydraCookbookTests.swift tests recipe structure, availability, and effort selection.
+- HydraGoalEffectsTests.swift checks restart worktree preservation, project-scoped recovery fences, and exact forge publication evidence.
+- HydraGoalInterruptionIntegrationTests.swift checks restart recovery across local worktree, fake provider, patch, push, and intercepted merge effects.
+- HydraGoalCheckpointTests.swift tests durable task ownership, bounded retries, restart recovery, and publication evidence.
+- HydraGoalStoreTests.swift checks durable competing claims, stale revisions, and preservation of unreadable goal journals.
 - HydraRuntimeGraphTests.swift tests attempt ownership, retries, timeout reporting, landing ownership, and worktree cleanup.
+- HydraRuntimeGoalTests.swift verifies durable runtime claims, stale rejection, and conservative restoration.
 - HydraTaskSchedulerTests.swift tests deterministic readiness, capacity, and state transitions at one, four, and eight head slots.
 - HydraTaskSchedulingTests.swift checks legacy streaming, graph fence admission, task identity, and dependency validation.
 - ISO8601Tests.swift tests timestamp parsing, rejection, and round trips.
