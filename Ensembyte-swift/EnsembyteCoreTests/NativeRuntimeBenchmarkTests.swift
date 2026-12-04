@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses the isolated app host, ThreadTimeline, LibraryStore, and fake providers.
+ * [INPUT]: Uses the isolated app host, production timeline grouping and assistant rows, LibraryStore, and fake providers.
  * [OUTPUT]: Records sample distributions and verifies the observed native operations.
  * [POS]: Measures named runtime boundaries without starting account-backed services.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -219,6 +219,76 @@ final class NativeRuntimeBenchmarkTests: XCTestCase {
         try attach("incremental-markdown-parse", unit: "seconds", samples: parsing)
         try attach("markdown-offscreen-layout", unit: "seconds", samples: layout)
         try attach("main-queue-delay-during-stream-layout", unit: "seconds", samples: mainQueue)
+    }
+
+    @MainActor
+    func testProductionTimelineGroupingAndAssistantRowRasterization() async throws {
+        try requireBenchmark()
+        let model = AppModel()
+        let runtime = model.runtime(for: UUID())
+        await runtime.ensureLoaded()
+        let visibleTurnCount = 6
+        let blank = try png(try drawAssistantRows([], runtime: runtime))
+
+        for messageCount in [1_000, 10_000] {
+            let turnCount = messageCount / 2
+            let entries: [TimelineEntry] = (0..<turnCount).flatMap { index in
+                let turnID = UUID()
+                let date = Date(timeIntervalSinceReferenceDate: Double(index))
+                return [
+                    TimelineEntry(TimelineItem(id: "question-\(index)", turnID: turnID, date: date,
+                                               content: .user(UserMessage(text: "Review the synthetic inventory.")))),
+                    TimelineEntry(TimelineItem(id: "answer-\(index)", turnID: turnID, date: date,
+                                               content: .assistant(AssistantMessage(
+                                                   text: "### Inventory \(index)\n\nStock is **above the reorder threshold**."
+                                               ))))
+                ]
+            }
+            let visibleIDs = ((turnCount - visibleTurnCount)..<turnCount).map { "answer-\($0)" }
+            var samples: [Double] = []
+            for _ in 0..<20 {
+                let start = ProcessInfo.processInfo.systemUptime
+                let blocks = DisplayBlock.build(
+                    entries, meta: TimelineMeta.build(entries), showReasoning: false,
+                    isRunning: false, hydraMergeID: nil
+                )
+                let rows = blocks.suffix(visibleTurnCount).compactMap { block -> TimelineEntry? in
+                    guard case .turn(_, _, let entries, _, _) = block else { return nil }
+                    return entries.last { $0.kind == .assistant }
+                }
+                let image = try drawAssistantRows(rows, runtime: runtime)
+                samples.append(ProcessInfo.processInfo.systemUptime - start)
+
+                XCTAssertEqual(blocks.count, turnCount)
+                XCTAssertEqual(rows.map(\.id), visibleIDs)
+                XCTAssertNotEqual(try png(image), blank, "The production assistant rows must draw content.")
+            }
+            try attach("transcript-group-and-raster-\(messageCount)", unit: "seconds", samples: samples)
+        }
+    }
+
+    @MainActor
+    private func drawAssistantRows(_ rows: [TimelineEntry], runtime: ThreadRuntime) throws -> CGImage {
+        let content = VStack(alignment: .leading, spacing: 16) {
+            ForEach(rows) { row in
+                AssistantMessageRow(entry: row, summary: nil, runtime: runtime)
+            }
+        }
+        .padding(24)
+        .frame(width: 800, height: 600, alignment: .topLeading)
+        .background(.white)
+        .environment(\.colorScheme, .light)
+        // ImageRenderer rasterizes SwiftUI content. Use the existing native SwiftUI prose path.
+        .environment(\.markdownProseRuns, false)
+        .environment(\.markdownBlockSelection, false)
+        let renderer = ImageRenderer(content: content)
+        renderer.isOpaque = true
+        renderer.scale = 1
+        return try XCTUnwrap(renderer.cgImage)
+    }
+
+    private func png(_ image: CGImage) throws -> Data {
+        try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
     }
 
     @MainActor
