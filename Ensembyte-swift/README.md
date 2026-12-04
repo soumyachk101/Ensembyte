@@ -110,8 +110,10 @@ python3 scripts/check_swift_credentials.py --bundle "$release_root/Build/Product
 Swift CI and Swift CodeQL select Xcode 26.6 on the arm64 macOS 26 runner.
 Both authorize the reviewed SwiftTerm plugin against the checked-in pin and
 keep the project's deployment target. Swift CodeQL uses a traced build with
-Rosetta 2. Local Xcode 27 development builds have separate results because the
-traced scanner requires the older toolchain.
+Rosetta 2. The workflow provisions Apple's Metal component and copies its
+signed tools into the hosted runner's selected Xcode toolchain so the traced
+build can compile SwiftTerm's shaders. Local Xcode 27 development builds have
+separate results because the traced scanner requires the older toolchain.
 [GitHub's CodeQL toolchain guidance](https://blog.github.com/changelog/2026-10-19-codeql-changes-for-macos-27-xcode-27-and-swift-6-4/)
 
 Use the run SHA to match GitHub evidence to the revision under review. The
