@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses TerminalStore through AppModel and the active thread runtime.
+ * [OUTPUT]: Provides IDETerminalView for the active thread's shell.
+ * [POS]: Presents the existing terminal session in the IDE pane.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 import Foundation
 

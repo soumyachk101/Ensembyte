@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Reads Hydra head records and waiting task counts from the lead runtime.
+ * [OUTPUT]: Presents the Hydra team and sends stop, clear, and selection actions.
+ * [POS]: Shows Hydra work in the chat without owning head execution.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
@@ -287,10 +293,10 @@ private struct HydraHeadsButton: View {
                         isPresented = false
                     }
                 }
-                if running > 1 || heads.contains(where: { $0.hydra?.isFinished == true }) {
+                if waiting > 0 || running > 1 || heads.contains(where: { $0.hydra?.isFinished == true }) {
                     PopoverDivider()
                 }
-                if running > 1 {
+                if waiting > 0 || running > 1 {
                     PopoverItem("Stop all heads", symbol: "stop.circle") {
                         model.stopAllHydraHeads(of: runtime.threadID)
                         isPresented = false

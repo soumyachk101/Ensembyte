@@ -1,3 +1,10 @@
+/**
+ * [INPUT]: Uses the provider account book, local storage, and CLI config homes.
+ * [OUTPUT]: Resolves session owners, checks principal probe scope, and maintains the account book and CLI homes.
+ * [POS]: Gives each provider default a stable slot and keeps account selection separate from session ownership.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+import CryptoKit
 import Foundation
 
 /// The accounts of every provider that takes more than one, and the home each one runs in.
@@ -8,14 +15,15 @@ import Foundation
 final class ProviderAccountStore {
     private(set) var book = ProviderAccountBook()
 
-    @ObservationIgnored private let url = StoragePaths.root.appendingPathComponent("provider-accounts.json")
+    @ObservationIgnored private let url: URL
 
     /// Where added accounts keep their homes: the state folder, whose path has no spaces,
     /// so the variable reads the same in a Terminal command as in a launch.
     nonisolated static let homesDirectory = URL(fileURLWithPath: LoginEnvironment.homeDirectory)
         .appendingPathComponent(AppInfo.stateDirectoryName + "/accounts", isDirectory: true)
 
-    init() {
+    init(url: URL = StoragePaths.root.appendingPathComponent("provider-accounts.json")) {
+        self.url = url
         if !CaptureRun.isEnabled,
            let data = try? Data(contentsOf: url),
            let stored = try? JSONDecoder().decode(ProviderAccountBook.self, from: data) {
@@ -25,13 +33,27 @@ final class ProviderAccountStore {
         // that was there before accounts is the first one and nothing changes for it.
         for provider in ProviderKind.allCases where provider.supportsAccounts {
             if !book.accounts.contains(where: { $0.provider == provider && $0.isDefault }) {
-                book.accounts.insert(ProviderAccount(provider: provider, home: nil, addedAt: .distantPast), at: 0)
+                let account = ProviderAccount(
+                    id: Self.defaultAccountID(for: provider), provider: provider, home: nil, addedAt: .distantPast
+                )
+                book.accounts.insert(account, at: 0)
             }
         }
         // An active id whose account is gone falls back to the default.
         for (key, id) in book.active where !book.accounts.contains(where: { $0.id == id }) {
             book.active[key] = nil
         }
+    }
+
+    private static func defaultAccountID(for provider: ProviderKind) -> UUID {
+        // Hash only the provider name. The ID must survive a missing account book.
+        var bytes = Array(SHA256.hash(data: Data("ensembyte.default-provider-account.\(provider.rawValue)".utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0f) | 0x80
+        bytes[8] = (bytes[8] & 0x3f) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
     }
 
     func accounts(for provider: ProviderKind) -> [ProviderAccount] {
@@ -55,11 +77,44 @@ final class ProviderAccountStore {
         return list.first
     }
 
+    func accountForSession(_ provider: ProviderKind, boundAccountID: UUID?, resuming: Bool) throws -> ProviderAccount? {
+        if let boundAccountID {
+            guard let owner = account(boundAccountID), owner.provider == provider else {
+                throw ProviderError.failed(
+                    "This conversation’s \(provider.displayName) account was removed. Start a new chat to use another account."
+                )
+            }
+            return owner
+        }
+        guard provider.supportsAccounts else { return nil }
+        guard resuming else { return activeAccount(for: provider) }
+        let configured = accounts(for: provider)
+        guard configured.count == 1, let only = configured.first, only.isDefault else {
+            throw ProviderError.failed(
+                "This conversation predates account ownership. Confirm which \(provider.displayName) account owns it before resuming."
+            )
+        }
+        return only
+    }
+
     /// Points the CLI at the account's home. The default account leaves the environment
     /// as the login shell had it.
     nonisolated static func apply(_ account: ProviderAccount?, to environment: inout [String: String]) {
         guard let account, let home = account.home, let variable = account.provider.accountHomeVariable else { return }
         environment[variable] = home
+    }
+
+    /// Check the actual launch environment before using it to read the account's principal.
+    nonisolated static func hasScopedContinuationHome(_ account: ProviderAccount, in environment: [String: String]) -> Bool {
+        guard let variable = account.provider.accountHomeVariable else { return false }
+        let configuredHome = environment[variable]
+        if let home = account.home {
+            return home.hasPrefix("/") && configuredHome == home
+        }
+        if let configuredHome, !configuredHome.isEmpty {
+            return configuredHome.hasPrefix("/")
+        }
+        return environment["HOME"]?.hasPrefix("/") == true
     }
 
     /// A fresh home for a new account of `provider`, ready for its sign-in.

@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses provider settings, account environments, and CLI and API readers.
+ * [OUTPUT]: Provides provider status, catalogs, limits, balances, and account observations.
+ * [POS]: Projects the selected account's observations into provider-wide views.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 struct ProviderStatus: Equatable, Sendable {
@@ -70,20 +76,32 @@ final class ProviderRegistry {
     /// earlier build that stored no date, is read again on the next ask, so a model the
     /// account gained on a new plan appears without hunting for the Refresh button.
     private static let catalogFreshness: TimeInterval = 6 * 3600
-    private(set) var planLimits: [ProviderKind: PlanLimits] = [:]
+    private var unscopedPlanLimits: [ProviderKind: PlanLimits] = [:]
+    var planLimits: [ProviderKind: PlanLimits] {
+        var result = unscopedPlanLimits
+        for provider in ProviderKind.allCases where provider.supportsAccounts {
+            if let account = accounts.activeAccount(for: provider) {
+                result[provider] = accountState(account.id).limits
+            }
+        }
+        return result
+    }
     private(set) var loadingLimits: Set<ProviderKind> = []
     /// The banked reset being spent right now: its credit id, or "codex" for one the app-server listed only by count.
     private(set) var redeemingReset: String?
     @ObservationIgnored private var limitsFetchedAt: [ProviderKind: Date] = [:]
-    // A forced read that arrives while a read is out is remembered, not dropped.
-    @ObservationIgnored private var forcedLimitReads: Set<ProviderKind> = []
-    /// Per-provider generation of the in-flight limits read. The watchdog bumps it when it
-    /// takes over, so a still-running read that started before the bump publishes nothing —
-    /// only the read that the drain kicks off may write.
-    @ObservationIgnored private var limitsReadGeneration: [ProviderKind: Int] = [:]
+    private enum LimitsReadScope: Equatable {
+        case provider
+        case account(UUID)
+    }
+    @ObservationIgnored private var forcedLimitReads: [ProviderKind: LimitsReadScope] = [:]
+    @ObservationIgnored private var limitsReadGeneration: [ProviderKind: UUID] = [:]
 
-    /// What the last check of each account found: sign-in, identity and usage windows.
+    /// Observations and history live in memory for the lifetime of this registry.
     var accountStates: [UUID: ProviderAccountState] = [:]
+    @ObservationIgnored let accountObservationNow: @MainActor () -> Date
+    @ObservationIgnored var accountReads: [UUID: [ProviderAccountRead.Kind: UUID]] = [:]
+    @ObservationIgnored var removingAccounts: Set<UUID> = []
     /// Sign-ins started from the Accounts section, watched until the login lands.
     @ObservationIgnored var accountSignInWatches: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored var loadingAccounts: Set<ProviderKind> = []
@@ -215,8 +233,9 @@ final class ProviderRegistry {
     /// The opencode ACP catalogue, probed once per launch and shared by Zen and Go.
     @ObservationIgnored private var openCodeCatalogTask: Task<[ModelOption]?, Never>?
 
-    init(settings: any ProviderSettings) {
+    init(settings: any ProviderSettings, accountObservationNow: @escaping @MainActor () -> Date = { .now }) {
         self.settings = settings
+        self.accountObservationNow = accountObservationNow
         recentCommands = (CaptureRun.defaults ?? .standard).dictionary(forKey: "recentSlashCommands") as? [String: [String]] ?? [:]
         if !CaptureRun.isEnabled,
            let data = UserDefaults.standard.data(forKey: cacheKey),
@@ -290,7 +309,11 @@ final class ProviderRegistry {
         if CaptureRun.isEnabled {
             return ProviderStatus(executable: URL(fileURLWithPath: "/usr/bin/true"), auth: .signedIn(nil), apiKeyConfigured: true)
         }
-        return statuses[provider] ?? ProviderStatus()
+        var status = statuses[provider] ?? ProviderStatus()
+        if let account = accounts.activeAccount(for: provider) {
+            status.auth = accountState(account.id).auth
+        }
+        return status
     }
 
     func executable(for provider: ProviderKind) -> URL? {
@@ -472,13 +495,24 @@ final class ProviderRegistry {
             statuses[provider] = status
             return
         }
-        let environment = environment(for: provider)
+        let account = accounts.activeAccount(for: provider)
+        let accountRead = account.flatMap { beginAccountRead($0, kind: .auth) }
+        let environment = environment(for: provider, account: account)
         // Both probes spawn the CLI. One after the other rather than together: the pair
         // was two processes per provider at the same moment, on top of every other
         // provider being checked alongside.
         let version = await Self.version(executable, environment)
-        let auth = await Self.auth(provider, executable, environment)
-        statuses[provider] = ProviderStatus(executable: executable, version: version, auth: auth)
+        if provider.supportsAccounts {
+            if let accountRead, isCurrentAccountRead(accountRead), !Task.isCancelled {
+                let auth = await Self.auth(provider, executable, environment)
+                recordAccountAuth(auth, from: accountRead, environment: environment)
+                discardAccountRead(accountRead)
+            }
+            statuses[provider] = ProviderStatus(executable: executable, version: version)
+        } else {
+            let auth = await Self.auth(provider, executable, environment)
+            statuses[provider] = ProviderStatus(executable: executable, version: version, auth: auth)
+        }
     }
 
     /// API-key providers have no binary: presence (and validity) of the key is the install state.
@@ -520,7 +554,7 @@ final class ProviderRegistry {
             if valid {
                 refreshPlanLimits(.zai, force: true)
             } else {
-                planLimits[.zai] = nil
+                unscopedPlanLimits[.zai] = nil
                 limitsFetchedAt[.zai] = nil
             }
         } else {
@@ -813,82 +847,74 @@ final class ProviderRegistry {
     /// The read runs on its own task, so closing the popover that asked for it cannot cancel it.
     func refreshPlanLimits(_ provider: ProviderKind, force: Bool = false) {
         guard PlanLimitsReader.exposesLimits(provider) else { return }
-        guard !loadingLimits.contains(provider) else { if force { forcedLimitReads.insert(provider) }; return }
-        if !force, let fetched = limitsFetchedAt[provider], Date.now.timeIntervalSince(fetched) < 60 { return }
-        if provider.isAPIKeyBased {
-            let apiKey = settings.apiKey(for: provider)
-            guard !apiKey.isEmpty else {
-                planLimits[provider] = nil
-                return
-            }
-            loadingLimits.insert(provider)
-            let generation = startLimitsRead(for: provider)
-            let watchdog = Task { try? await Task.sleep(for: .seconds(25)); loadingLimits.remove(provider); drainedForcedRead(provider) }
-            Task {
-                defer { watchdog.cancel(); loadingLimits.remove(provider); drainedForcedRead(provider) }
-                let limits = await PlanLimitsReader.read(provider, apiKey: apiKey)
-                guard let limits else { return }
-                // A read the watchdog already superseded publishes nothing, so a slow read
-                // cannot write a stale result over a newer one.
-                publishLimits(limits, for: provider, generation: generation)
-            }
+        let account = accounts.activeAccount(for: provider)
+        if loadingLimits.contains(provider) {
+            if force { forcedLimitReads[provider] = limitsReadScope(account) }
             return
         }
-        guard PlanLimitsReader.exposesLimits(provider), !loadingLimits.contains(provider) else { return }
+        let now = provider.supportsAccounts ? accountObservationNow() : Date.now
+        if !force, let fetched = planLimitsObservedAt(for: provider), now.timeIntervalSince(fetched) < 60 { return }
+        let accountRead = account.flatMap { beginAccountRead($0, kind: .usage) }
+        if provider.supportsAccounts, accountRead == nil { return }
+        let apiKey = provider.isAPIKeyBased ? settings.apiKey(for: provider) : nil
+        if apiKey?.isEmpty == true {
+            unscopedPlanLimits[provider] = nil
+            return
+        }
+
         loadingLimits.insert(provider)
-        let generation = startLimitsRead(for: provider)
-        let watchdog = Task { try? await Task.sleep(for: .seconds(25)); loadingLimits.remove(provider); drainedForcedRead(provider) }
+        let generation = UUID()
+        limitsReadGeneration[provider] = generation
+        let watchdog = Task {
+            do { try await Task.sleep(for: .seconds(25)) } catch { return }
+            if let accountRead { discardAccountRead(accountRead) }
+            finishLimitsRead(provider, generation: generation, retire: accountRead != nil)
+        }
         Task {
-            defer { watchdog.cancel(); loadingLimits.remove(provider); drainedForcedRead(provider) }
-            // A popover opened right after launch waits for the login shell like everything
-            // else; before that read the CLI can only be found on the fallback PATH.
-            await LoginEnvironment.load()
-            guard let executable = executable(for: provider) else { return }
-            let limits = await PlanLimitsReader.read(provider, executable: executable, environment: environment(for: provider))
-            guard let limits else { return }
-            // A read the watchdog already superseded publishes nothing, so a slow read
-            // cannot write a stale result over a newer one.
-            publishLimits(limits, for: provider, generation: generation)
+            defer {
+                watchdog.cancel()
+                if let accountRead { discardAccountRead(accountRead) }
+                finishLimitsRead(provider, generation: generation)
+            }
+            let limits: PlanLimits?
+            if let apiKey {
+                limits = await PlanLimitsReader.read(provider, apiKey: apiKey)
+            } else {
+                await LoginEnvironment.load()
+                guard limitsReadGeneration[provider] == generation, let executable = executable(for: provider),
+                      accountRead.map(isCurrentAccountRead) ?? true else { return }
+                let environment = environment(for: provider, account: account)
+                limits = await PlanLimitsReader.read(provider, executable: executable, environment: environment)
+            }
+            guard limitsReadGeneration[provider] == generation else { return }
+            if let accountRead {
+                recordAccountUsage(limits, from: accountRead)
+            } else if let limits {
+                unscopedPlanLimits[provider] = limits
+                limitsFetchedAt[provider] = .now
+            }
         }
     }
 
-    /// Bumps the provider's limits-read generation and returns the new value to capture:
-    /// each new read supersedes the one before it, so a superseded read's write is dropped
-    /// by `publishLimits` rather than landing after the watchdog cleared the slot.
-    private func startLimitsRead(for provider: ProviderKind) -> Int {
-        let generation = (limitsReadGeneration[provider] ?? 0) + 1
-        limitsReadGeneration[provider] = generation
-        return generation
+    func planLimitsObservedAt(for provider: ProviderKind) -> Date? {
+        if let account = accounts.activeAccount(for: provider) {
+            return accountState(account.id).usageObservedAt
+        }
+        return limitsFetchedAt[provider]
     }
 
-    /// Writes a finished read's result only if no newer read has superseded it.
-    private func publishLimits(_ limits: PlanLimits, for provider: ProviderKind, generation: Int) {
+    private func limitsReadScope(_ account: ProviderAccount?) -> LimitsReadScope {
+        account.map { .account($0.id) } ?? .provider
+    }
+
+    private func finishLimitsRead(_ provider: ProviderKind, generation: UUID, retire: Bool = true) {
         guard limitsReadGeneration[provider] == generation else { return }
-        planLimits[provider] = limits
-        limitsFetchedAt[provider] = .now
-    }
-
-    /// Drops the provider's limits read for another account, so nothing shows the old
-    /// account's numbers while the new one's are read.
-    func setPlanLimits(_ limits: PlanLimits, for provider: ProviderKind) {
-        planLimits[provider] = limits
-        limitsFetchedAt[provider] = .now
-        // A manual or account-switch write supersedes any read still out for the old
-        // generation, so its result is dropped by `publishLimits` instead of clobbering
-        // the number just written.
-        limitsReadGeneration[provider] = startLimitsRead(for: provider)
-    }
-
-    func forgetPlanLimits(_ provider: ProviderKind) {
-        planLimits[provider] = nil
-        limitsFetchedAt[provider] = nil
-        limitsReadGeneration[provider] = startLimitsRead(for: provider)
-    }
-
-    /// Runs a forced read that had to wait because a read was already out for this provider.
-    private func drainedForcedRead(_ provider: ProviderKind) {
-        guard forcedLimitReads.remove(provider) != nil else { return }
-        refreshPlanLimits(provider, force: true)
+        if retire { limitsReadGeneration[provider] = nil }
+        loadingLimits.remove(provider)
+        if let pending = forcedLimitReads.removeValue(forKey: provider),
+           pending == limitsReadScope(accounts.activeAccount(for: provider)) {
+            refreshPlanLimits(provider, force: true)
+        }
     }
 
     /// Spends one of a provider's banked resets and re-reads its limits so the bars show the cleared window. Codex through its app-server, Z.ai through its reset-card endpoint.
@@ -897,14 +923,16 @@ final class ProviderRegistry {
         defer { redeemingReset = nil }
         switch provider {
         case .codex:
+            guard let account = accounts.activeAccount(for: .codex) else { throw ResetCreditError.codexUnavailable }
             await LoginEnvironment.load()
             guard let executable = executable(for: .codex) else { throw ResetCreditError.codexUnavailable }
-            let environment = environment(for: .codex)
+            guard isLiveAccount(account) else { throw CancellationError() }
+            let environment = environment(for: .codex, account: account)
             let outcome = try await CodexSession.consumeResetCredit(executable: executable, environment: environment, creditID: creditID)
-            if let limits = try? await CodexSession.readPlanLimits(executable: executable, environment: environment) {
-                // Through the generation guard: a read of the pre-redeem windows still out
-                // cannot republish over these.
-                setPlanLimits(limits, for: .codex)
+            if let read = beginAccountRead(account, kind: .usage) {
+                let limits = await PlanLimitsReader.read(.codex, executable: executable, environment: environment)
+                recordAccountUsage(limits, from: read)
+                discardAccountRead(read)
             }
             return outcome
         case .zai:
@@ -912,7 +940,9 @@ final class ProviderRegistry {
             guard !apiKey.isEmpty, let creditID else { throw ResetCreditError.unknownOutcome }
             let outcome = try await ZaiAPI.consumeResetCredit(apiKey: apiKey, creditID: creditID)
             if let limits = await ZaiAPI.planLimits(apiKey: apiKey) {
-                setPlanLimits(limits, for: .zai)
+                unscopedPlanLimits[.zai] = limits
+                limitsFetchedAt[.zai] = .now
+                if let generation = limitsReadGeneration[.zai] { finishLimitsRead(.zai, generation: generation) }
             }
             return outcome
         default:
@@ -1073,7 +1103,8 @@ final class ProviderRegistry {
                 return .unknown
             }
             let text = result.output + result.errorOutput
-            return result.succeeded && text.localizedCaseInsensitiveContains("logged in") ? .signedIn(nil) : .signedOut
+            return result.succeeded && text.localizedCaseInsensitiveContains("logged in")
+                && !text.localizedCaseInsensitiveContains("not logged in") ? .signedIn(nil) : .signedOut
         case .claude:
             guard let result = try? await Shell.run(executable, ["auth", "status"], environment: environment, timeout: 20),
                   let json = JSONValue.parse(result.stdout) else { return .unknown }

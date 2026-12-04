@@ -1,11 +1,14 @@
+/**
+ * [INPUT]: Uses Foundation, JSONValue, TextCleanup, and HydraDelegation.
+ * [OUTPUT]: Decodes delegation entries and exposes incremental legacy dispatch.
+ * [POS]: Shares the fence distinction with whole-block graph admission in HydraPrompts.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+
 import Foundation
 
 extension HydraPrompts {
-    /// A delegation block read while the reply holding it is still streaming: the entries
-    /// whose closing brace has arrived, in the block's order, and whether the block itself
-    /// has closed (its array's `]`, a bare entry's `}`, or the closing fence). Heads go
-    /// out on these as they close, instead of once the whole block is written: a lead
-    /// that takes a minute per brief has its first head at work while it writes the second.
+    /// Closed legacy entries in declaration order. Graph entries require whole-block validation.
     struct StreamedDelegations: Hashable, Sendable {
         var delegations: [HydraDelegation] = []
         var isComplete = false
@@ -14,18 +17,16 @@ extension HydraPrompts {
     /// The delegation block of a reply as far as it has streamed: nil until its opening
     /// fence is there. See `streamedDelegations(inBody:)`.
     static func streamedDelegations(in text: String) -> StreamedDelegations? {
-        guard let opener = text.firstMatch(of: #/```[ \t]*(?:json:)?hydra(?:-(?:sent|leaving))?(?::json)?[ \t]*(?:json)?[ \t]*\r?\n/#.ignoresCase())?.range else { return nil }
-        return streamedDelegations(inBody: text[opener.upperBound...])
+        guard let opener = delegationOpener(in: text), !opener.isGraph else { return nil }
+        return streamedDelegations(inBody: text[opener.range.upperBound...])
     }
 
     /// The entries closed so far in a block body (what follows the opening fence), read
     /// without waiting for the JSON to be whole. The walk is over bytes: JSON's structure
     /// is ASCII, and a multi-byte character never holds an ASCII byte, so strings (with
     /// their escapes) and braces are tracked exactly, and a fence quoted inside a prompt is
-    /// text like any other. An entry is read the moment its outermost brace closes, by the
-    /// same rules as `delegations(in:)` (see `delegation(fromEntry:)`), and one that does
-    /// not read is skipped as the whole-block parser skips it, so the two agree on the
-    /// order and count of what goes out.
+    /// text like any other. Each closed object is decoded on its own for display.
+    /// Skip invalid and graph entries in the legacy fence.
     static func streamedDelegations(inBody body: Substring) -> StreamedDelegations {
         var result = StreamedDelegations()
         let bytes = body.utf8
@@ -70,7 +71,7 @@ extension HydraPrompts {
                     depth -= 1
                     if depth == 0 {
                         // Braces are ASCII, so both ends sit on character boundaries.
-                        if let json = JSONValue.parse(String(body[entryStart...index])), let delegation = delegation(fromEntry: json) {
+                        if let json = JSONValue.parse(String(body[entryStart...index])), let delegation = legacyDelegation(fromEntry: json) {
                             result.delegations.append(delegation)
                         }
                         if !isArray {
@@ -100,14 +101,7 @@ extension HydraPrompts {
         return result
     }
 
-    /// One entry of a block read as a head's task: kept only with a prompt, titled from
-    /// the prompt when it has no task, and carrying the announced name ("name", or "head")
-    /// as-is when the lead gave one, for the spawner to resolve against the roster, and
-    /// the project ("project", or "repo") the head is sent to, for the spawner to resolve
-    /// against the sidebar. An entry may also name one of the pair's head profiles
-    /// ("profile"), which the spawner resolves the same way; an unknown profile runs on
-    /// the shared worker model.
-    private static func firstNonEmptyString(in entry: JSONValue, keys: [String]) -> String? {
+    private static func firstNonEmptyString(in entry: [String: JSONValue], keys: [String]) -> String? {
         for key in keys {
             if let str = entry[key]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
                 return str
@@ -116,7 +110,14 @@ extension HydraPrompts {
         return nil
     }
 
-    static func delegation(fromEntry entry: JSONValue) -> HydraDelegation? {
+    /// Decodes one entry with legacy aliases and validates its graph fields locally.
+    static func legacyDelegation(fromEntry value: JSONValue) -> HydraDelegation? {
+        guard let task = delegation(fromEntry: value), task.id == nil else { return nil }
+        return task
+    }
+
+    static func delegation(fromEntry value: JSONValue) -> HydraDelegation? {
+        guard let entry = value.object else { return nil }
         let taskCandidate = firstNonEmptyString(in: entry, keys: ["task", "title", "summary", "task_name"]) ?? ""
         let promptCandidate = firstNonEmptyString(in: entry, keys: ["prompt", "instructions", "instruction", "brief", "description", "details", "task_description"]) ?? ""
         let prompt = !promptCandidate.isEmpty ? promptCandidate : taskCandidate
@@ -125,7 +126,45 @@ extension HydraPrompts {
         let announced = firstNonEmptyString(in: entry, keys: ["name", "head", "agent"])
         let project = firstNonEmptyString(in: entry, keys: ["project", "repo"])
         let profile = firstNonEmptyString(in: entry, keys: ["profile", "role"])
-        return HydraDelegation(task: task, prompt: prompt, name: announced, project: project, profile: profile)
+
+        let id = entry["id"]?.string
+        if ["id", "dependsOn", "cpuUnits", "memoryUnits", "maxRetries"].contains(where: { entry[$0] != nil }) {
+            guard let id, isValidDelegationID(id) else { return nil }
+        }
+        guard case .array(let dependencies) = entry["dependsOn"] ?? .array([]),
+              case .int(let cpuUnits) = entry["cpuUnits"] ?? .int(1), (1...32).contains(cpuUnits),
+              case .int(let memoryUnits) = entry["memoryUnits"] ?? .int(1), (1...64).contains(memoryUnits),
+              case .int(let maxRetries) = entry["maxRetries"] ?? .int(0), (0...2).contains(maxRetries)
+        else { return nil }
+        let dependsOn = dependencies.compactMap(\.string)
+        guard dependsOn.count == dependencies.count,
+              dependsOn.allSatisfy(isValidDelegationID),
+              Set(dependsOn).count == dependsOn.count
+        else { return nil }
+
+        return HydraDelegation(
+            task: task, prompt: prompt, name: announced, project: project, profile: profile,
+            id: id, dependsOn: dependsOn, cpuUnits: cpuUnits, memoryUnits: memoryUnits, maxRetries: maxRetries
+        )
+    }
+
+    private static func isValidDelegationID(_ id: String) -> Bool {
+        func isASCIIAlphanumeric(_ byte: UInt8) -> Bool {
+            switch byte {
+            case UInt8(ascii: "0")...UInt8(ascii: "9"),
+                 UInt8(ascii: "A")...UInt8(ascii: "Z"),
+                 UInt8(ascii: "a")...UInt8(ascii: "z"):
+                return true
+            default:
+                return false
+            }
+        }
+
+        let bytes = id.utf8
+        guard bytes.count <= 64, let first = bytes.first, isASCIIAlphanumeric(first) else { return false }
+        return bytes.dropFirst().allSatisfy {
+            isASCIIAlphanumeric($0) || $0 == UInt8(ascii: "-") || $0 == UInt8(ascii: "_")
+        }
     }
 
     fileprivate static func isJSONWhitespace(_ byte: UInt8) -> Bool {
@@ -133,14 +172,15 @@ extension HydraPrompts {
     }
 }
 
-/// Reads only newly appended UTF-8 bytes. Completed/replaced messages get a fresh
-/// parser; the runtime's sent watermark prevents already dispatched entries repeating.
+/// Reads newly appended UTF-8 bytes for previews. A closed entry or block grants no
+/// authority to spawn. Use `HydraPrompts.delegations(in:)` for whole-block admission.
 final class HydraDelegationStreamParser {
     let turnID: UUID
     let entryID: String
     private(set) var delegations: [HydraDelegation] = []
     private(set) var isComplete = false
-    private var opener = 0
+    private var backticks = 0
+    private var openingLine: [UInt8]?
     private var inBody = false
     private var shapeKnown = false
     private var isArray = false
@@ -164,36 +204,18 @@ final class HydraDelegationStreamParser {
     }
 
     private func readOpener(_ byte: UInt8) {
-        let lower = byte >= 65 && byte <= 90 ? byte + 32 : byte
-        switch opener {
-        case 0...2:
-            opener = byte == 96 ? opener + 1 : 0
-        case 3:
-            if byte == 32 || byte == 9 || byte == 96 { return }
-            if lower == 104 { opener = 4; return }
-            opener = 0
-        case 4...7:
-            let expected: UInt8 = switch opener { case 4: 121; case 5: 100; case 6: 114; default: 97 }
-            opener = lower == expected ? opener + 1 : (byte == 96 ? 1 : 0)
-        case 8:
-            if byte == 45 { opener = 9 } else { readOpenerEnd(byte) }
-        case 9...12:
-            let expected: UInt8 = switch opener { case 9: 115; case 10: 101; case 11: 110; default: 116 }
-            opener = lower == expected ? opener + 1 : (byte == 96 ? 1 : 0)
-        case 13, 14:
-            readOpenerEnd(byte)
-        case 15:
-            if byte == 10 { inBody = true } else { opener = byte == 96 ? 1 : 0 }
-        default: break
+        guard openingLine != nil else {
+            backticks = byte == 96 ? backticks + 1 : 0
+            if backticks == 3 { openingLine = [96, 96, 96] }
+            return
         }
-    }
-
-    private func readOpenerEnd(_ byte: UInt8) {
-        switch byte {
-        case 10: inBody = true
-        case 13: opener = 15
-        default: opener = 14
-        }
+        openingLine?.append(byte)
+        guard byte == 10, let line = openingLine else { return }
+        openingLine = nil
+        backticks = 0
+        guard let opener = HydraPrompts.delegationOpener(in: String(decoding: line, as: UTF8.self)) else { return }
+        isComplete = opener.isGraph
+        inBody = !opener.isGraph
     }
 
     private func readBody(_ byte: UInt8) {
@@ -218,7 +240,7 @@ final class HydraDelegationStreamParser {
                 depth -= 1
                 if depth == 0 {
                     if let json = JSONValue.parse(String(decoding: entry, as: UTF8.self)),
-                       let delegation = HydraPrompts.delegation(fromEntry: json) {
+                       let delegation = HydraPrompts.legacyDelegation(fromEntry: json) {
                         delegations.append(delegation)
                     }
                     entry.removeAll(keepingCapacity: true)

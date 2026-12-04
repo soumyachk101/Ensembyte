@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the active workspace, authorized IDE file services, and editor buffer state.
- * [OUTPUT]: Presents native Files, Changes, and Terminal tabs for the selected thread.
+ * [OUTPUT]: Presents the native IDE tabs and the selected workspace buffer.
  * [POS]: Passes the active workspace to file listing, editor operations, and buffer selection.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -91,17 +91,21 @@ struct IDESectionView: View {
                         .fill(Chrome.overlay(0.12))
                         .frame(width: 1)
                     EditorColumn(workspace: directory, store: model.ideEditor, selectedFile: $selectedFile)
+                        .id(directory)
                 }
             } else {
                 emptyHint("Select a thread to browse its files.")
             }
         }
         .onChange(of: directory) { _, _ in selectedFile = nil }
-        .onChange(of: selectedFile) { _, path in
-            // The tree's pick is the editor's: open it into a buffer, and keep
-            // the store's selection in step with the tree's highlight.
-            if let path, let directory { model.ideEditor.open(path, workspace: directory) }
-            model.ideEditor.select(path)
+        .task(id: [directory, selectedFile]) {
+            let store = model.ideEditor
+            await store.loadState()
+            guard !Task.isCancelled else { return }
+            if let selectedFile, let directory {
+                await store.open(selectedFile, workspace: directory)
+            }
+            if !Task.isCancelled { store.select(selectedFile) }
         }
         return content
     }
@@ -112,7 +116,7 @@ struct IDESectionView: View {
         if directory == nil {
             emptyHint("Select a thread to see its changes.")
         } else {
-            ChangesColumn(directory: directory!, store: model.ideEditor)
+            IDEChangesColumn(directory: directory!, store: model.ideEditor)
         }
     }
 
@@ -192,7 +196,7 @@ private struct FileTreeColumn: View {
         // agent write to an open buffer is detected on this tab too.
         .task(id: directory) {
             while !Task.isCancelled {
-                store.checkDiskDrift(workspace: directory)
+                await store.checkDiskDrift(workspace: directory)
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -311,7 +315,7 @@ private struct FileTreeColumn: View {
 
     private func fileRow(_ node: IDEFileNode, depth: Int) -> some View {
         let isSelected = selectedFile == node.id
-        let isDirty = store.isDirty(node.id)
+        let isDirty = store.isDirty(node.id, workspace: directory)
         return HStack(spacing: 4) {
             Spacer().frame(width: 11)
             Image(systemName: IDEFileIcon.symbol(for: node.id))
@@ -348,26 +352,54 @@ private struct FileTreeColumn: View {
 
 // MARK: - Editor
 
-/// The editor column beside the tree: the open file's text in a SwiftUI
-/// `TextEditor`, a save control up top, and a banner when the file changed
+/// The editor column beside the tree: the open file in a native text editor,
+/// a save control up top, and a banner when the file changed
 /// on disk under an edited buffer. The text lives in `IDEEditorStore`, not
 /// here — this view only moves it.
 private struct EditorColumn: View {
+    private enum CopySource: Equatable {
+        case buffer(String)
+        case legacyDraft(String)
+    }
+
     let workspace: String
     let store: IDEEditorStore
     @Binding var selectedFile: String?
 
     /// The last failed save's note, shown under the header until it is cleared.
     @State private var saveError: String?
+    @State private var saveReceipt: String?
+    @State private var copyPath = ""
+    @State private var copySource: CopySource?
+    @State private var copyPromptIsPresented = false
+    @State private var copying = false
+    @State private var review: IDEFileIO.ConflictReview?
+    @State private var reviewError: String?
+    @State private var reviewing = false
+    @State private var applyingReview = false
 
     /// The buffer currently on screen, when it is open.
     private var file: IDEEditorStore.OpenFile? {
-        guard let selectedFile, store.belongsToWorkspace(selectedFile, workspace: workspace) else { return nil }
-        return store.openFile(at: selectedFile)
+        guard let selectedFile else { return nil }
+        return store.displayedFile(at: selectedFile, workspace: workspace)
     }
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
+            draftPicker
+            if let recoveryError = store.recoveryError {
+                saveErrorStrip(recoveryError)
+            }
+            if let saveError {
+                saveErrorStrip(saveError)
+            }
+            if let saveReceipt {
+                Text(verbatim: saveReceipt)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Chrome.secondaryText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+            }
             if let file {
                 editorBody(file: file)
             } else {
@@ -375,18 +407,84 @@ private struct EditorColumn: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .alert("Save a Copy", isPresented: $copyPromptIsPresented) {
+            TextField("Workspace-relative path", text: $copyPath)
+            Button("Cancel", role: .cancel) {}
+            Button("Save Copy", action: saveCopy)
+                .disabled(copyPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: {
+            if case .legacyDraft? = copySource {
+                Text("The original workspace of this older draft is unknown. Enter a new file path inside the current workspace to recover a copy.")
+            } else {
+                Text("Enter a new file path inside this workspace.")
+            }
+        }
+        .sheet(item: $review) { snapshot in
+            reviewSheet(snapshot)
+        }
+        .onChange(of: workspace) { _, _ in
+            review = nil
+            copyPromptIsPresented = false
+            copySource = nil
+            saveError = nil
+            saveReceipt = nil
+        }
+        .onChange(of: selectedFile) { _, _ in
+            review = nil
+            saveError = nil
+            saveReceipt = nil
+        }
+    }
+
+    @ViewBuilder
+    private var draftPicker: some View {
+        let drafts = store.recoverableDrafts(workspace: workspace)
+        let legacyPaths = store.legacyDraftPaths(workspace: workspace)
+        if !drafts.isEmpty || !legacyPaths.isEmpty {
+            HStack {
+                if !drafts.isEmpty {
+                    Menu("Unsaved Drafts") {
+                        ForEach(drafts) { draft in
+                            Button(TouchedPaths.relative(draft.path, root: workspace) ?? URL(fileURLWithPath: draft.path).lastPathComponent) {
+                                selectedFile = draft.path
+                            }
+                        }
+                    }
+                }
+                if !legacyPaths.isEmpty {
+                    Menu("Recover Legacy Draft") {
+                        ForEach(legacyPaths, id: \.self) { path in
+                            Button(TouchedPaths.relative(path, root: workspace) ?? URL(fileURLWithPath: path).lastPathComponent) {
+                                beginCopy(path, source: .legacyDraft(path))
+                            }
+                        }
+                    }
+                    .disabled(copying)
+                }
+            }
+            .fixedSize()
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.horizontal, 8)
+        }
     }
 
     private func editorBody(file: IDEEditorStore.OpenFile) -> some View {
         VStack(spacing: 0) {
             header
-            if let saveError {
-                saveErrorStrip(saveError)
-            }
-            if file.hasDiskChange {
+            switch file.diskAvailability {
+            case .missing:
+                saveErrorStrip("This file was moved or removed. Use Save Copy to keep the buffer.")
+            case .unavailable:
+                saveErrorStrip("The disk file is unreadable, unsupported, or too large. Use Save Copy to keep the buffer.")
+            case .available where file.hasDiskChange:
                 driftBanner
+            case .available:
+                EmptyView()
             }
-            editor(text: file.text, path: file.path)
+            IDETextEditor(store: store, path: file.path, workspace: workspace)
+                .id(file.path)
+                .padding(8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             statusBar(for: file)
         }
     }
@@ -400,7 +498,7 @@ private struct EditorColumn: View {
                 .foregroundStyle(Chrome.secondaryText)
                 .lineLimit(1)
             Spacer(minLength: 0)
-            Text("\(store.openFile(at: file.path)?.text.split(separator: "\n").count ?? 0) lines")
+            Text("\(store.openFile(at: file.path, workspace: workspace)?.text.split(separator: "\n").count ?? 0) lines")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(Chrome.secondaryText)
         }
@@ -427,32 +525,6 @@ private struct EditorColumn: View {
         .background(Chrome.overlay(0.08))
     }
 
-    /// The text editor over the open buffer. It rebuilds when its path
-    /// changes, so a keystroke into one file is read through the store rather
-    /// than writing straight back into the array.
-    private func editor(text: String, path: String) -> some View {
-        TextEditor(text: textBinding(for: path))
-            .font(.system(size: 12, design: .monospaced))
-            .foregroundStyle(Chrome.primaryText)
-            .scrollContentBackground(.hidden)
-            .id(path)
-            .padding(8)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    /// A text binding for the buffer at `path` that also clears its drift
-    /// flag: when the drift banner is up the user is looking at the old text,
-    /// so a keystroke means they chose to keep their edits.
-    private func textBinding(for path: String) -> Binding<String> {
-        Binding {
-            store.openFile(at: path)?.text ?? ""
-        } set: { value in
-            guard let index = store.openFiles.firstIndex(where: { $0.path == path }) else { return }
-            store.openFiles[index].text = value
-            store.openFiles[index].hasDiskChange = false
-        }
-    }
-
     private var header: some View {
         HStack(spacing: 6) {
             Text(verbatim: (file?.path as NSString?)?.lastPathComponent ?? "")
@@ -468,8 +540,14 @@ private struct EditorColumn: View {
                     .background(Capsule(style: .continuous).fill(Chrome.accent.opacity(0.14)))
             }
             Spacer(minLength: 0)
-            if let file, file.isDirty {
-                saveButton(path: file.path)
+            if let file, file.isDirty || file.diskAvailability != .available {
+                if file.diskAvailability == .available {
+                    saveButton(path: file.path)
+                }
+                ChromeTextButton(symbol: "document.on.document", title: "Save Copy", help: "Save the buffer to a new file") {
+                    beginCopy(file.path, source: .buffer(file.path))
+                }
+                .disabled(copying)
             }
         }
         .padding(.horizontal, 8)
@@ -478,14 +556,48 @@ private struct EditorColumn: View {
 
     private func saveButton(path: String) -> some View {
         ChromeTextButton(symbol: "square.and.arrow.down", title: "Save", help: "Save \((path as NSString).lastPathComponent)") {
-            // A failed write leaves the buffer dirty, and the note says why;
-            // a success clears it.
-            saveError = store.save(path, workspace: workspace)
+            Task {
+                let error = await store.save(path, workspace: workspace)
+                if selectedFile == path { saveError = error }
+            }
         }
         .keyboardShortcut("s", modifiers: .command)
     }
 
-    /// A disk drift under an edited buffer: the two ways out of it.
+    private func beginCopy(_ path: String, source: CopySource) {
+        let name = (path as NSString).lastPathComponent as NSString
+        let suffix = name.pathExtension
+        copyPath = name.deletingPathExtension + "-copy" + (suffix.isEmpty ? "" : "." + suffix)
+        copySource = source
+        copyPromptIsPresented = true
+    }
+
+    private func saveCopy() {
+        guard !copying, let source = copySource else { return }
+        if case .buffer(let path) = source, path != selectedFile { return }
+        let destination = copyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !destination.isEmpty else { return }
+        copying = true
+        saveError = nil
+        saveReceipt = nil
+        Task {
+            defer { copying = false }
+            do {
+                switch source {
+                case .buffer(let path):
+                    try await store.saveCopy(of: path, to: destination, workspace: workspace)
+                case .legacyDraft(let path):
+                    try await store.saveLegacyCopy(of: path, to: destination, workspace: workspace)
+                }
+                if copySource == source { saveReceipt = "Saved a copy to \(destination)." }
+            } catch WorkspaceFileAccess.Failure.changed {
+                if copySource == source { saveError = "Choose a new path. A file already exists there." }
+            } catch {
+                if copySource == source { saveError = error.localizedDescription }
+            }
+        }
+    }
+
     private var driftBanner: some View {
         HStack(spacing: 8) {
             Text("This file changed on disk while you were editing it.")
@@ -493,249 +605,103 @@ private struct EditorColumn: View {
                 .foregroundStyle(Chrome.primaryText)
                 .lineLimit(1)
             Spacer(minLength: 0)
-            Button {
-                guard let path = selectedFile else { return }
-                store.reload(path, workspace: workspace)
-            } label: {
-                Text("Reload")
-                    .font(.system(size: 12, weight: .medium))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Chrome.accent)
-            .accessibilityLabel("Reload from disk")
-            Button {
-                guard let path = selectedFile else { return }
-                store.keepMine(path, workspace: workspace)
-            } label: {
-                Text("Keep my edits")
-                    .font(.system(size: 12, weight: .medium))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Chrome.primaryText)
-            .accessibilityLabel("Keep your edits")
+            Button("Review Changes", action: loadConflictReview)
+                .disabled(reviewing)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background {
-            Chrome.overlay(0.08)
-            Divider().opacity(0.4)
+        .background(Chrome.overlay(0.08))
+    }
+
+    private func loadConflictReview() {
+        guard let path = selectedFile, !reviewing else { return }
+        reviewing = true
+        saveError = nil
+        Task {
+            defer { reviewing = false }
+            do {
+                let snapshot = try await store.reviewConflict(at: path, workspace: workspace)
+                if selectedFile == path { review = snapshot }
+            } catch {
+                if selectedFile == path { saveError = "The disk version is unavailable. Use Save Copy to keep your edits." }
+            }
         }
     }
 
-    private func emptyHint(_ text: String) -> some View {
-        VStack {
-            Spacer()
-            Text(text)
-                .font(.system(size: 12))
-                .foregroundStyle(Chrome.secondaryText)
-            Spacer()
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-// MARK: - Changes tab
-
-/// The Changes tab: the working tree's diff, polled every two seconds while
-/// on screen. The changed files list with their +/- counts; a tapped file
-/// shows its hunks inline, added lines green-tinted, removed red.
-private struct ChangesColumn: View {
-    let directory: String
-    let store: IDEEditorStore
-
-    @State private var files: [DiffFile] = []
-    @State private var selectedDiffPath: String?
-    @State private var hasLoaded = false
-    @State private var isPolling = false
-    /// The directory the pane is pointed at now: an in-flight poll captures the
-    /// one it started against and drops its result once this has moved on.
-    @State private var currentDirectory = ""
-
-    @ViewBuilder
-    var body: some View {
-        Group {
-            if files.isEmpty {
-                emptyHint(hasLoaded ? "No changes in the working tree" : "Loading changes…")
+    private func reviewSheet(_ snapshot: IDEFileIO.ConflictReview) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Review Changes").font(.headline)
+            Text(verbatim: URL(fileURLWithPath: snapshot.path).lastPathComponent)
+            HStack(alignment: .top, spacing: 12) {
+                diffPreview("Base → Your Draft", snapshot.editorDiff)
+                diffPreview("Base → Disk Version", snapshot.diskDiff)
+            }
+            if snapshot.canOverwrite {
+                Text(verbatim: "Overwrite keeps a backup named \(URL(fileURLWithPath: snapshot.backupPath).lastPathComponent) beside the file.")
+                    .font(.caption)
+                    .foregroundStyle(Chrome.secondaryText)
+            } else if snapshot.isReadOnly {
+                Text("The disk version is read-only. Use Save Copy to keep your edits.")
+                    .font(.caption)
+                    .foregroundStyle(Chrome.secondaryText)
             } else {
-                HStack(spacing: 0) {
-                    VStack(spacing: 0) {
-                        changesSummary
-                        fileList
-                    }
-                    .frame(width: 220)
-                    Rectangle()
-                        .fill(Chrome.overlay(0.12))
-                        .frame(width: 1)
-                    diffDetail
-                }
+                Text("Use Save Copy to keep your edits when a full diff is unavailable.")
+                    .font(.caption)
+                    .foregroundStyle(Chrome.secondaryText)
             }
-        }
-        // The loop runs while the pane is on screen and this tab is selected;
-        // the task cancels when the view disappears, so switching tabs stops
-        // it, and `isPolling` keeps one poll in flight at a time.
-        .task(id: directory) {
-            currentDirectory = directory
-            while !Task.isCancelled {
-                guard !isPolling else { break }
-                isPolling = true
-                await poll()
-                isPolling = false
-                try? await Task.sleep(for: .seconds(2))
+            if let reviewError {
+                saveErrorStrip(reviewError)
             }
+            HStack {
+                Button("Cancel") { review = nil }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Discard Draft and Reload", role: .destructive) { applyConflictReview(snapshot, overwrite: false) }
+                Button("Back Up and Overwrite", role: .destructive) { applyConflictReview(snapshot, overwrite: true) }
+                    .disabled(!snapshot.canOverwrite)
+            }
+            .disabled(applyingReview)
         }
+        .padding(16)
+        .frame(minWidth: 680, minHeight: 340)
+        .onAppear { reviewError = nil }
+        .interactiveDismissDisabled(applyingReview)
     }
 
-    /// The list's header line: the grand total of changed files and their
-    /// added/removed line counts across the whole working tree.
-    private var changesSummary: some View {
-        let totalAdd = files.reduce(0) { $0 + $1.additions }
-        let totalDel = files.reduce(0) { $0 + $1.deletions }
-        return HStack(spacing: 4) {
-            Text("\(files.count) files")
-                .foregroundStyle(Chrome.secondaryText)
-            Text("+\(totalAdd)")
-                .foregroundStyle(Color.green)
-            Text("−\(totalDel)")
-                .foregroundStyle(Color.red)
+    private func diffPreview(_ title: String, _ diff: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.subheadline.weight(.semibold))
+            ScrollView([.vertical, .horizontal]) {
+                Text(verbatim: diff)
+                    .font(.system(size: 12, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .font(.system(size: 11))
-        .lineLimit(1)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var fileList: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(files) { file in
-                    row(file)
-                }
-            }
-            .padding(6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    /// The diff on display, looked up from the newest poll by path so the open
-    /// detail always shows the file's current hunks instead of a frozen
-    /// snapshot; it reads back nil when the path leaves the working tree.
-    private var selectedDiff: DiffFile? {
-        guard let selectedDiffPath else { return nil }
-        return files.first { $0.path == selectedDiffPath }
-    }
-
-    private var diffDetail: some View {
-        Group {
-            if let selectedDiff {
-                if selectedDiff.hunks.isEmpty {
-                    emptyHint(selectedDiff.isBinary ? "\(selectedDiff.name) is binary." : "No line-by-line diff for \(selectedDiff.name).")
+    private func applyConflictReview(_ snapshot: IDEFileIO.ConflictReview, overwrite: Bool) {
+        guard !applyingReview, review?.id == snapshot.id, selectedFile == snapshot.path,
+              workspace == snapshot.workspace else { return }
+        applyingReview = true
+        reviewError = nil
+        Task {
+            defer { applyingReview = false }
+            do {
+                if overwrite {
+                    try await store.overwriteReviewedConflict(snapshot)
+                    if review?.id == snapshot.id { saveReceipt = "Saved your draft and kept a backup of the disk version." }
                 } else {
-                    diffBody(for: selectedDiff)
+                    try await store.reloadReviewedConflict(snapshot)
                 }
-            } else {
-                emptyHint("Select a changed file to see its diff.")
+                if review?.id == snapshot.id { review = nil }
+            } catch WorkspaceFileAccess.Failure.changed {
+                reviewError = "The file or draft changed. Close this review and open a new one."
+            } catch {
+                reviewError = error.localizedDescription
             }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    private func row(_ file: DiffFile) -> some View {
-        let isSelected = selectedDiffPath == file.path
-        return HStack(spacing: 6) {
-            Image(systemName: symbol(for: file))
-                .font(.system(size: 11))
-                .foregroundStyle(color(for: file))
-                .frame(width: 13)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(file.path)
-                    .lineLimit(1)
-                    .foregroundStyle(Chrome.primaryText)
-                HStack(spacing: 8) {
-                    Text("+\(file.additions)")
-                        .foregroundStyle(Color.green)
-                    Text("−\(file.deletions)")
-                        .foregroundStyle(Color.red)
-                }
-                .font(.system(size: 10, design: .monospaced))
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 4)
-        .padding(.horizontal, 6)
-        .background {
-            if isSelected {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Chrome.accent.opacity(0.14))
-            }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            selectedDiffPath = file.path
-        }
-        .accessibilityLabel("\(file.path), plus \(file.additions) lines, minus \(file.deletions) lines")
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-
-    private func diffBody(for file: DiffFile) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(file.hunks) { hunk in
-                    Text(hunk.header)
-                        .foregroundStyle(Chrome.secondaryText)
-                        .padding(.vertical, 2)
-                    ForEach(hunk.lines) { line in
-                        diffLine(line)
-                    }
-                }
-            }
-            .padding(8)
-            .font(.system(size: 12, design: .monospaced))
-            .foregroundStyle(Chrome.primaryText)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func diffLine(_ line: DiffLine) -> some View {
-        HStack(spacing: 6) {
-            Text(line.kind == .addition ? "+" : (line.kind == .deletion ? "−" : " "))
-                .foregroundStyle(
-                    line.kind == .addition ? Color.green :
-                    (line.kind == .deletion ? Color.red : Color.secondary)
-                )
-                .fontWeight(.bold)
-                .frame(width: 10, alignment: .center)
-            Text(line.text.isEmpty ? " " : line.text)
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 1)
-        .padding(.horizontal, 4)
-        .background(
-            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                .fill(
-                    line.kind == .addition ? Color.green.opacity(0.12) :
-                    (line.kind == .deletion ? Color.red.opacity(0.12) : Color.clear)
-                )
-        )
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func symbol(for file: DiffFile) -> String {
-        switch file.change {
-        case .added: "plus.circle.fill"
-        case .deleted: "minus.circle.fill"
-        case .renamed: "arrow.right.circle.fill"
-        case .modified: "pencil.circle.fill"
-        }
-    }
-
-    private func color(for file: DiffFile) -> Color {
-        switch file.change {
-        case .added: .green
-        case .deleted: .red
-        case .renamed: .blue
-        case .modified: .orange
         }
     }
 
@@ -748,56 +714,5 @@ private struct ChangesColumn: View {
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    /// One poll: the patch answers the hunks, the numstat answers the counts a
-    /// truncated patch would leave off, and the status-only paths (untracked
-    /// files) come in so the list matches what the working tree shows.
-    private func poll() async {
-        // A thread switch cancels the poll loop but not this in-flight work, so capture the
-        // directory this poll started with and re-check it before committing below.
-        let startedIn = directory
-        let git = Git(directory)
-        let changes = await git.workingChanges()
-        var parsed = DiffParser.parse(changes.patch)
-
-        let numstatText = (try? await git.output([
-            "diff", "HEAD", "--numstat", "-z", "--no-renames", "--no-ext-diff",
-        ])) ?? ""
-        // The numstat answers the counts a truncated patch would leave off; the
-        // helper that already parses `--numstat -z` is reused rather than re-built.
-        let counts: [String: RevertPreview.File]
-        if let summary = try? RevertPreview(numstat: numstatText) {
-            counts = Dictionary(summary.files.map { ($0.path, $0) }, uniquingKeysWith: { _, new in new })
-        } else {
-            counts = [:]
-        }
-        if !counts.isEmpty {
-            parsed = parsed.map { file in
-                var file = file
-                if let count = counts[file.path] {
-                    file.reportedAdditions = count.additions
-                    file.reportedDeletions = count.deletions
-                    file.isBinary = count.isBinary
-                }
-                return file
-            }
-        }
-
-        let listed = Set(parsed.map(\.path))
-        let untracked = changes.summary
-            .split(separator: "\n")
-            .compactMap { $0.hasPrefix("?? ") ? String($0.dropFirst(3)) : nil }
-        parsed += untracked
-            .filter { !listed.contains($0) }
-            .map { DiffFile(path: $0, change: .added, isBinary: false, hunks: []) }
-
-        // A stale poll from the previous thread's directory must not write onto the new one.
-        guard startedIn == currentDirectory else { return }
-        if let selectedDiffPath, !parsed.contains(where: { $0.path == selectedDiffPath }) {
-            self.selectedDiffPath = nil
-        }
-        files = parsed
-        hasLoaded = true
     }
 }

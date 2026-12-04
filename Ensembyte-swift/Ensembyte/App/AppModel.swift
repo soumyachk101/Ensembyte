@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses the local library, provider services, settings, and the isolated host mode.
+ * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership, and isolated host mode.
  * [OUTPUT]: Coordinates projects, threads, startup, recovery, and persistence.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -172,9 +172,6 @@ final class AppModel {
         providers = ProviderRegistry(settings: settings)
         mcp = MCPStore(startServices: !EnsembyteApp.isUnitTestHost)
         terminals = TerminalStore()
-        if !CaptureRun.isEnabled {
-            ideEditor.loadState()
-        }
         browser = BrowserStore()
         sidebar = SidebarLayout()
         autoContinue = AutoContinue(app: self)
@@ -380,6 +377,7 @@ final class AppModel {
             }
         }
         await providers.refreshAll()
+        await autoContinue.reconcile(threads.map(\.id))
         // The catalogs a fresh install starts without, or with only a seed of: one CLI and
         // two HTTPS calls, overlapped. Claude's brings its slash commands too, so the picker
         // and the composer are complete before any turn.
@@ -864,6 +862,36 @@ final class AppModel {
         return thread
     }
 
+    func ensureHandoffDestination(_ intent: ContinuationHandoffIntent, projectID: UUID) async -> Bool {
+        guard persistenceEnabled, isLibraryLoaded || EnsembyteApp.isUnitTestHost, !isCommittingWorkspaceArchive,
+              libraryRecovery == nil, project(projectID) != nil,
+              let account = providers.accounts.account(intent.destinationAccountID),
+              account.provider == intent.destinationProvider, providers.isLiveAccount(account) else { return false }
+        if let existing = thread(intent.destinationThreadID) {
+            guard existing.projectID == projectID else { return false }
+        }
+        guard await DiskWriter.shared.prepareHandoffDestination(intent), project(projectID) != nil else { return false }
+        if thread(intent.destinationThreadID) == nil {
+            var destination = ChatThread(projectID: projectID, provider: intent.destinationProvider,
+                                         model: providers.defaultModel(for: intent.destinationProvider)?.id,
+                                         effort: nil, runtimeMode: .supervised)
+            destination.id = intent.destinationThreadID
+            destination.providerAccountID = intent.destinationAccountID
+            threads.append(destination)
+        }
+        guard thread(intent.destinationThreadID)?.projectID == projectID else { return false }
+        var library = Library()
+        library.projects = projects
+        library.threads = threads
+        do {
+            try await DiskWriter.shared.writeOrThrow(library, to: Storage.libraryURL)
+            lastLibrarySave = .now
+            return thread(intent.destinationThreadID)?.projectID == projectID
+        } catch {
+            return false
+        }
+    }
+
     /// The chat a voice call runs in: a Codex chat in the current project, titled for the
     /// call and not selected, so the call opens over whatever the user was reading. Its
     /// model follows the open chat when that one is on Codex, otherwise Codex's default.
@@ -978,6 +1006,10 @@ final class AppModel {
         let previous = threadStorage[index]
         var thread = previous
         change(&thread)
+        if thread.provider != previous.provider || thread.projectID != previous.projectID {
+            thread.providerAccountID = nil
+            thread.providerAccountPrincipal = nil
+        }
         announceLoweredPermissions()
         guard thread != previous else { return }
         threadStorage[index] = thread
@@ -989,6 +1021,17 @@ final class AppModel {
             threadsRevision &+= 1
         }
         scheduleSave()
+    }
+
+    func confirmLegacySessionOwner(_ presented: ChatThread, accountID: UUID) -> Bool {
+        guard let current = thread(presented.id), current.providerAccountID == nil,
+              current.provider == presented.provider, let sessionID = presented.providerSessionID,
+              current.providerSessionID == sessionID, !current.isArchived,
+              existingRuntime(for: current.id)?.isRunning != true,
+              let account = providers.accounts.account(accountID), account.provider == current.provider,
+              providers.isLiveAccount(account), providers.accountState(accountID).auth != .signedOut else { return false }
+        updateThread(current.id) { $0.providerAccountID = accountID }
+        return true
     }
 
     private static func structureChanged(_ previous: ChatThread, _ thread: ChatThread) -> Bool {
@@ -1069,6 +1112,7 @@ final class AppModel {
     }
 
     func archive(_ id: UUID) {
+        guard !hasGraphLanding(in: [id] + helpers(of: id).map(\.id)) else { return }
         // The helpers under a thread go with it, and come back with it.
         for helper in helpers(of: id) { archive(helper.id) }
         if selectedThreadID == id { selectNeighbor(of: id) }
@@ -1250,6 +1294,7 @@ final class AppModel {
 
     func delete(_ id: UUID, removeWorktree: Bool = false) {
         guard let thread = thread(id) else { return }
+        guard !hasGraphLanding(in: [id] + children(of: id).map(\.id)) else { return }
         // A helper still in its panel goes with the thread it belongs to.
         for helper in children(of: id) { delete(helper.id) }
         if selectedThreadID == id { selectNeighbor(of: id) }
@@ -1313,6 +1358,10 @@ final class AppModel {
         withAnimation(Chrome.panelSlide) { deleteFinishedThreads() }
     }
 
+    private func hasGraphLanding(in ids: [UUID]) -> Bool {
+        ids.contains { existingRuntime(for: $0)?.hydraGraphHeadLifecycle.isLanding == true }
+    }
+
     private func deleteThreads(_ doomed: [ChatThread]) {
         guard !doomed.isEmpty else { return }
         // Helpers still in a deleted thread's panel go with it.
@@ -1321,6 +1370,7 @@ final class AppModel {
             guard let parent = helper.parentThreadID else { return false }
             return doomedIDs.contains(parent) && !doomedIDs.contains(helper.id)
         }
+        guard !hasGraphLanding(in: removed.map(\.id)) else { return }
         // A head deleted mid-job reports to its lead as stopped, as a single delete does.
         for head in removed where head.hydra?.isFinished == false {
             finishHydraHead(head.id, status: .interrupted, summary: nil)

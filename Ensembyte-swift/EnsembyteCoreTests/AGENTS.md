@@ -2,17 +2,30 @@
 > L2 | Parent: ../../AGENTS.md
 
 The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte app host. The synchronized EnsembyteCoreTests group registers Swift files with the test target.
+- AccountSessionOwnershipTests.swift checks account selection during session reuse and reset waits, new session ownership, and retired startup completion with local provider fixtures.
+- BoundProviderSessionTests.swift covers legacy account bindings, exact resume, and unavailable account behavior with synthetic providers.
 - CommitCreditTests.swift tests co-author hook composition and commit behavior in temporary Git repositories.
+- ContinuationCheckpointTests.swift checks checkpoint compatibility, claims, cancellation, and restart decisions.
+- ContinuationDiskClaimTests.swift verifies disk claims, stale-write rejection, and recovery of prior turn revisions.
+- ContinuationHandoffRecoveryTests.swift verifies durable approval, safe draft content, and restart decisions.
 - GitHubBotTokenCacheTests.swift tests installation ID isolation, token replacement, removal, and refresh windows.
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
 - GitHubCredentialPolicyTests.swift tests source and bundle packaging policy, credential helper selection, expiry, and redaction.
 - GitSafetyTests.swift checks leased pushes, checkout preservation, and forge merge identity with local fixtures.
+- IDEConflictOverwriteTests.swift checks byte-for-byte backups, review revisions, and editor state after an approved overwrite.
+- IDESaveAsTests.swift checks exclusive file creation, source preservation, and workspace boundaries.
+- Issue66Tests.swift tests draft recovery, workspace scope, rename and encoding handling, and native editor undo and redo around a concurrent disk edit.
 - HydraCookbookTests.swift tests recipe structure, availability, and effort selection.
+- HydraRuntimeGraphTests.swift tests attempt ownership, retries, timeout reporting, landing ownership, and worktree cleanup.
+- HydraTaskSchedulerTests.swift tests deterministic readiness, capacity, and state transitions at one, four, and eight head slots.
+- HydraTaskSchedulingTests.swift checks legacy streaming, graph fence admission, task identity, and dependency validation.
 - ISO8601Tests.swift tests timestamp parsing, rejection, and round trips.
 - JSONValueTests.swift tests JSON parsing, conversion, and display.
 - MCPProxyPolicyTests.swift checks session-scoped route authorization, revocation, expiry, and credential redirects.
 - MCPOAuthTests.swift tests OAuth token refresh decisions.
 - ProviderProcessLifecycleTests.swift exercises RPC deadlines, framing, shared stream backpressure, and child shutdown.
+- ProviderAccountUsageTests.swift checks scoped usage observations, stale reads, and bounded account history.
+- ProviderAccountPrincipalTests.swift verifies authenticated principal comparison and account-home scoping.
 - ReleaseManifestTests.swift tests Ed25519 trust, release binding, file verification, download isolation, and redirect policy with synthetic data.
 - ReleaseRollbackTests.swift exercises install failure rollback and cleanup in a temporary directory.
 - NativeStorageBenchmarkTests.swift measures isolated turn loading and partial salvage with synthetic transcripts.

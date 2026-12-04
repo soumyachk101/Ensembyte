@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses AppKit lifecycle events, the window manager, and MCP tool approval requests.
- * [OUTPUT]: Coordinates app lifecycle, secure MCP confirmation, and isolated Debug host metrics.
- * [POS]: Connects operating-system events to app services and keeps those services out of the XCTest host.
+ * [INPUT]: Uses AppKit lifecycle events, the window model, editor recovery, and MCP approval requests.
+ * [OUTPUT]: Coordinates launch, continuation after wake, editor recovery at quit, notifications, MCP confirmation, and Debug host metrics.
+ * [POS]: Connects operating-system events to interactive services and isolates the XCTest host.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -30,6 +30,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             Task { await WebsiteCaptures.run(model: windows.model) }
             return
         }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(reconcileContinuationsAfterWake(_:)),
+            name: NSWorkspace.didWakeNotification, object: nil
+        )
         MCPProxy.shared.setToolConfirmation { server, tool, preview in
             await Self.confirmMCPTool(server: server, tool: tool, preview: preview)
         }
@@ -98,6 +102,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
     #endif
 
+    @objc private func reconcileContinuationsAfterWake(_ notification: Notification) {
+        guard let model, model.isLibraryLoaded else { return }
+        Task { await model.autoContinue.reconcile(model.threads.map(\.id), afterWake: true) }
+    }
+
     private static func confirmMCPTool(server: String, tool: String, preview: String?) async -> Bool {
         guard !Task.isCancelled, let window = NSApp.keyWindow, window.attachedSheet == nil else { return false }
         let alert = NSAlert()
@@ -128,12 +137,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// two of git and one model call, and losing it half-way leaves the work unmerged
     /// until the user's next message. Capped, so a stuck merge never holds the quit.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model, model.isAnyHydraMergeRunning else { return .terminateNow }
+        guard let model, model.isAnyHydraMergeRunning || model.ideEditor.hasPendingRecovery else {
+            return .terminateNow
+        }
         Task { @MainActor in
             let deadline = Date.now.addingTimeInterval(4 * 60)
             while model.isAnyHydraMergeRunning, Date.now < deadline {
                 try? await Task.sleep(for: .milliseconds(250))
             }
+            await model.ideEditor.flushRecovery()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
