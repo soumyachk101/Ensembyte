@@ -4662,7 +4662,7 @@ final class ThreadRuntime {
             #if DEBUG
             if let self, let fixture = InteractivePerformanceFixture.active {
                 let scrolling = ScrollActivity.shared.isScrolling
-                let currentDelay = Self.flushDelay(for: streamBuffer.peakProseBytes, scrolling: scrolling)
+                let currentDelay = RuntimeStreamPacing.flushDelay(proseBytes: streamBuffer.peakProseBytes, scrolling: scrolling)
                 let early = ContinuousClock.now - lastFlushAt < .milliseconds(currentDelay)
                 fixture.streamTimerWoke(thread: threadID, scrolling: scrolling, beforeCurrentDeadline: early)
             }
