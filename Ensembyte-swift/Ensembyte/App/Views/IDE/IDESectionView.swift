@@ -1,9 +1,10 @@
 /**
  * [INPUT]: Uses the active workspace, authorized IDE file services, and editor buffer state.
- * [OUTPUT]: Presents the native IDE tabs and the selected workspace buffer.
+ * [OUTPUT]: Presents the IDE tabs, a scoped path picker, and workspace editor splits.
  * [POS]: Passes the active workspace to file listing, editor operations, and buffer selection.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import AppKit
 import SwiftUI
 import Foundation
 
@@ -21,12 +22,18 @@ struct IDESectionView: View {
 
     private struct FileRequest: Equatable {
         let id = UUID()
-        let workspace: String
+        let scope: IDEProjectFileSearch.Scope
         let path: String
     }
 
     @State private var tab: Tab = .files
     @State private var fileRequest: FileRequest?
+    @State private var filePickerScope: IDEProjectFileSearch.Scope?
+
+    private var fileScope: IDEProjectFileSearch.Scope? {
+        guard let workspace = model.workingDirectory, let thread = model.selectedThread, !thread.isArchived else { return nil }
+        return .init(workspace: workspace, threadID: thread.id)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -49,21 +56,45 @@ struct IDESectionView: View {
             let url = await model.localSearch.currentArtifactURL(request.target)
             guard !Task.isCancelled, model.localSearchFileRequest?.id == request.id else { return }
             defer { model.localSearchFileRequest = nil }
-            guard model.selectedThreadID == request.threadID,
+            guard let scope = fileScope, scope.threadID == request.threadID,
                   model.localSearchScope[request.threadID] == request.scope,
-                  model.workingDirectory == request.target.workspace else { return }
+                  scope.workspace == request.target.workspace else { return }
             guard let url else {
                 model.showToast("This artifact changed before the editor could open it.")
                 return
             }
             tab = .files
-            fileRequest = FileRequest(workspace: request.target.workspace, path: url.path)
+            let root = URL(fileURLWithPath: scope.workspace).resolvingSymlinksInPath().path
+            let path = TouchedPaths.relative(url.path, root: root)
+                .map { (scope.workspace as NSString).appendingPathComponent($0) } ?? url.path
+            requestOpen(path, in: scope)
         }
         .task(id: fileRequest) {
-            guard let request = fileRequest, model.workingDirectory == request.workspace else { return }
-            await model.ideEditor.open(request.path, workspace: request.workspace)
-            if !Task.isCancelled, fileRequest == request { fileRequest = nil }
+            guard let request = fileRequest else { return }
+            defer { if fileRequest == request { fileRequest = nil } }
+            await model.ideEditor.open(request.path, workspace: request.scope.workspace) {
+                fileRequest == request && fileScope == request.scope
+            }
         }
+        .onChange(of: fileScope) { _, scope in
+            if fileRequest?.scope != scope { fileRequest = nil }
+            if filePickerScope != scope { filePickerScope = nil }
+        }
+        .sheet(item: $filePickerScope) { scope in
+            IDEProjectFilePicker(scope: scope) {
+                filePickerScope == scope && fileScope == scope
+            } open: { path in
+                requestOpen(path, in: scope)
+                filePickerScope = nil
+            } close: {
+                filePickerScope = nil
+            }
+        }
+    }
+
+    private func requestOpen(_ path: String, in scope: IDEProjectFileSearch.Scope) {
+        guard fileScope == scope else { return }
+        fileRequest = FileRequest(scope: scope, path: path)
     }
 
     // MARK: - Tab bar
@@ -107,15 +138,16 @@ struct IDESectionView: View {
     // MARK: - Files tab
 
     private var filesTab: some View {
-        let directory = model.workingDirectory
+        let scope = fileScope
         let store = model.ideEditor
-        let selected = directory.flatMap { store.tabs(in: $0).selected }
+        let tabs = scope.map { store.tabs(in: $0.workspace) }
         let content: some View = Group {
-            if let directory {
+            if let scope, let tabs {
+                let directory = scope.workspace
                 let selectedFile = Binding<String?>(
                     get: { store.tabs(in: directory).selected },
                     set: { path in
-                        if let path { fileRequest = FileRequest(workspace: directory, path: path) }
+                        if let path { requestOpen(path, in: scope) }
                     }
                 )
                 HStack(spacing: 0) {
@@ -126,9 +158,18 @@ struct IDESectionView: View {
                         .frame(width: 1)
                     VStack(spacing: 0) {
                         IDEWorkspaceTabBar(workspace: directory, store: store) { path in
-                            fileRequest = FileRequest(workspace: directory, path: path)
+                            requestOpen(path, in: scope)
+                        } findFile: {
+                            filePickerScope = scope
                         }
-                        EditorColumn(workspace: directory, store: store, selectedFile: selectedFile)
+                        HSplitView {
+                            if tabs.isSplit || tabs.activePane == .primary {
+                                editorPane(.primary, in: scope, active: tabs.activePane == .primary)
+                            }
+                            if tabs.isSplit || tabs.activePane == .secondary {
+                                editorPane(.secondary, in: scope, active: tabs.activePane == .secondary)
+                            }
+                        }
                     }
                     .id(directory)
                 }
@@ -136,13 +177,34 @@ struct IDESectionView: View {
                 emptyHint("Select a thread to browse its files.")
             }
         }
-        .task(id: [directory, selected]) {
+        .task(id: [scope?.workspace, tabs?.primarySelection, tabs?.secondarySelection]) {
             await store.loadState()
-            if !Task.isCancelled, let directory, let selected = store.tabs(in: directory).selected {
-                await store.loadTabContents(selected, workspace: directory)
+            guard !Task.isCancelled, let scope else { return }
+            let tabs = store.tabs(in: scope.workspace)
+            for path in [tabs.primarySelection, tabs.secondarySelection].compactMap({ $0 }) {
+                await store.loadTabContents(path, workspace: scope.workspace)
             }
         }
         return content
+    }
+
+    private func editorPane(_ pane: IDEEditorStore.Pane, in scope: IDEProjectFileSearch.Scope, active: Bool) -> some View {
+        let directory = scope.workspace
+        let store = model.ideEditor
+        let activate = {
+            if fileScope == scope { store.activatePane(pane, workspace: directory) }
+        }
+        return EditorColumn(workspace: directory, store: store, isActive: active, selectedFile: Binding(
+            get: { store.tabs(in: directory).selection(in: pane) },
+            set: { path in
+                guard let path else { return }
+                activate()
+                requestOpen(path, in: scope)
+            }
+        ))
+        .frame(minWidth: 150)
+        .background { IDEEditorPaneFocus(activate: activate) }
+        .simultaneousGesture(TapGesture().onEnded { activate() })
     }
 
     @ViewBuilder
@@ -183,6 +245,57 @@ struct IDESectionView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct IDEEditorPaneFocus: NSViewRepresentable {
+    let activate: () -> Void
+
+    func makeNSView(context: Context) -> FocusView { FocusView(frame: .zero) }
+
+    func updateNSView(_ view: FocusView, context: Context) {
+        view.activate = activate
+    }
+
+    final class FocusView: NSView {
+        var activate: (() -> Void)?
+        private weak var observedWindow: NSWindow?
+        private weak var lastEditor: NSTextView?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            if let observedWindow {
+                center.removeObserver(self, name: NSWindow.didUpdateNotification, object: observedWindow)
+            }
+            observedWindow = window
+            lastEditor = nil
+            guard let window else { return }
+            center.addObserver(self, selector: #selector(windowDidUpdate(_:)), name: NSWindow.didUpdateNotification, object: window)
+        }
+
+        @objc private func windowDidUpdate(_ notification: Notification) {
+            // Native text focus arrives through AppKit, including keyboard focus changes.
+            guard let editor = focusedEditor else {
+                lastEditor = nil
+                return
+            }
+            guard editor !== lastEditor else { return }
+            lastEditor = editor
+            Task { @MainActor [weak self, weak editor] in
+                guard let self, let editor, editor === self.focusedEditor else { return }
+                self.activate?()
+            }
+        }
+
+        private var focusedEditor: NSTextView? {
+            guard let editor = window?.firstResponder as? NSTextView, !editor.isFieldEditor,
+                  let scroll = editor.enclosingScrollView else { return nil }
+            let center = scroll.convert(NSPoint(x: scroll.bounds.midX, y: scroll.bounds.midY), to: nil)
+            return convert(bounds, to: nil).contains(center) ? editor : nil
+        }
     }
 }
 
@@ -399,6 +512,7 @@ private struct EditorColumn: View {
 
     let workspace: String
     let store: IDEEditorStore
+    let isActive: Bool
     @Binding var selectedFile: String?
 
     /// The last failed save's note, shown under the header until it is cleared.
@@ -516,7 +630,7 @@ private struct EditorColumn: View {
             case .available:
                 EmptyView()
             }
-            IDETextEditor(store: store, path: file.path, workspace: workspace)
+            IDETextEditor(store: store, path: file.path, workspace: workspace, shortcutsEnabled: isActive)
                 .id(file.path)
                 .padding(8)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -596,7 +710,7 @@ private struct EditorColumn: View {
                 if selectedFile == path { saveError = error }
             }
         }
-        .keyboardShortcut("s", modifiers: .command)
+        .keyboardShortcut(isActive ? KeyboardShortcut("s", modifiers: .command) : nil)
     }
 
     private func beginCopy(_ path: String, source: CopySource) {
