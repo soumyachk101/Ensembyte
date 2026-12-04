@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Reads and binds Hydra preferences through AppModel and AppSettings.
+ * [OUTPUT]: Provides HydraSettingsPage, including the dependency graph capacity controls.
+ * [POS]: Presents Hydra preferences in the app settings with shared Chrome components.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 
 /// Switches Hydra on for the app and sets up its heads: how they work, which messages go
@@ -68,6 +74,27 @@ struct HydraSettingsPage: View {
                             selection: $settings.hydraMaxHeads
                         )
                     }
+                    ChromeRowDivider()
+                    graphCapacityRow(
+                        "Graph CPU units",
+                        detail: "CPU reservation units for dependency graph tasks within one lead.",
+                        value: $settings.hydraGraphCPUUnits,
+                        in: AppSettings.hydraGraphCPUUnitsRange
+                    )
+                    ChromeRowDivider()
+                    graphCapacityRow(
+                        "Graph memory units",
+                        detail: "Memory reservation units for dependency graph tasks within one lead.",
+                        value: $settings.hydraGraphMemoryUnits,
+                        in: AppSettings.hydraGraphMemoryUnitsRange
+                    )
+                    ChromeRowDivider()
+                    graphCapacityRow(
+                        "Graph slots per provider",
+                        detail: "Concurrent dependency graph tasks per provider within one lead.",
+                        value: $settings.hydraGraphProviderSlots,
+                        in: AppSettings.hydraGraphProviderSlotsRange
+                    )
                     ChromeRowDivider()
                     toggleRow("Clear finished heads", detail: "A finished head moves from the panel to the sidebar.", isOn: $settings.hydraAutoClearFinished)
                     ChromeRowDivider()
@@ -325,6 +352,21 @@ struct HydraSettingsPage: View {
         case .thread:
             model.setSingleAgentMode(false, for: threadID)
             model.setHydraThreadMode(true, for: threadID)
+        }
+    }
+
+    private func graphCapacityRow(
+        _ title: String, detail: String, value: Binding<Int>, in range: ClosedRange<Int>
+    ) -> some View {
+        ChromeRow(title: title, detail: detail) {
+            Stepper(value: value, in: range) {
+                Text(value.wrappedValue, format: .number)
+                    .monospacedDigit()
+            }
+            .controlSize(.small)
+            .fixedSize()
+            .accessibilityLabel(Text(verbatim: title))
+            .accessibilityValue(Text(value.wrappedValue, format: .number))
         }
     }
 

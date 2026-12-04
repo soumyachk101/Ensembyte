@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Reads preferences from UserDefaults through the CaptureRun suite when active.
+ * [OUTPUT]: Provides observable app preferences, including Hydra graph capacity.
+ * [POS]: Stores app-wide preferences for settings views and runtime consumers.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 
 enum TextGenerationChoice: String, CaseIterable, Identifiable {
@@ -188,6 +194,9 @@ final class AppSettings {
         static let hydraAutoPopsHeads = "hydraAutoPopsHeads"
         static let hydraTempersHeadEffort = "hydraTempersHeadEffort"
         static let hydraMaxHeads = "hydraMaxHeads"
+        static let hydraGraphCPUUnits = "hydraGraphCPUUnits"
+        static let hydraGraphMemoryUnits = "hydraGraphMemoryUnits"
+        static let hydraGraphProviderSlots = "hydraGraphProviderSlots"
         static let showsUsagePanel = "showsUsagePanel"
         static let sidebarFloats = "sidebarFloats"
         static let sidebarOnlyFloats = "sidebarOnlyFloats"
@@ -620,6 +629,38 @@ final class AppSettings {
         }
     }
 
+    static let hydraGraphCPUUnitsRange = 1...32
+    static let hydraGraphMemoryUnitsRange = 1...64
+    static let hydraGraphProviderSlotsRange = 1...8
+
+    var hydraGraphCPUUnits: Int {
+        didSet {
+            let clamped = Self.clampGraphCapacity(hydraGraphCPUUnits, to: Self.hydraGraphCPUUnitsRange)
+            if hydraGraphCPUUnits != clamped { hydraGraphCPUUnits = clamped }
+            defaults.set(clamped, forKey: Key.hydraGraphCPUUnits)
+        }
+    }
+
+    var hydraGraphMemoryUnits: Int {
+        didSet {
+            let clamped = Self.clampGraphCapacity(hydraGraphMemoryUnits, to: Self.hydraGraphMemoryUnitsRange)
+            if hydraGraphMemoryUnits != clamped { hydraGraphMemoryUnits = clamped }
+            defaults.set(clamped, forKey: Key.hydraGraphMemoryUnits)
+        }
+    }
+
+    var hydraGraphProviderSlots: Int {
+        didSet {
+            let clamped = Self.clampGraphCapacity(hydraGraphProviderSlots, to: Self.hydraGraphProviderSlotsRange)
+            if hydraGraphProviderSlots != clamped { hydraGraphProviderSlots = clamped }
+            defaults.set(clamped, forKey: Key.hydraGraphProviderSlots)
+        }
+    }
+
+    private static func clampGraphCapacity(_ value: Int, to range: ClosedRange<Int>) -> Int {
+        min(max(value, range.lowerBound), range.upperBound)
+    }
+
     /// Once the lead has finished and every head is back, the team's work goes out as a
     /// merge request and lands, and the checkout is brought up to date. Off unless asked.
     var hydraAutoMerge: Bool {
@@ -820,6 +861,18 @@ final class AppSettings {
         hydraAlwaysHeads = defaults.object(forKey: Key.hydraAlwaysHeads) as? Bool ?? false
         hydraIsolateHeads = defaults.object(forKey: Key.hydraIsolateHeads) as? Bool ?? true
         hydraMaxHeads = HydraPair.clampedCap(defaults.object(forKey: Key.hydraMaxHeads) as? Int)
+        hydraGraphCPUUnits = Self.clampGraphCapacity(
+            defaults.object(forKey: Key.hydraGraphCPUUnits) as? Int ?? 8,
+            to: Self.hydraGraphCPUUnitsRange
+        )
+        hydraGraphMemoryUnits = Self.clampGraphCapacity(
+            defaults.object(forKey: Key.hydraGraphMemoryUnits) as? Int ?? 16,
+            to: Self.hydraGraphMemoryUnitsRange
+        )
+        hydraGraphProviderSlots = Self.clampGraphCapacity(
+            defaults.object(forKey: Key.hydraGraphProviderSlots) as? Int ?? 8,
+            to: Self.hydraGraphProviderSlotsRange
+        )
         hydraAutoMerge = defaults.object(forKey: Key.hydraAutoMerge) as? Bool ?? false
         hydraReviewHeads = defaults.object(forKey: Key.hydraReviewHeads) as? Bool ?? false
         hydraAutoClearFinished = defaults.object(forKey: Key.hydraAutoClearFinished) as? Bool ?? false
