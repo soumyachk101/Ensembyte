@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider approval and question events, stream fragments and saved row positions.
- * [OUTPUT]: Tracks live approval ownership, requests, continuation delivery, stream batches and transcript ordering.
+ * [OUTPUT]: Tracks live approval ownership, saved approval evidence, continuation delivery, stream batches and transcript ordering.
  * [POS]: Keeps conversation state transitions independent of ThreadRuntime's view and provider side effects.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -54,6 +54,31 @@ struct RuntimeRequests {
         approvals.removeAll()
         approvalOwners.removeAll()
         questions.removeAll()
+    }
+}
+
+enum RuntimeSavedProviderRequests {
+    static func recoveredApprovals(turns: [TurnRecord], excluding active: UUID?,
+                                   legacy: [UUID: ProviderInterruption]?) -> [SavedProviderApproval] {
+        let approvals = turns.compactMap { turn -> (UUID, [SavedProviderApproval])? in
+            guard turn.id != active,
+                  let saved = (turn.providerInterruption ?? legacy?[turn.id])?.approvals, !saved.isEmpty else { return nil }
+            return (turn.id, saved)
+        }
+        return approvals.sorted { $0.0.uuidString < $1.0.uuidString }.flatMap { $0.1 }
+    }
+
+    static func recording(_ request: ApprovalRequest, in prior: ProviderInterruption?) -> ProviderInterruption {
+        var next = prior ?? ProviderInterruption()
+        next.approvals.removeAll { $0.id == request.id }
+        next.approvals.append(SavedProviderApproval(id: request.id, kind: request.kind))
+        return next
+    }
+
+    static func removing(_ requestID: String, from prior: ProviderInterruption?) -> ProviderInterruption? {
+        guard var next = prior, next.approvals.contains(where: { $0.id == requestID }) else { return nil }
+        next.approvals.removeAll { $0.id == requestID }
+        return next
     }
 }
 

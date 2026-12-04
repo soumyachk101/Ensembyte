@@ -172,6 +172,69 @@ final class RuntimeLifecycleTests: XCTestCase {
         XCTAssertEqual(stream.peakProseBytes, 3)
     }
 
+    func testStreamPacingPreservesByteBoundariesAndScrollingBudget() {
+        XCTAssertEqual(RuntimeStreamPacing.flushDelay(proseBytes: 0, scrolling: false), 16)
+        XCTAssertEqual(RuntimeStreamPacing.flushDelay(proseBytes: 8_191, scrolling: false), 16)
+        XCTAssertEqual(RuntimeStreamPacing.flushDelay(proseBytes: 8_192, scrolling: false), 45)
+        XCTAssertEqual(RuntimeStreamPacing.flushDelay(proseBytes: 65_535, scrolling: false), 45)
+        XCTAssertEqual(RuntimeStreamPacing.flushDelay(proseBytes: 65_536, scrolling: false), 90)
+        XCTAssertEqual(RuntimeStreamPacing.flushDelay(proseBytes: 65_536, scrolling: true), 160)
+    }
+
+    @MainActor
+    func testHeadStreamLoadExpiresQuietHeadsAtTheSameTwoSecondBoundary() {
+        let first = NSObject()
+        let second = NSObject()
+        let firstID = ObjectIdentifier(first)
+        let secondID = ObjectIdentifier(second)
+        let start = ContinuousClock.now
+        let load = RuntimeHeadStreamLoad()
+        XCTAssertEqual(load.flushDelay(at: start), 45)
+        load.noteStreaming(firstID, at: start)
+        load.noteStreaming(firstID, at: start.advanced(by: .milliseconds(100)))
+        XCTAssertEqual(load.flushDelay(at: start.advanced(by: .milliseconds(100))), 70)
+        load.noteStreaming(secondID, at: start.advanced(by: .seconds(1)))
+        XCTAssertEqual(load.flushDelay(at: start.advanced(by: .milliseconds(2_099))), 140)
+        XCTAssertEqual(load.flushDelay(at: start.advanced(by: .milliseconds(2_100))), 70)
+        XCTAssertEqual(load.flushDelay(at: start.advanced(by: .seconds(3))), 45)
+    }
+
+    func testRecoveredApprovalProjectionUsesTurnEvidenceAndIgnoresActiveAndMissingTurns() {
+        let active = TurnRecord(index: 0)
+        let legacy = TurnRecord(index: 1)
+        var committed = TurnRecord(index: 2)
+        committed.providerInterruption = .init(approvals: [.init(id: "saved", title: "Tool approval")])
+        let retired = UUID()
+        let perThread: [UUID: ProviderInterruption] = [
+            active.id: .init(approvals: [.init(id: "active", title: "Command approval")]),
+            legacy.id: .init(approvals: [.init(id: "legacy", title: "Plan approval")]),
+            committed.id: .init(approvals: [.init(id: "superseded", title: "Command approval")]),
+            retired: .init(approvals: [.init(id: "missing", title: "Command approval")]),
+        ]
+        let result = RuntimeSavedProviderRequests.recoveredApprovals(
+            turns: [active, legacy, committed], excluding: active.id, legacy: perThread
+        )
+        XCTAssertEqual(Set(result.map(\.id)), ["legacy", "saved"])
+        committed.providerInterruption = .init()
+        XCTAssertEqual(RuntimeSavedProviderRequests.recoveredApprovals(
+            turns: [committed], excluding: nil, legacy: perThread
+        ), [])
+    }
+
+    func testSavedApprovalEvidenceReplacesAnIDWithoutRetainingRequestText() {
+        let request = ApprovalRequest(id: "request", kind: .tool, title: "Synthetic private title",
+                                      detail: "Synthetic private detail", reason: "Synthetic private reason",
+                                      options: [], toolItemID: nil)
+        let previous = ProviderInterruption(approvals: [.init(id: "request", title: "Obsolete title"),
+                                                       .init(id: "other", title: "Plan approval")])
+        let recorded = RuntimeSavedProviderRequests.recording(request, in: previous)
+        XCTAssertEqual(recorded.approvals, [.init(id: "other", title: "Plan approval"),
+                                           .init(id: "request", title: "Tool approval")])
+        XCTAssertNil(RuntimeSavedProviderRequests.removing("missing", from: recorded))
+        XCTAssertEqual(RuntimeSavedProviderRequests.removing("request", from: recorded)?.approvals,
+                       [.init(id: "other", title: "Plan approval")])
+    }
+
     func testTranscriptPositionsKeepStoredRowsAndInterpolateNewRows() {
         let existing: [String: Double] = ["before": 6, "after": 12]
         let positions = RuntimeTranscriptPositions.filling(["first", "before", "new", "after", "last"], existing: existing)

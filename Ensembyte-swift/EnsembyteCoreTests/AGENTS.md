@@ -44,7 +44,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - NativeRuntimeBenchmarkTests.swift measures isolated host resources, timeline grouping and assistant-row rasterization, transcript selection, library recovery, stream layout, and provider shutdown.
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.
 - ReorderLayoutTests.swift tests index changes during reordering.
-- RuntimeLifecycleTests.swift checks terminal turn claims, live approval ownership, and retirement of interrupted-turn reads.
+- RuntimeLifecycleTests.swift checks terminal turn claims, live approval ownership, and retirement of interrupted-turn reads and checks extracted approval evidence and stream pacing rules.
 - StdioFramerTests.swift tests line and length-prefixed framing, limits, and reset.
 - TestFixtureIntegrationTests.swift exercises the isolated app host, fake CLI framing, and expiry-aware HTTP requests.
 - TestFixtures.swift provides a temporary workspace, synthetic CLI, manual clock, and in-memory HTTP transport.
