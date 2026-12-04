@@ -13,7 +13,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
 - GitHubCredentialPolicyTests.swift tests source and bundle packaging policy, credential helper selection, expiry, and redaction.
 - GitSafetyTests.swift checks leased pushes, including remote launch authorization, exact checkout and landing identity, and forge request and merge identity with local fixtures.
-- TimelineBlockCacheTests.swift verifies warm grouping against runtime replacement, summary edits, and display option changes.
+- TimelineBlockCacheTests.swift verifies warm grouping, exact runtime and summary changes, and transcript entry release after idle eviction.
 - IDEConflictOverwriteTests.swift checks byte-for-byte backups, review revisions, and editor state after an approved overwrite.
 - IDESaveAsTests.swift checks exclusive file creation, source preservation, and workspace boundaries.
 - Issue66Tests.swift tests draft recovery, workspace scope, rename and encoding handling, and native editor undo and redo around a concurrent disk edit.

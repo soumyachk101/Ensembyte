@@ -111,7 +111,10 @@ struct ThreadTimeline: View, Equatable {
     /// setting elsewhere), and partitioning every entry into blocks again each time is work
     /// the stack throws straight away. It lives in an object, so reusing a build is not a
     /// state write.
-    private var blockCache: TimelineBlockCache { TimelineBlockCache.cache(for: runtime.threadID) }
+    private var blockCache: TimelineBlockCache {
+        guard model.existingRuntime(for: runtime.threadID) === runtime else { return TimelineBlockCache() }
+        return TimelineBlockCache.cache(for: runtime.threadID)
+    }
 
     private func groupedTimeline(_ entries: [TimelineEntry], pills: HeadPills) -> [DisplayBlock] {
         #if DEBUG
@@ -2347,6 +2350,11 @@ final class TimelineBlockCache {
             shared.removeValue(forKey: oldest)
         }
         return created
+    }
+
+    @MainActor static func discard(for threadID: UUID) {
+        shared.removeValue(forKey: threadID)
+        order.removeAll { $0 == threadID }
     }
 
     private struct DisplayOptions: Equatable {

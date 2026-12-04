@@ -10,6 +10,32 @@ import XCTest
 
 @MainActor
 final class TimelineBlockCacheTests: XCTestCase {
+    func testReleasingAnIdleRuntimeReleasesItsGroupedEntries() async throws {
+        let model = AppModel()
+        let thread = ChatThread(projectID: UUID(), provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        model.insertThread(thread)
+        var document = ThreadDocument(threadID: thread.id)
+        document.items = (0..<1_000).map { index in
+            TimelineItem(id: "fixture-\(index)", turnID: nil, content: .assistant(.init(text: "Synthetic reply")))
+        }
+        try JSONEncoder.storage.encode(document).write(to: Storage.threadURL(thread.id), options: .withoutOverwriting)
+        weak var firstEntry: TimelineEntry?
+        do {
+            let runtime = model.runtime(for: thread.id)
+            await runtime.ensureLoaded()
+            XCTAssertEqual(runtime.entries.count, 1_000)
+            firstEntry = runtime.entries.first
+            let cache = TimelineBlockCache.cache(for: thread.id)
+            let blocks = render(cache, runtime.entries, version: runtime.timelineEntriesVersion)
+            XCTAssertEqual(blocks.count, 1_000)
+        }
+        XCTAssertNotNil(firstEntry)
+        XCTAssertTrue(model.releaseIdleRuntime(thread.id))
+        XCTAssertNil(model.existingRuntime(for: thread.id))
+        XCTAssertNil(firstEntry, "The timeline cache retained entries after the runtime was released.")
+        await Storage.deleteDocuments([thread.id])
+    }
+
     func testReplacementRuntimeAndDisplayOptionsRebuildGrouping() {
         let cache = TimelineBlockCache()
         let first = TimelineEntry(.init(id: "same-id", turnID: nil, content: .assistant(.init(text: "First"))))

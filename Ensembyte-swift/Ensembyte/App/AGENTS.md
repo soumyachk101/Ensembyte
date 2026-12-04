@@ -3,7 +3,7 @@
 
 - AppCommands.swift connects native menu commands to the active workspace.
 - AppDelegate.swift routes macOS lifecycle events and starts isolated Debug fixtures before interactive services.
-- AppModel.swift owns the project library and reconciles Hydra journals before startup maintenance.
+- AppModel.swift owns the project library, releases derived transcript blocks with an idle runtime, and reconciles Hydra journals before startup maintenance.
 - AppModel+Hydra.swift prepares head worktrees, records landing intent, and protects recovery-owned copies.
 - AppModel+HydraMerge.swift gates candidate publication and checks interrupted requests through the forge.
 - AppModel+HydraPairs.swift applies configured provider pairs to chat model selection.
