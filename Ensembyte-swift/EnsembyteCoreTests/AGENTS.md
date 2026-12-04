@@ -37,7 +37,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ReleaseManifestTests.swift tests Ed25519 trust, release binding, file verification, download isolation, and redirect policy with synthetic data.
 - ReleaseRollbackTests.swift exercises install failure rollback and cleanup in a temporary directory.
 - NativeStorageBenchmarkTests.swift measures isolated turn loading and partial salvage with synthetic transcripts.
-- NativeRuntimeBenchmarkTests.swift measures isolated host resources, timeline grouping and assistant-row rasterization, transcript selection, library recovery, stream layout, and provider shutdown.
+- NativeRuntimeBenchmarkTests.swift measures isolated host resources, timeline grouping and assistant-row rasterization, transcript selection, library recovery, two-process persistence restart, stream layout, and provider shutdown.
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.
 - ReorderLayoutTests.swift tests index changes during reordering.
 - RuntimeLifecycleTests.swift checks terminal turn claims and callback retirement with synthetic provider events.

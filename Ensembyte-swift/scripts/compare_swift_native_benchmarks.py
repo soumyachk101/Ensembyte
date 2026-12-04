@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""[INPUT]: Consumes full native benchmark exports and revision/toolchain records.
+"""[INPUT]: Consumes native benchmark exports and revision/toolchain records.
 [OUTPUT]: Reports per-metric p95 comparisons and exits when a tolerance is exceeded.
 [POS]: Provides an opt-in local regression gate for isolated Swift benchmarks.
 [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -33,6 +33,8 @@ for count in TRANSCRIPT_SIZES:
         EXPECTED[f"thread-selection-{state}-{count}"] = "seconds"
     for name in STORAGE.values():
         EXPECTED[f"{name}-{count}"] = "seconds"
+PERSISTENCE_RESTART = {f"persistence-restart-ready-{count}": "seconds" for count in TRANSCRIPT_SIZES}
+RECOGNIZED = EXPECTED | PERSISTENCE_RESTART
 
 
 def toolchain(profile):
@@ -44,7 +46,7 @@ def toolchain(profile):
     return revision, state, environment
 
 
-def read_metrics(profile):
+def read_metrics(profile, *, require_persistence_restart=False):
     results = {}
     for file in sorted((profile / "Attachments").glob("*.json")):
         if file.name == "manifest.json":
@@ -63,7 +65,7 @@ def read_metrics(profile):
             unit, samples = "seconds", record.get("elapsedSeconds")
         else:
             unit, samples = record.get("unit"), record.get("samples")
-        if name not in EXPECTED or unit != EXPECTED[name]:
+        if name not in RECOGNIZED or unit != RECOGNIZED[name]:
             raise ValueError(f"{file}: unexpected metric name or unit for {name}")
         if name in results:
             raise ValueError(f"{profile}: duplicate metric {name}")
@@ -78,22 +80,25 @@ def read_metrics(profile):
         rank = math.ceil(0.95 * SAMPLE_COUNT)
         results[name] = sorted(samples)[rank - 1]
     missing = EXPECTED.keys() - results.keys()
+    if require_persistence_restart or PERSISTENCE_RESTART.keys() & results.keys():
+        missing |= PERSISTENCE_RESTART.keys() - results.keys()
     if missing:
         raise ValueError(f"{profile}: missing metrics: {', '.join(sorted(missing))}")
     return results
 
 
-def compare(baseline, candidate, tolerance_percent):
+def compare(baseline, candidate, tolerance_percent, *, require_persistence_restart=False):
     if not math.isfinite(tolerance_percent) or tolerance_percent < 0:
         raise ValueError("tolerance must be finite and nonnegative")
     baseline_revision, baseline_state, baseline_environment = toolchain(baseline)
     candidate_revision, candidate_state, candidate_environment = toolchain(candidate)
     if baseline_environment != candidate_environment:
         raise ValueError("baseline toolchain and platform must match the candidate")
-    references = read_metrics(baseline)
-    observations = read_metrics(candidate)
+    references = read_metrics(baseline, require_persistence_restart=require_persistence_restart)
+    observations = read_metrics(candidate, require_persistence_restart=require_persistence_restart)
     metrics = {}
-    for name, unit in sorted(EXPECTED.items()):
+    for name in sorted(references.keys() & observations.keys()):
+        unit = RECOGNIZED[name]
         reference = references[name]
         maximum = reference * (1 + tolerance_percent / 100)
         if not math.isfinite(maximum):
@@ -119,9 +124,12 @@ def main():
     parser.add_argument("--baseline", type=Path, required=True, help="prior native benchmark result directory")
     parser.add_argument("--candidate", type=Path, required=True, help="current native benchmark result directory")
     parser.add_argument("--tolerance-percent", type=float, required=True, help="allowed increase in each p95")
+    parser.add_argument("--require-persistence-restart", action="store_true",
+                        help="require both persistence restart sizes in each profile")
     args = parser.parse_args()
     try:
-        report = compare(args.baseline, args.candidate, args.tolerance_percent)
+        report = compare(args.baseline, args.candidate, args.tolerance_percent,
+                         require_persistence_restart=args.require_persistence_restart)
     except (OSError, ValueError, RecursionError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     print(json.dumps(report, indent=2))

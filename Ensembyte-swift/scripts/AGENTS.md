@@ -7,7 +7,7 @@
 - build_changelog.py generates the website changelog from release notes.
 - build_project_symbol_catalogue.py generates the app’s project-symbol catalogue.
 - check_swift_credentials.py scans Swift source, its Git index, and app bundles with redacted diagnostics.
-- compare_swift_native_benchmarks.py compares native XCTest benchmark exports against an explicit p95 tolerance.
+- compare_swift_native_benchmarks.py compares native XCTest benchmark exports against an explicit p95 tolerance and can require both restart metrics.
 - deploy_site.sh deploys the project site.
 - hydra_heads.py runs the Hydra head workflow.
 - og-home.html defines the homepage social preview.
