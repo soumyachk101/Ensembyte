@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Reads and binds Hydra preferences through AppModel and AppSettings.
- * [OUTPUT]: Provides HydraSettingsPage, including the dependency graph capacity controls.
+ * [OUTPUT]: Provides dependency graph capacity and project verification controls.
  * [POS]: Presents Hydra preferences in the app settings with shared Chrome components.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -132,9 +132,10 @@ struct HydraSettingsPage: View {
                 ChromeCard {
                     toggleRow("Lead checks the heads' work", detail: "Reads every changed file and corrects it. Slower, more careful.", isOn: $settings.hydraReviewHeads)
                     ChromeRowDivider()
-                    toggleRow("Merge automatically", detail: "The team's changes go out as a merge request and are merged.", isOn: $settings.hydraAutoMerge)
+                    toggleRow("Open verified requests automatically", detail: "Hydra runs approved checks on the exact candidate and opens a request for you to review and merge on the forge.", isOn: $settings.hydraAutoMerge)
                 }
             }
+            HydraVerificationSettingsSection()
             // The cookbook opens from the section's header, at its far right: the card
             // below keeps its width for the words.
             ChromeSection(title: "Pairs", trailing: AnyView(HydraCookbookButton())) {

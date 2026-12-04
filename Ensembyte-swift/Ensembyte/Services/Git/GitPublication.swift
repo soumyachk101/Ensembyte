@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Git worktree identity, Shell, and forge metadata to bind Git writes.
- * [OUTPUT]: Validates a landing target and rechecks caller authorization before remote writes.
+ * [OUTPUT]: Rebases immutable publication trees and rechecks caller authorization before remote writes.
  * [POS]: Keeps Hydra's remote write contracts in the Git service.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -220,6 +220,27 @@ extension Git {
         guard selected.isDisjoint(with: index.split(separator: "\0").map(String.init)) else { return false }
         let current = try await captureTree(paths: paths)
         return try await selected.isDisjoint(with: changedPaths(from: checkpoint, to: current))
+    }
+
+    /// Rebases only the captured changes. A concurrent checkout edit cannot enter this tree.
+    func hydraPublicationTree(sourceTree: String, checkoutHead: String, targetHead: String) async throws -> String? {
+        if checkoutHead == targetHead { return sourceTree }
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "ensembyte-publication-\(UUID())")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let environment = ["GIT_INDEX_FILE": scratch.appending(path: "index").path]
+        let patch = try await run(["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+                                   "--no-renames", checkoutHead, sourceTree, "--"], lane: .checkpoint)
+        try Self.check(patch)
+        try Self.check(await run(["read-tree", targetHead], environment: environment, lane: .checkpoint))
+        if !patch.stdout.isEmpty {
+            let applied = try await run(["apply", "--cached", "--3way", "--"], environment: environment,
+                                        input: patch.stdout, timeout: 300, lane: .checkpoint)
+            guard applied.succeeded else { return nil }
+        }
+        let tree = try await run(["write-tree"], environment: environment, lane: .checkpoint)
+        try Self.check(tree)
+        return tree.trimmedOutput
     }
 
     typealias ForgeCommand = @Sendable (String, [String], URL, [String: String]?) async throws -> ShellResult

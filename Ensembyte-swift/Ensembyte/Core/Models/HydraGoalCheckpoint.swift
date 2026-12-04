@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses validated Hydra task specifications, resource limits, and trusted lifecycle events.
- * [OUTPUT]: Provides versioned goal checkpoints, attempt records, and recovery decisions.
+ * [OUTPUT]: Provides versioned goal checkpoints, attempt records, exact verification evidence, and recovery decisions.
  * [POS]: Defines durable state for the lead. Services store it and App owns external effects.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -45,14 +45,24 @@ struct HydraGoalCheckpoint: Codable, Equatable, Sendable {
         let command: String
         let exitCode: Int
         let recordedAt: Date
+        let projectID: UUID?
+        let targetCommit: String?
+        let remote: String?
+        let targetBranch: String?
 
         var passed: Bool { exitCode == 0 }
 
-        init(candidateCommit: String, command: String, exitCode: Int, recordedAt: Date) throws {
+        init(candidateCommit: String, command: String, exitCode: Int, recordedAt: Date,
+             candidate: HydraCandidateVerification.Candidate? = nil) throws {
+            guard candidate.map({ $0.commit == candidateCommit }) ?? true else { throw InvalidCheckpoint.invalidEvidence }
             self.candidateCommit = candidateCommit
             self.command = command
             self.exitCode = exitCode
             self.recordedAt = recordedAt
+            projectID = candidate?.projectID
+            targetCommit = candidate?.targetCommit
+            remote = candidate?.remote
+            targetBranch = candidate?.targetBranch
             guard isValid else { throw InvalidCheckpoint.invalidEvidence }
         }
 
@@ -60,6 +70,16 @@ struct HydraGoalCheckpoint: Codable, Equatable, Sendable {
             HydraGoalCheckpoint.isObjectID(candidateCommit)
                 && HydraGoalCheckpoint.isBoundedText(command, limit: 1_024)
                 && HydraGoalCheckpoint.isFinite(recordedAt)
+                && (
+                    projectID == nil && targetCommit == nil && remote == nil && targetBranch == nil
+                    || exactCandidate != nil
+                )
+        }
+
+        private var exactCandidate: HydraCandidateVerification.Candidate? {
+            guard let projectID, let targetCommit, let remote, let targetBranch else { return nil }
+            return try? .init(projectID: projectID, commit: candidateCommit, targetCommit: targetCommit,
+                              remote: remote, targetBranch: targetBranch)
         }
     }
 

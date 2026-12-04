@@ -6,6 +6,7 @@
  */
 import Foundation
 import Synchronization
+import Darwin
 
 struct ShellResult: Sendable {
     var status: Int32
@@ -38,21 +39,33 @@ final class HydraPublicationLaunchGate: Sendable {
     private struct State {
         var revoked = false
         var launched = false
+        var processID: Int32?
     }
 
     private let state = Mutex(State())
     var hasLaunched: Bool { state.withLock { $0.launched } }
 
     func revoke() {
-        state.withLock { $0.revoked = true }
+        let processID = state.withLock { state -> Int32? in
+            state.revoked = true
+            return state.processID
+        }
+        if let processID, processID > 0 {
+            _ = Darwin.kill(processID, SIGTERM)
+        }
     }
 
-    func launch(_ body: () throws -> Void) throws {
+    func launch(processID: @autoclosure () -> Int32, _ body: () throws -> Void) throws {
         try state.withLock { state in
             guard !state.revoked else { throw CancellationError() }
             try body()
+            state.processID = processID()
             state.launched = true
         }
+    }
+
+    func launch(_ body: () throws -> Void) throws {
+        try launch(processID: 0, body)
     }
 }
 
@@ -109,7 +122,7 @@ enum Shell {
                         if isCancelled { throw CancellationError() }
                         try beforeLaunch()
                         if let launchGate {
-                            try launchGate.launch { try process.run() }
+                            try launchGate.launch(processID: process.processIdentifier) { try process.run() }
                         } else {
                             try process.run()
                         }

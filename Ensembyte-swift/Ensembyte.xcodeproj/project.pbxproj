@@ -30,6 +30,7 @@
 				App/Views/IDE/AGENTS.md,
 				Core/Models/AGENTS.md,
 				Core/Update/AGENTS.md,
+				Services/Git/AGENTS.md,
 				Services/MCP/AGENTS.md,
 				Services/Store/AGENTS.md,
 				Services/Update/AGENTS.md,
