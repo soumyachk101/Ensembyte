@@ -481,9 +481,12 @@ final class BenchmarkMarkerView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard token > 0 else { return }
-        let colors: [NSColor] = [.magenta, .cyan] + (0..<8).map {
-            token & (1 << $0) == 0 ? NSColor.black : NSColor.white
-        } + [.red]
+        var colors: [NSColor] = [.magenta, .cyan]
+        for bit in 0..<8 {
+            let mask = 1 << bit
+            colors.append((token & mask) == 0 ? .black : .white)
+        }
+        colors.append(.red)
         let cell = CGFloat(Self.cell)
         for (index, color) in colors.enumerated() {
             color.setFill()

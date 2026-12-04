@@ -140,6 +140,8 @@ struct DisplayedBenchmarkCorrelation {
     private var lastPresentation: TimeInterval = 0
     private var lastPresentedToken = 0
 
+    init(window: Int) { self.window = window }
+
     mutating func begin(_ kind: Kind, at time: TimeInterval) -> Int {
         let token = samples.count + 1
         samples.append(Sample(kind: kind, token: token, startedAt: time))
