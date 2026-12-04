@@ -11,6 +11,7 @@ import Foundation
 struct IDEPaneState: Codable, Sendable {
     var files: [FileState]
     var selectedPath: String?
+    var workspaceTabs: [String: IDEEditorStore.WorkspaceTabs]? = nil
 
     /// One `OpenFile`'s fields, mirrored 1:1 for the buffer.
     struct FileState: Codable, Sendable {
@@ -69,6 +70,22 @@ extension IDEEditorStore {
             )
         }
         selectedPath = state.selectedPath
+        if let saved = state.workspaceTabs {
+            workspaceTabs = saved.mapValues { tabs in
+                var found: Set<String> = []
+                let paths = tabs.paths.filter { found.insert($0).inserted }
+                let selected = tabs.selected.flatMap { paths.contains($0) ? $0 : nil } ?? paths.last
+                return WorkspaceTabs(paths: paths, selected: selected)
+            }
+        } else {
+            for file in state.files {
+                guard let workspace = file.workspace else { continue }
+                var tabs = workspaceTabs[workspace] ?? WorkspaceTabs()
+                if !tabs.paths.contains(file.path) { tabs.paths.append(file.path) }
+                if tabs.selected == nil || file.path == state.selectedPath { tabs.selected = file.path }
+                workspaceTabs[workspace] = tabs
+            }
+        }
     }
 
     func persistState() {
@@ -104,7 +121,8 @@ extension IDEEditorStore {
                         hasDiskChange: file.hasDiskChange
                     )
                 },
-                selectedPath: selectedPath
+                selectedPath: selectedPath,
+                workspaceTabs: workspaceTabs
             )
             recoveryError = await IDERecoveryFile.write(state, to: stateURL)
         }
@@ -152,6 +170,13 @@ private enum IDERecoveryFile {
             let fields = [file.path, file.text, file.editedText, file.workspace ?? "",
                           file.savedSnapshot ?? "", file.diskSnapshot ?? ""]
             for field in fields {
+                let size = field.utf8.count
+                guard size <= budget else { return tooLarge }
+                budget -= size
+            }
+        }
+        for (workspace, tabs) in state.workspaceTabs ?? [:] {
+            for field in [workspace, tabs.selected ?? ""] + tabs.paths {
                 let size = field.utf8.count
                 guard size <= budget else { return tooLarge }
                 budget -= size

@@ -19,8 +19,14 @@ struct IDESectionView: View {
         case terminal
     }
 
+    private struct FileRequest: Equatable {
+        let id = UUID()
+        let workspace: String
+        let path: String
+    }
+
     @State private var tab: Tab = .files
-    @State private var selectedFile: String?
+    @State private var fileRequest: FileRequest?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -51,7 +57,12 @@ struct IDESectionView: View {
                 return
             }
             tab = .files
-            selectedFile = url.path
+            fileRequest = FileRequest(workspace: request.target.workspace, path: url.path)
+        }
+        .task(id: fileRequest) {
+            guard let request = fileRequest, model.workingDirectory == request.workspace else { return }
+            await model.ideEditor.open(request.path, workspace: request.workspace)
+            if !Task.isCancelled, fileRequest == request { fileRequest = nil }
         }
     }
 
@@ -97,30 +108,39 @@ struct IDESectionView: View {
 
     private var filesTab: some View {
         let directory = model.workingDirectory
+        let store = model.ideEditor
+        let selected = directory.flatMap { store.tabs(in: $0).selected }
         let content: some View = Group {
             if let directory {
+                let selectedFile = Binding<String?>(
+                    get: { store.tabs(in: directory).selected },
+                    set: { path in
+                        if let path { fileRequest = FileRequest(workspace: directory, path: path) }
+                    }
+                )
                 HStack(spacing: 0) {
-                    FileTreeColumn(directory: directory, store: model.ideEditor, selectedFile: $selectedFile)
+                    FileTreeColumn(directory: directory, store: store, selectedFile: selectedFile)
                         .frame(width: 200)
                     Rectangle()
                         .fill(Chrome.overlay(0.12))
                         .frame(width: 1)
-                    EditorColumn(workspace: directory, store: model.ideEditor, selectedFile: $selectedFile)
-                        .id(directory)
+                    VStack(spacing: 0) {
+                        IDEWorkspaceTabBar(workspace: directory, store: store) { path in
+                            fileRequest = FileRequest(workspace: directory, path: path)
+                        }
+                        EditorColumn(workspace: directory, store: store, selectedFile: selectedFile)
+                    }
+                    .id(directory)
                 }
             } else {
                 emptyHint("Select a thread to browse its files.")
             }
         }
-        .onChange(of: directory) { _, _ in selectedFile = nil }
-        .task(id: [directory, selectedFile]) {
-            let store = model.ideEditor
+        .task(id: [directory, selected]) {
             await store.loadState()
-            guard !Task.isCancelled else { return }
-            if let selectedFile, let directory {
-                await store.open(selectedFile, workspace: directory)
+            if !Task.isCancelled, let directory, let selected = store.tabs(in: directory).selected {
+                await store.loadTabContents(selected, workspace: directory)
             }
-            if !Task.isCancelled { store.select(selectedFile) }
         }
         return content
     }

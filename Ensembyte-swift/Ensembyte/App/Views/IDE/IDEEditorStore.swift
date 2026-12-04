@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses authorized IDE file reads, revision-checked writes, and workspace-scoped recovery.
- * [OUTPUT]: Tracks scoped editor buffers and exports legacy drafts without adopting their paths.
+ * [OUTPUT]: Tracks workspace tabs and editor buffers and exports legacy drafts without adopting their paths.
  * [POS]: The application coordinator for IDE editor buffer state.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -14,6 +14,11 @@ import Observation
 @MainActor
 @Observable
 final class IDEEditorStore {
+    struct WorkspaceTabs: Codable, Sendable {
+        var paths: [String] = []
+        var selected: String?
+    }
+
     enum DiskAvailability: Equatable {
         case available, missing, unavailable
     }
@@ -60,6 +65,7 @@ final class IDEEditorStore {
 
     var openFiles: [OpenFile] = []
     var selectedPath: String?
+    var workspaceTabs: [String: WorkspaceTabs] = [:]
     var recoveryError: String?
 
     func isDirty(_ path: String, workspace: String) -> Bool {
@@ -92,6 +98,41 @@ final class IDEEditorStore {
         URL(fileURLWithPath: workspace).standardizedFileURL.path
     }
 
+    func tabs(in workspace: String) -> WorkspaceTabs {
+        workspaceTabs[Self.workspaceScope(workspace)] ?? WorkspaceTabs()
+    }
+
+    func selectRelativeTab(_ direction: Int, workspace: String) {
+        let scope = Self.workspaceScope(workspace)
+        guard var tabs = workspaceTabs[scope], !tabs.paths.isEmpty, direction != 0 else { return }
+        let next: Int
+        if let current = tabs.selected.flatMap(tabs.paths.firstIndex(of:)) {
+            next = (current + direction.signum() + tabs.paths.count) % tabs.paths.count
+        } else {
+            next = direction < 0 ? tabs.paths.count - 1 : 0
+        }
+        tabs.selected = tabs.paths[next]
+        workspaceTabs[scope] = tabs
+        selectedPath = tabs.selected
+        persistState()
+    }
+
+    func closeTab(_ path: String, workspace: String) {
+        let scope = Self.workspaceScope(workspace)
+        guard var tabs = workspaceTabs[scope], let index = tabs.paths.firstIndex(of: path) else { return }
+        tabs.paths.remove(at: index)
+        if tabs.selected == path {
+            tabs.selected = tabs.paths.indices.contains(index) ? tabs.paths[index] : tabs.paths.last
+        }
+        workspaceTabs[scope] = tabs.paths.isEmpty ? nil : tabs
+        if selectedPath == path { selectedPath = tabs.selected }
+        if let buffer = bufferIndex(for: path, workspace: scope),
+           !openFiles[buffer].isDirty, !conflictWrites.contains(path) {
+            openFiles.remove(at: buffer)
+        }
+        persistState()
+    }
+
     func recoverableDrafts(workspace: String) -> [OpenFile] {
         let scope = Self.workspaceScope(workspace)
         return openFiles.filter { $0.workspace == scope && $0.isDirty }.sorted { $0.path < $1.path }
@@ -117,16 +158,29 @@ final class IDEEditorStore {
     /// re-selects; a file that cannot be read (binary or not text) is not opened.
     func open(_ path: String, workspace: String) async {
         await loadState()
-        guard !Task.isCancelled else { return }
+        guard await loadBuffer(path, workspace: workspace), !Task.isCancelled else { return }
+        let scope = Self.workspaceScope(workspace)
+        var tabs = workspaceTabs[scope] ?? WorkspaceTabs()
+        if !tabs.paths.contains(path) { tabs.paths.append(path) }
+        tabs.selected = path
+        workspaceTabs[scope] = tabs
+        selectedPath = path
+        persistState()
+    }
+
+    func loadTabContents(_ path: String, workspace: String) async {
+        guard tabs(in: workspace).paths.contains(path) else { return }
+        _ = await loadBuffer(path, workspace: workspace, requiresOpenTab: true)
+    }
+
+    private func loadBuffer(_ path: String, workspace: String, requiresOpenTab: Bool = false) async -> Bool {
+        guard !Task.isCancelled else { return false }
         if bufferIndex(for: path, workspace: workspace) != nil {
-            select(path)
-            return
+            return displayedFile(at: path, workspace: workspace) != nil
         }
-        guard let opened = await IDEFileIO.loadTextFile(path, workspace: workspace), !Task.isCancelled else { return }
-        if bufferIndex(for: path, workspace: workspace) != nil {
-            select(path)
-            return
-        }
+        guard let opened = await IDEFileIO.loadTextFile(path, workspace: workspace), !Task.isCancelled else { return false }
+        if requiresOpenTab, !tabs(in: workspace).paths.contains(path) { return false }
+        if bufferIndex(for: path, workspace: workspace) != nil { return true }
         let text = opened.text
         let snapshot = opened.snapshot
         openFiles.append(OpenFile(
@@ -137,19 +191,11 @@ final class IDEEditorStore {
             diskSnapshot: snapshot,
             editedText: text
         ))
-        selectedPath = path
-        persistState()
+        return true
     }
 
     func belongsToWorkspace(_ path: String, workspace: String) -> Bool {
         (try? WorkspaceFileAccess(root: workspace).authorize(path, operation: .read)) != nil
-    }
-
-    /// The view's selection, without touching any buffer.
-    func select(_ path: String?) {
-        guard selectedPath != path else { return }
-        selectedPath = path
-        persistState()
     }
 
     /// Writes the buffer's text to disk. Returns nil on success, or a short
