@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses runtime transcript entries, window and scroll state, and Debug benchmark hooks.
  * [OUTPUT]: Renders the active transcript, scopes row callbacks to its mounted scroll view, and reports scroll timing.
- * [POS]: Owns timeline grouping, row mounting, and viewport behavior.
+ * [POS]: Caches transcript grouping and its scroll outline, and owns row mounting and viewport behavior.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -116,13 +116,13 @@ struct ThreadTimeline: View, Equatable {
         return TimelineBlockCache.cache(for: runtime.threadID)
     }
 
-    private func groupedTimeline(_ entries: [TimelineEntry], pills: HeadPills) -> [DisplayBlock] {
+    private func groupedTimeline(_ entries: [TimelineEntry], pills: HeadPills, cache: TimelineBlockCache) -> [DisplayBlock] {
         #if DEBUG
         let fixture = InteractivePerformanceFixture.active
         let started = fixture?.beginTimelineOperation(thread: runtime.threadID)
         defer { fixture?.finishTimelineOperation(.grouping, started: started) }
         #endif
-        return blockCache.blocks(
+        return cache.blocks(
             for: entries,
             showReasoning: model.settings.showReasoning, isRunning: runtime.isRunning,
             hydraMergeID: runtime.isHydraMerging ? (runtime.hydraMergeNoteID ?? "hydra-merging") : nil,
@@ -153,7 +153,8 @@ struct ThreadTimeline: View, Equatable {
         // so the row comes and goes with the list.
         let waiting: [DisplayBlock] = !runtime.isRunning && !runtime.isHydraMerging && !runtime.backgroundTasks.isEmpty
             ? [.backgroundTasks(runtime.backgroundTasks)] : []
-        let groupedBlocks = groupedTimeline(entries, pills: pills)
+        let cache = blockCache
+        let groupedBlocks = groupedTimeline(entries, pills: pills, cache: cache)
         let blocks = waiting.isEmpty ? groupedBlocks : groupedBlocks + waiting
         // Every head the chat ever sent out, not only those still in the panel: a head that
         // finished and left for the sidebar is still named in the prose above, and keeps its
@@ -162,7 +163,7 @@ struct ThreadTimeline: View, Equatable {
         // the block that sends them out, so a name is drawn as its head from the first
         // frame rather than as plain text until the spawn lands.
         let headThreads = model.children(of: runtime.threadID).filter(\.isHydraHead)
-        let hydraMentionPersonas = blockCache.mentionPersonas(
+        let hydraMentionPersonas = cache.mentionPersonas(
             for: headThreads,
             roster: model.thread(runtime.threadID).map(model.hydraIsOn) ?? false
         )
@@ -201,7 +202,8 @@ struct ThreadTimeline: View, Equatable {
                 scrollState.showsJumpButton = false
             }
         } else {
-            timeline(blocks, hydraMentionPersonas: hydraMentionPersonas, hydraMentionTargets: hydraMentionTargets)
+            timeline(blocks, outline: outline(from: cache, includingBackgroundTasks: !waiting.isEmpty),
+                     hydraMentionPersonas: hydraMentionPersonas, hydraMentionTargets: hydraMentionTargets)
         }
     }
 
@@ -251,11 +253,23 @@ struct ThreadTimeline: View, Equatable {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func timeline(_ blocks: [DisplayBlock], hydraMentionPersonas: [HydraPersona], hydraMentionTargets: [String: HydraMentionTarget]) -> some View {
+    private func outline(from cache: TimelineBlockCache, includingBackgroundTasks: Bool) -> TimelineOutlineSnapshot {
+        #if DEBUG
+        let builds = cache.outlineBuildCount
+        #endif
+        let outline = cache.outline(includingBackgroundTasks: includingBackgroundTasks)
+        #if DEBUG
+        InteractivePerformanceFixture.active?.recordTimelineOutline(thread: runtime.threadID, reused: cache.outlineBuildCount == builds)
+        #endif
+        return outline
+    }
+
+    private func timeline(_ blocks: [DisplayBlock], outline: TimelineOutlineSnapshot,
+                          hydraMentionPersonas: [HydraPersona], hydraMentionTargets: [String: HydraMentionTarget]) -> some View {
         // The window is anchored on identity rather than a fixed suffix, so a block
         // appended at the end never pushes one out the front in the same pass. Older
         // history still loads on demand; only this start moves.
-        let positions = measurements.noteArrivals(blocks.map(\.id), questions: runtime.questions.map(\.id))
+        let positions = measurements.noteArrivals(outline.ids, questions: runtime.questions.map(\.id))
         let startIndex = windowStartIndex(in: blocks, positions: positions)
         let hidden = startIndex
         let range = mountedWindow?.range(in: positions, start: startIndex) ?? startIndex..<blocks.count
@@ -275,11 +289,11 @@ struct ThreadTimeline: View, Equatable {
         // space, so the conversation stays centered exactly like the composer.
         // Ticks centre in the full column height, so the queue tab opening never moves them.
         return ZStack(alignment: .leading) {
-            timelineScroll(blocks: blocks, positions: positions, visible: visible, hidden: hidden,
+            timelineScroll(blocks: blocks, outline: outline, positions: positions, visible: visible, hidden: hidden,
                            topSpace: topSpace, bottomSpace: bottomSpace, rewindable: rewindable)
             // The rail fades with the slide of the panel that takes its edge.
             ZStack {
-                if showsMinimap, blocks.count(where: \.hasUserMessage) > 1 {
+                if showsMinimap, outline.userBlockCount > 1 {
                     // The rail starts under the title bar: nothing of it, not its hover
                     // tracking nor its scrub gesture, may sit over the window buttons and
                     // the chrome row at the top of the column.
@@ -579,7 +593,7 @@ struct ThreadTimeline: View, Equatable {
         }
     }
 
-    private func timelineScroll(blocks: [DisplayBlock], positions: TimelineBlockPositions,
+    private func timelineScroll(blocks: [DisplayBlock], outline: TimelineOutlineSnapshot, positions: TimelineBlockPositions,
                                 visible: [DisplayBlock], hidden: Int, topSpace: CGFloat, bottomSpace: CGFloat,
                                 rewindable: Set<UUID>) -> some View {
         // What the timeline tracks for changes at the end of the conversation:
@@ -596,7 +610,7 @@ struct ThreadTimeline: View, Equatable {
         // The outline the rail resolves against, kept in step with what is laid out. Rows
         // coming and going is when the stack can lose its place; a look a beat from now
         // costs nothing and catches it whether or not any row says so.
-        if tracking.setOutline(blocks.map { ($0.id, $0.hasUserMessage) }) {
+        if tracking.setOutline(outline) {
             tracking.armBlankWatch()
             // A new block at the end under a reader held there: the stack is told where
             // the viewport is, since the block may have landed below rows it built for
@@ -1421,9 +1435,8 @@ final class TimelineScrollTracking: ScrollActivityReporter {
     /// re-renders when the lit tick moves and never else.
     private(set) var activeBlockID: String?
     /// The blocks as laid out, in order, and which of them are sent messages.
-    @ObservationIgnored private var outlineIDs: [String] = []
+    @ObservationIgnored private var outline: TimelineOutlineSnapshot?
     @ObservationIgnored private var outlineSet: Set<String> = []
-    @ObservationIgnored private var userBlockIDs: Set<String> = []
     /// The blocks currently intersecting the viewport, from their own visibility callbacks.
     @ObservationIgnored private var visibleIDs: Set<String> = []
     /// The offset, the distance from the end and the travel from the top as last measured,
@@ -1473,26 +1486,26 @@ final class TimelineScrollTracking: ScrollActivityReporter {
 
     /// Rows to show, and none of them on screen.
     var showsNothing: Bool {
-        !outlineIDs.isEmpty && visibleIDs.isDisjoint(with: outlineSet)
+        !outlineSet.isEmpty && visibleIDs.isDisjoint(with: outlineSet)
     }
 
     /// The last block has never reported itself on screen: the end of the conversation,
     /// with older rows possibly still showing above it, has not been drawn.
     var endUnseen: Bool {
-        guard let last = outlineIDs.last else { return false }
+        guard let last = outline?.ids.last else { return false }
         return !visibleIDs.contains(last)
     }
 
-    /// Returns whether the outline changed.
+    /// Returns whether the block order changed and the layout needs another look.
     @discardableResult
-    func setOutline(_ blocks: [(id: String, hasUserMessage: Bool)]) -> Bool {
-        let ids = blocks.map(\.id)
-        guard ids != outlineIDs else { return false }
-        outlineIDs = ids
-        outlineSet = Set(ids)
-        userBlockIDs = Set(blocks.filter(\.hasUserMessage).map(\.id))
-        resolveActive()
-        return true
+    func setOutline(_ outline: TimelineOutlineSnapshot) -> Bool {
+        guard self.outline !== outline else { return false }
+        let previous = self.outline
+        self.outline = outline
+        let idsChanged = outline.ids != (previous?.ids ?? [])
+        if idsChanged { outlineSet = Set(outline.ids) }
+        if idsChanged || outline.userBlockIDs != (previous?.userBlockIDs ?? []) { resolveActive() }
+        return idsChanged
     }
 
     func setVisible(_ id: String, _ isVisible: Bool) {
@@ -1749,10 +1762,11 @@ final class TimelineScrollTracking: ScrollActivityReporter {
     /// Takes the block in the middle of the on-screen run — a reply filling the viewport is
     /// that block on its own — and lights the sent message at or above it.
     private func resolveActive() {
-        let onScreen = outlineIDs.enumerated().filter { visibleIDs.contains($0.element) }
+        guard let outline else { return }
+        let onScreen = outline.ids.enumerated().filter { visibleIDs.contains($0.element) }
         guard !onScreen.isEmpty else { return }
         let middle = onScreen[onScreen.count / 2].offset
-        let resolved = outlineIDs[...middle].last { userBlockIDs.contains($0) }
+        let resolved = outline.ids[...middle].last { outline.userBlockIDs.contains($0) }
         if resolved != activeBlockID { activeBlockID = resolved }
     }
 }
@@ -2343,6 +2357,34 @@ enum DisplayBlock: Identifiable, Equatable {
     }
 }
 
+/// The ordered block IDs and rail markers from one grouping, without retaining its rows.
+final class TimelineOutlineSnapshot {
+    let ids: [String]
+    let userBlockIDs: Set<String>
+    let userBlockCount: Int
+    fileprivate let includesBackgroundTasks: Bool
+
+    fileprivate init(blocks: [DisplayBlock], includesBackgroundTasks: Bool) {
+        var ids: [String] = []
+        ids.reserveCapacity(blocks.count + (includesBackgroundTasks ? 1 : 0))
+        var userBlockIDs: Set<String> = []
+        var userBlockCount = 0
+        for block in blocks {
+            let id = block.id
+            ids.append(id)
+            if block.hasUserMessage {
+                userBlockIDs.insert(id)
+                userBlockCount += 1
+            }
+        }
+        if includesBackgroundTasks { ids.append(DisplayBlock.backgroundTasks([]).id) }
+        self.ids = ids
+        self.userBlockIDs = userBlockIDs
+        self.userBlockCount = userBlockCount
+        self.includesBackgroundTasks = includesBackgroundTasks
+    }
+}
+
 /// The last build of the timeline's blocks, with everything that build read. Entries are
 /// compared by identity (a pointer each) and by kind, never by content, so a body run that
 /// changed none of them gets its blocks back instead of building them again, and the body
@@ -2399,6 +2441,7 @@ final class TimelineBlockCache {
     private var key: Key?
     private var version: TimelineEntriesVersion?
     private var built = DisplayBlock.Built(blocks: [], stableCount: 0, lastRunStart: 0)
+    private var cachedOutline: TimelineOutlineSnapshot?
     private var meta = TimelineMeta()
     /// The mention list, once per roster of heads: heads come and go far more rarely
     /// than this body runs.
@@ -2407,6 +2450,7 @@ final class TimelineBlockCache {
     private var personas: [HydraPersona] = []
     #if DEBUG
     private var tailBuilds = 0
+    private(set) var outlineBuildCount = 0
     #endif
 
     func blocks(for entries: [TimelineEntry], showReasoning: Bool, isRunning: Bool, hydraMergeID: String?,
@@ -2431,7 +2475,19 @@ final class TimelineBlockCache {
             built = DisplayBlock.build(entries, from: 0, keeping: [], meta: meta, showReasoning: showReasoning, isRunning: isRunning, hydraMergeID: hydraMergeID, pills: pills)
         }
         key = wanted
+        cachedOutline = nil
         return built.blocks
+    }
+
+    /// Uses the last grouping plus the background row that the view adds after it.
+    func outline(includingBackgroundTasks: Bool = false) -> TimelineOutlineSnapshot {
+        if let cachedOutline, cachedOutline.includesBackgroundTasks == includingBackgroundTasks { return cachedOutline }
+        let outline = TimelineOutlineSnapshot(blocks: built.blocks, includesBackgroundTasks: includingBackgroundTasks)
+        cachedOutline = outline
+        #if DEBUG
+        outlineBuildCount += 1
+        #endif
+        return outline
     }
 
     /// The append fast path: entries arrived and nothing else changed. Every run but the
