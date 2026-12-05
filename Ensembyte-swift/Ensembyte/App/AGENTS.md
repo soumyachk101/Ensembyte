@@ -15,7 +15,7 @@
 - GitHubConnection.swift coordinates GitHub credentials and connection state.
 - HydraCookbook+Resolve.swift resolves recipes against installed providers and model catalogs.
 - HydraProcessRestartFixture.swift writes synthetic checkpoints and reconciles them in fresh Debug children on a marked temporary profile and timestamps the recovery receipt.
-- InteractivePerformanceFixture.swift correlates displayed benchmark input with compositor frames and distinguishes runtime registry removal, runtime lifetime, and hosting-view retirement.
+- InteractivePerformanceFixture.swift correlates displayed input with compositor frames and samples outline reuse, runtime removal, and hosting-view retirement.
 - LegacyMigration.swift copies settings and history from the earlier app name once.
 - PersistenceRestartBenchmark.swift measures a fresh Debug child reopening a marked synthetic library and transcript.
 - Storage+Attachments.swift adds imported attachments to the SwiftUI composer binding.
@@ -34,6 +34,6 @@
 - Views/Palette/ConversationSearchView.swift filters and pages redacted conversation and artifact excerpts, rechecks library scope, and shares keyboard dismissal with the command palette.
 - Window/ coordinates native windows and window-owned state.
 - Views/Chat/TimelineBlockPositions.swift resolves scroll anchors against the displayed block snapshot and preserves repeated-ID ordering.
-- Views/Chat/ThreadTimeline.swift mounts paged transcript rows and disconnects their reveal callbacks on disappearance.
+- Views/Chat/ThreadTimeline.swift mounts paged transcript rows, reuses the grouped scroll outline, and disconnects reveal callbacks on disappearance.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md
