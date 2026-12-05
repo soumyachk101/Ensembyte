@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses synthetic command palette result identities and enablement.
- * [OUTPUT]: Checks stable selection, bounded keyboard movement, and stale activation.
- * [POS]: Protects the palette from activating a different command after a result refresh.
+ * [INPUT]: Uses synthetic command palette result identities, enablement, and AppKit window responders.
+ * [OUTPUT]: Checks paged keyboard navigation, stable selection, stale activation, and focus restoration.
+ * [POS]: Exercises result reachability, workspace scope, and focus restoration in the command palette.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -26,6 +26,81 @@ final class CommandPaletteSelectionTests: XCTestCase {
         XCTAssertNil(selection.id)
         selection.move(1, through: ["edit", "delete"])
         XCTAssertEqual(selection.id, "edit")
+    }
+
+    func testPagingReachesEveryMixedResult() {
+        let actions = ["new-thread", "review-thread", "archive-thread"]
+        let projects = (1...10).map { "project-\($0)" }
+        let threads = (1...14).map { "thread-\($0)" }
+        let matches = actions + projects + threads
+        var page = CommandPalettePage()
+
+        XCTAssertEqual(page.count(for: matches.count), 3)
+        XCTAssertFalse(page.move(-1, resultCount: matches.count))
+        var visited = Array(page.visible(in: matches))
+        XCTAssertEqual(visited.count, 12)
+        XCTAssertTrue(page.move(1, resultCount: matches.count))
+        visited += page.visible(in: matches)
+        XCTAssertTrue(page.move(1, resultCount: matches.count))
+        XCTAssertTrue(page.visible(in: matches).contains("thread-14"))
+        visited += page.visible(in: matches)
+        XCTAssertEqual(visited, matches)
+        XCTAssertFalse(page.move(1, resultCount: matches.count))
+        XCTAssertTrue(page.move(-1, resultCount: matches.count))
+        XCTAssertEqual(page.visible(in: matches).first, "project-10")
+    }
+
+    func testRefreshFollowsEnabledSelectionAcrossPagesAndQueryChangeResetsPage() {
+        var matches = (0..<13).map { "thread-\($0)" }
+        var page = CommandPalettePage()
+        var selection = CommandPaletteSelection()
+        selection.select("thread-11")
+        matches.insert("new-thread", at: 0)
+
+        page.refresh(resultCount: matches.count, selectedIndex: matches.firstIndex(of: "thread-11"), reset: false)
+        selection.update(Array(page.visible(in: matches)), reset: false)
+        XCTAssertEqual(page.index, 1)
+        XCTAssertEqual(selection.id, "thread-11")
+
+        page.refresh(resultCount: matches.count, selectedIndex: matches.firstIndex(of: "thread-11"), reset: true)
+        selection.update(Array(page.visible(in: matches)), reset: true)
+        XCTAssertEqual(page.index, 0)
+        XCTAssertEqual(selection.id, "new-thread")
+    }
+
+    func testDeletionClampsLastPageWithoutActivatingAReplacement() {
+        var matches = (0..<13).map { "thread-\($0)" }
+        var page = CommandPalettePage()
+        var selection = CommandPaletteSelection()
+        XCTAssertTrue(page.move(1, resultCount: matches.count))
+        selection.update(Array(page.visible(in: matches)), reset: true)
+        XCTAssertEqual(selection.id, "thread-12")
+
+        matches.removeLast()
+        page.refresh(resultCount: matches.count, selectedIndex: nil, reset: false)
+        let visible = Array(page.visible(in: matches))
+        selection.update(visible, reset: false)
+        XCTAssertEqual(page.index, 0)
+        XCTAssertNil(selection.id)
+        selection.move(1, through: visible)
+        XCTAssertEqual(selection.id, "thread-0")
+
+        page.refresh(resultCount: 0, selectedIndex: nil, reset: false)
+        XCTAssertEqual(page.index, 0)
+        XCTAssertTrue(page.visible(in: [String]()).isEmpty)
+    }
+
+    func testPageWithOnlyDisabledRowsLeavesSelectionEmpty() {
+        let matches = (0..<14).map { "thread-\($0)" }
+        let disabled = Set(["thread-12", "thread-13"])
+        var page = CommandPalettePage()
+        var selection = CommandPaletteSelection()
+        selection.update(Array(page.visible(in: matches)), reset: true)
+        XCTAssertTrue(page.move(1, resultCount: matches.count))
+        let enabled = page.visible(in: matches).filter { !disabled.contains($0) }
+        selection.update(enabled, reset: true)
+        selection.move(1, through: enabled)
+        XCTAssertNil(selection.id)
     }
 
     @MainActor
@@ -111,6 +186,90 @@ final class CommandPaletteSelectionTests: XCTestCase {
     }
 
     @MainActor
+    func testVisiblePaletteRestoresComposerFocusOnEscapeAndToggle() async throws {
+        try XCTSkipUnless(
+            EnsembyteApp.isUnitTestHost && ProcessInfo.processInfo.environment["ENSEMBYTE_VISIBLE_COMMAND_PALETTE"] == "1",
+            "Run only in the opt-in isolated visible test host."
+        )
+        let manager = WindowManager.shared
+        let model = manager.model
+        if !model.isLibraryLoaded { _ = await model.loadLocalLibrary() }
+        let workspace = try TemporaryTestWorkspace()
+        let oldSelection = model.selectedThreadID
+        let oldProject = model.settings.lastProjectID
+        let project = model.addProject(at: workspace.directory)
+        let thread = ChatThread(projectID: project.id, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        model.insertThread(thread)
+        model.navigateToWorkspaceThread(thread.id, in: project.id)
+
+        NSApp.setActivationPolicy(.regular)
+        let window = manager.makeBenchmarkWindow()
+        manager.presentBenchmarkWindow(window)
+        defer {
+            model.isCommandPalettePresented = false
+            window.orderOut(nil)
+            model.removeProject(project)
+            model.selectedThreadID = oldSelection
+            model.settings.lastProjectID = oldProject
+            workspace.cleanUp()
+        }
+
+        let clock = ContinuousClock()
+        let keyDeadline = clock.now + .seconds(2)
+        repeat {
+            NSApp.activate()
+            window.makeKey()
+            try await Task.sleep(for: .milliseconds(40))
+        } while !window.isKeyWindow && clock.now < keyDeadline
+        try XCTSkipUnless(window.isKeyWindow, "AppKit did not give the isolated test host the key window.")
+
+        let composerDeadline = clock.now + .seconds(2)
+        while !(window.firstResponder is ComposerNSTextView) && clock.now < composerDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        let composer = try XCTUnwrap(window.firstResponder as? ComposerNSTextView,
+            "Composer did not become first responder: \(String(describing: window.firstResponder))")
+
+        model.isCommandPalettePresented = true
+        let paletteDeadline = clock.now + .seconds(1)
+        while !(window.firstResponder is NSTextView && !(window.firstResponder is ComposerNSTextView)) && clock.now < paletteDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertFalse(window.firstResponder === composer)
+
+        let escape = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53
+        ))
+        window.sendEvent(escape)
+        let restoreDeadline = clock.now + .seconds(1)
+        while (model.isCommandPalettePresented || window.firstResponder !== composer) && clock.now < restoreDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertFalse(model.isCommandPalettePresented)
+        XCTAssertTrue(window.firstResponder === composer,
+            "Escape should restore focus to composer, got \(String(describing: window.firstResponder))")
+
+        model.isCommandPalettePresented = true
+        let reopenDeadline = clock.now + .seconds(1)
+        while !(window.firstResponder is NSTextView && !(window.firstResponder is ComposerNSTextView)) && clock.now < reopenDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertFalse(window.firstResponder === composer)
+
+        // Simulate Command-K toggling the palette off without calling CommandPalette.close().
+        model.isCommandPalettePresented.toggle()
+        let toggleDeadline = clock.now + .seconds(1)
+        while (model.isCommandPalettePresented || window.firstResponder !== composer) && clock.now < toggleDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertFalse(model.isCommandPalettePresented)
+        XCTAssertTrue(window.firstResponder === composer,
+            "Toggle off should restore focus to composer, got \(String(describing: window.firstResponder))")
+    }
+
+    @MainActor
     func testVisiblePaletteSwitchesProjectWithKeyboard() async throws {
         try XCTSkipUnless(
             EnsembyteApp.isUnitTestHost && ProcessInfo.processInfo.environment["ENSEMBYTE_VISIBLE_COMMAND_PALETTE"] == "1",
@@ -127,8 +286,15 @@ final class CommandPaletteSelectionTests: XCTestCase {
         let source = model.addProject(at: first.directory)
         let destination = model.addProject(at: second.directory)
         model.updateProject(destination.id) { $0.name = "Quasar Inventory" }
-        let existing = ChatThread(projectID: destination.id, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        var existing = ChatThread(projectID: destination.id, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        existing.title = "Quasar oldest"
         model.insertThread(existing)
+        for index in 1...12 {
+            var thread = ChatThread(projectID: destination.id, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+            thread.title = "Quasar recent \(index)"
+            thread.updatedAt = existing.updatedAt.addingTimeInterval(Double(index))
+            model.insertThread(thread)
+        }
         model.navigateToWorkspaceProject(source.id)
         XCTAssertNil(model.selectedThreadID)
         let threadCount = model.threads.count
@@ -157,8 +323,9 @@ final class CommandPaletteSelectionTests: XCTestCase {
         }
 
         let clock = ContinuousClock()
-        let keyDeadline = clock.now + .seconds(1)
+        let keyDeadline = clock.now + .seconds(2)
         repeat {
+            NSApp.activate()
             window.makeKey()
             try await Task.sleep(for: .milliseconds(40))
         } while !window.isKeyWindow && clock.now < keyDeadline
@@ -177,8 +344,18 @@ final class CommandPaletteSelectionTests: XCTestCase {
         }
         try await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(fieldEditor.string, "quasar")
+        try send("\u{f72d}", keyCode: 121)
+        try send("\u{f72c}", keyCode: 116)
+        try send("\u{f72d}", keyCode: 121)
+        let stale = try XCTUnwrap(model.threads.first { $0.projectID == destination.id && $0.title == "Quasar recent 2" })
+        model.updateThread(stale.id) { $0.isArchived = true }
+        try await Task.sleep(for: .milliseconds(120))
+        try send("\r", keyCode: 36)
+        XCTAssertTrue(model.isCommandPalettePresented)
+        XCTAssertNil(model.selectedThreadID)
+
         try send("\u{f701}", keyCode: 125)
-        try send("\u{f700}", keyCode: 126)
+        try send("\u{f701}", keyCode: 125)
         try send("\r", keyCode: 36)
         let deadline = clock.now + .seconds(1)
         while model.isCommandPalettePresented && clock.now < deadline {
@@ -201,5 +378,181 @@ final class CommandPaletteSelectionTests: XCTestCase {
         XCTAssertEqual(selection.id, "60")
         selection.update([], reset: true)
         XCTAssertNil(selection.id)
+    }
+
+    @MainActor
+    func testFocusRestorerCapturesTextAndFieldEditorsAndRestoresOrDiscards() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let composer = ComposerNSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        let searchField = NSTextField(frame: NSRect(x: 0, y: 60, width: 200, height: 24))
+        let paletteField = NSTextField(frame: NSRect(x: 0, y: 100, width: 200, height: 24))
+        container.addSubview(composer)
+        container.addSubview(searchField)
+        container.addSubview(paletteField)
+        window.contentView = container
+
+        // Direct NSTextView (e.g. ComposerNSTextView) capture & restore.
+        XCTAssertTrue(window.makeFirstResponder(composer))
+        let restorer = CommandPaletteFocusRestorer()
+        restorer.captureIfNeeded(from: window)
+        XCTAssertTrue(restorer.target === composer)
+        XCTAssertTrue(window.makeFirstResponder(paletteField))
+        XCTAssertFalse(window.firstResponder === composer)
+        // Re-capturing after palette takes focus must not overwrite the original target.
+        restorer.captureIfNeeded(from: window)
+        XCTAssertTrue(restorer.target === composer)
+        restorer.restoreIfNeeded()
+        XCTAssertTrue(window.firstResponder === composer)
+        // Second restore is idempotent and does not override subsequent focus changes.
+        XCTAssertTrue(window.makeFirstResponder(paletteField))
+        restorer.restoreIfNeeded()
+        XCTAssertFalse(window.firstResponder === composer)
+
+        // Field editor normalization (e.g. SwiftUI TextField / NSTextField) & discard on navigation.
+        XCTAssertTrue(window.makeFirstResponder(searchField))
+        let fieldRestorer = CommandPaletteFocusRestorer()
+        fieldRestorer.captureIfNeeded(from: window)
+        XCTAssertTrue(fieldRestorer.target === searchField)
+        XCTAssertTrue(window.makeFirstResponder(paletteField))
+        fieldRestorer.restoreIfNeeded()
+        let restoredEditor = window.firstResponder as? NSTextView
+        XCTAssertTrue(restoredEditor?.delegate as AnyObject === searchField || window.firstResponder === searchField)
+
+        let discarded = CommandPaletteFocusRestorer()
+        discarded.captureIfNeeded(from: window)
+        discarded.discard()
+        XCTAssertTrue(window.makeFirstResponder(paletteField))
+        discarded.restoreIfNeeded()
+        let currentEditor = window.firstResponder as? NSTextView
+        XCTAssertTrue(currentEditor?.delegate as AnyObject === paletteField || window.firstResponder === paletteField)
+    }
+
+    @MainActor
+    func testFocusRestorerIgnoresDetachedOrHiddenTargets() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let hiddenTarget = ComposerNSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        let removedTarget = ComposerNSTextView(frame: NSRect(x: 0, y: 50, width: 200, height: 40))
+        let otherField = NSTextField(frame: NSRect(x: 0, y: 100, width: 200, height: 24))
+        container.addSubview(hiddenTarget)
+        container.addSubview(removedTarget)
+        container.addSubview(otherField)
+        window.contentView = container
+
+        XCTAssertTrue(window.makeFirstResponder(hiddenTarget))
+        let hiddenRestorer = CommandPaletteFocusRestorer()
+        hiddenRestorer.captureIfNeeded(from: window)
+        XCTAssertTrue(window.makeFirstResponder(otherField))
+        hiddenTarget.isHidden = true
+        hiddenRestorer.restoreIfNeeded()
+        XCTAssertFalse(window.firstResponder === hiddenTarget)
+
+        XCTAssertTrue(window.makeFirstResponder(removedTarget))
+        let removedRestorer = CommandPaletteFocusRestorer()
+        removedRestorer.captureIfNeeded(from: window)
+        XCTAssertTrue(window.makeFirstResponder(otherField))
+        removedTarget.removeFromSuperview()
+        removedRestorer.restoreIfNeeded()
+        XCTAssertFalse(window.firstResponder === removedTarget)
+    }
+
+    @MainActor
+    func testVisiblePalettePreservesFocusAcrossConversationSearchToggle() async throws {
+        try XCTSkipUnless(
+            EnsembyteApp.isUnitTestHost && ProcessInfo.processInfo.environment["ENSEMBYTE_VISIBLE_COMMAND_PALETTE"] == "1",
+            "Run only in the opt-in isolated visible test host."
+        )
+        let manager = WindowManager.shared
+        let model = manager.model
+        if !model.isLibraryLoaded { _ = await model.loadLocalLibrary() }
+        let workspace = try TemporaryTestWorkspace()
+        let oldSelection = model.selectedThreadID
+        let oldProject = model.settings.lastProjectID
+        let project = model.addProject(at: workspace.directory)
+        let thread = ChatThread(projectID: project.id, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        model.insertThread(thread)
+        model.navigateToWorkspaceThread(thread.id, in: project.id)
+
+        NSApp.setActivationPolicy(.regular)
+        let window = manager.makeBenchmarkWindow()
+        manager.presentBenchmarkWindow(window)
+        defer {
+            model.isCommandPalettePresented = false
+            window.orderOut(nil)
+            model.removeProject(project)
+            model.selectedThreadID = oldSelection
+            model.settings.lastProjectID = oldProject
+            workspace.cleanUp()
+        }
+
+        let clock = ContinuousClock()
+        let keyDeadline = clock.now + .seconds(2)
+        repeat {
+            NSApp.activate()
+            window.makeKey()
+            try await Task.sleep(for: .milliseconds(40))
+        } while !window.isKeyWindow && clock.now < keyDeadline
+        try XCTSkipUnless(window.isKeyWindow, "AppKit did not give the isolated test host the key window.")
+
+        let composerDeadline = clock.now + .seconds(2)
+        while !(window.firstResponder is ComposerNSTextView) && clock.now < composerDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        let composer = try XCTUnwrap(window.firstResponder as? ComposerNSTextView)
+
+        model.isCommandPalettePresented = true
+        let paletteDeadline = clock.now + .seconds(1)
+        while !(window.firstResponder is NSTextView && !(window.firstResponder is ComposerNSTextView)) && clock.now < paletteDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertTrue(window.firstResponder is NSTextView)
+
+        func findButton(titled title: String, in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title == title { return button }
+            for subview in view.subviews {
+                if let match = findButton(titled: title, in: subview) { return match }
+            }
+            return nil
+        }
+
+        // Toggle CommandPalette -> ConversationSearchView -> CommandPalette -> ConversationSearchView -> Escape.
+        if let contentView = window.contentView,
+           let searchContentButton = findButton(titled: "Search Content", in: contentView) {
+            searchContentButton.performClick(nil)
+            let searchFocusDeadline = clock.now + .seconds(1)
+            while !(window.firstResponder is NSTextView && !(window.firstResponder is ComposerNSTextView)) && clock.now < searchFocusDeadline {
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            XCTAssertTrue(window.firstResponder is NSTextView)
+
+            if let commandsButton = findButton(titled: "Commands", in: contentView) {
+                commandsButton.performClick(nil)
+                let commandsFocusDeadline = clock.now + .seconds(1)
+                while !(window.firstResponder is NSTextView && !(window.firstResponder is ComposerNSTextView)) && clock.now < commandsFocusDeadline {
+                    try await Task.sleep(for: .milliseconds(40))
+                }
+                XCTAssertTrue(window.firstResponder is NSTextView)
+            }
+        }
+
+        let escape = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53
+        ))
+        window.sendEvent(escape)
+        let restoreDeadline = clock.now + .seconds(1)
+        while (model.isCommandPalettePresented || window.firstResponder !== composer) && clock.now < restoreDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertFalse(model.isCommandPalettePresented)
+        XCTAssertTrue(window.firstResponder === composer)
     }
 }

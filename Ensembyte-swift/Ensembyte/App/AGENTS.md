@@ -31,7 +31,7 @@
 - Views/ presents workspace features, accessible settings controls, and their actions.
 - Views/Terminal/TerminalStore.swift owns shared in-memory shells and binds reconnect to the ended session and workspace.
 - Views/Terminal/TerminalPanel.swift hosts the shared terminal in chat and resolves the current directory for shell actions.
-- Views/Palette/CommandPalette.swift routes commands by stable identity, binds creation to the displayed project and path, and opens conversation search.
+- Views/Palette/CommandPalette.swift pages workspace matches, routes commands by stable identity, binds creation to the displayed project and path, revalidates command identity and scope, and opens conversation search.
 - Views/Palette/ConversationSearchView.swift filters and pages redacted conversation and artifact excerpts with Page Up/Down keyboard navigation, accessibility metadata, rechecked library scope, and shared Escape dismissal.
 - Window/ coordinates native windows and window-owned state.
 - Views/Chat/TimelineBlockPositions.swift resolves scroll anchors against the displayed block snapshot and preserves repeated-ID ordering.
