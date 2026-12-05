@@ -2796,7 +2796,7 @@ struct TimelineGroupView: View {
             case .notice: NoticeRow(entry: entry)
             case .artifact:
                 if case .artifact(let artifact) = entry.item.content {
-                    ArtifactCard(artifact: artifact, entry: entry, workingDirectory: context.workingDirectory)
+                    ArtifactCard(artifact: artifact, entry: entry, threadID: runtime.threadID)
                 }
             case .turnEnd:
                 if case .turnEnd(let summary) = entry.item.content {
