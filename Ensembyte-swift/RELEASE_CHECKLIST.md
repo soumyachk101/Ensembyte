@@ -81,6 +81,7 @@ lipo -archs "$mounted_app/Contents/MacOS/Ensembyte"
 codesign -dv --verbose=4 "$mounted_app"
 codesign --verify --deep --strict --verbose=2 "$mounted_app"
 python3 scripts/check_swift_credentials.py --bundle "$mounted_app"
+python3 scripts/check_swift_release_bundle.py --app "$mounted_app" --root .
 cmp Ensembyte/Resources/ReleaseSigningPublicKey.txt \
   "$mounted_app/Contents/Resources/ReleaseSigningPublicKey.txt"
 otool -L "$mounted_app/Contents/MacOS/Ensembyte"
