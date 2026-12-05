@@ -853,13 +853,20 @@ final class AppModel {
         thread.isStandaloneListCandidate && !thread.isHelper
     }
 
+    private func isWorkspaceAccessible(_ thread: ChatThread, in project: Project) -> Bool {
+        let workspace = WorkspaceFileAccess(root: thread.worktreePath ?? project.path)
+        return (try? workspace.authorize(".", operation: .list)) != nil
+    }
+
     private func restoredProjectThreadID(_ savedID: UUID?, in project: Project) -> UUID? {
         guard workspaceNavigationProject(matching: project) != nil,
-              let id = savedID,
-              let thread = workspaceNavigationThread(id, in: project.id),
-              Self.isMainWorkspaceChat(thread) else { return nil }
-        let workspace = WorkspaceFileAccess(root: thread.worktreePath ?? project.path)
-        guard (try? workspace.authorize(".", operation: .list)) != nil else { return nil }
+              let id = savedID else { return nil }
+        guard let thread = workspaceNavigationThread(id, in: project.id),
+              Self.isMainWorkspaceChat(thread) else {
+            settings.forgetProjectThread(in: project.id)
+            return nil
+        }
+        guard isWorkspaceAccessible(thread, in: project) else { return nil }
         return id
     }
 
@@ -1210,8 +1217,8 @@ final class AppModel {
     // MARK: - Threads
 
     /// Restores the most relevant existing chat in the last project without making launch
-    /// an implicit "New thread" action. Interrupted work wins, followed by the last
-    /// explicit selection and then the latest main chat.
+    /// an implicit "New thread" action. Accessible interrupted work wins, followed by
+    /// the last explicit selection and then the latest main chat.
     func openThreadOnLaunch() {
         guard isLibraryLoaded else {
             restoreSelectionAfterLoad = true
@@ -1220,22 +1227,27 @@ final class AppModel {
         restoreSelectionAfterLoad = false
         guard let project = currentProject else { return }
         let savedID = settings.lastThreadID(in: project.id)
+        if let interrupted = threads
+            .filter({
+                $0.projectID == project.id && Self.isMainWorkspaceChat($0) && $0.lastStatus == .interrupted
+                    && restoredProjectThreadID($0.id, in: project) != nil
+            })
+            .max(by: { $0.updatedAt < $1.updatedAt }) {
+            activeThreadID = interrupted.id
+            return
+        }
+        if let restoredID = restoredProjectThreadID(savedID, in: project) {
+            activeThreadID = restoredID
+            return
+        }
         let latest = threads
             .filter {
                 $0.projectID == project.id && Self.isMainWorkspaceChat($0)
-                    && ($0.id != savedID || $0.lastStatus == .interrupted)
+                    && $0.id != savedID
+                    && ($0.worktreePath == nil || isWorkspaceAccessible($0, in: project))
             }
-            .max { lhs, rhs in
-                let lhsInterrupted = lhs.lastStatus == .interrupted
-                let rhsInterrupted = rhs.lastStatus == .interrupted
-                if lhsInterrupted != rhsInterrupted { return !lhsInterrupted }
-                return lhs.updatedAt < rhs.updatedAt
-            }
-        if latest?.lastStatus == .interrupted {
-            activeThreadID = latest?.id
-        } else {
-            activeThreadID = restoredProjectThreadID(savedID, in: project) ?? latest?.id
-        }
+            .max { $0.updatedAt < $1.updatedAt }
+        activeThreadID = latest?.id
     }
 
     @discardableResult
@@ -1518,6 +1530,9 @@ final class AppModel {
         guard !hasGraphLanding(in: [id] + helpers(of: id).map(\.id)) else { return }
         // The helpers under a thread go with it, and come back with it.
         for helper in helpers(of: id) { archive(helper.id) }
+        if let thread = thread(id), settings.lastThreadID(in: thread.projectID) == id {
+            settings.forgetProjectThread(in: thread.projectID)
+        }
         if selectedThreadID == id { selectNeighbor(of: id) }
         existingRuntime(for: id)?.stopSession()
         // The thread leaves the list, so its web views stop and its tabs are dropped: the
@@ -1700,6 +1715,9 @@ final class AppModel {
         guard !hasGraphLanding(in: [id] + children(of: id).map(\.id)) else { return }
         // A helper still in its panel goes with the thread it belongs to.
         for helper in children(of: id) { delete(helper.id) }
+        if settings.lastThreadID(in: thread.projectID) == id {
+            settings.forgetProjectThread(in: thread.projectID)
+        }
         if selectedThreadID == id { selectNeighbor(of: id) }
         // A head deleted mid-job reports to its lead as stopped, so the batch it was in
         // settles and the lead's waiting heads and merge go on rather than waiting for it.
@@ -1777,6 +1795,12 @@ final class AppModel {
         // A head deleted mid-job reports to its lead as stopped, as a single delete does.
         for head in removed where head.hydra?.isFinished == false {
             finishHydraHead(head.id, status: .interrupted, summary: nil)
+        }
+        for projectID in Set(removed.map(\.projectID)) {
+            if let savedID = settings.lastThreadID(in: projectID),
+               removed.contains(where: { $0.id == savedID }) {
+                settings.forgetProjectThread(in: projectID)
+            }
         }
         if let selectedThreadID, removed.contains(where: { $0.id == selectedThreadID }) {
             self.selectedThreadID = nil

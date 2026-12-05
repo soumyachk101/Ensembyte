@@ -227,6 +227,7 @@ private struct ArtifactPDFPreview: View {
     @State private var pageNumber = 1
     @State private var page: ArtifactPreviewLoader.PDFPage?
     @State private var unavailable = false
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         VStack(spacing: 10) {
@@ -241,8 +242,9 @@ private struct ArtifactPDFPreview: View {
                                 pageNumber = target
                             }
                         }
+                        .keyboardShortcut(.leftArrow, modifiers: [])
                         .accessibilityHint("Shows the previous PDF page")
-                        .disabled(pageNumber == 1 || page.number != pageNumber)
+                        .disabled(pageNumber == 1)
                         Text("Page \(page.number) of \(page.count)")
                             .accessibilityLabel("PDF page \(page.number) of \(page.count)")
                         Button("Next page") {
@@ -250,8 +252,9 @@ private struct ArtifactPDFPreview: View {
                                 pageNumber = target
                             }
                         }
+                        .keyboardShortcut(.rightArrow, modifiers: [])
                         .accessibilityHint("Shows the next PDF page")
-                        .disabled(pageNumber == page.count || page.number != pageNumber)
+                        .disabled(pageNumber == page.count)
                     }
                 }
             } else if unavailable {
@@ -261,8 +264,10 @@ private struct ArtifactPDFPreview: View {
             }
         }
         .focusable()
+        .focused($isFocused)
+        .onAppear { isFocused = true }
         .onKeyPress(.leftArrow) {
-            guard let page, page.number == pageNumber,
+            guard let page,
                   let target = ArtifactPDFNavigation.nextPage(from: pageNumber, pageCount: page.count, delta: -1) else {
                 return .ignored
             }
@@ -270,7 +275,7 @@ private struct ArtifactPDFPreview: View {
             return .handled
         }
         .onKeyPress(.rightArrow) {
-            guard let page, page.number == pageNumber,
+            guard let page,
                   let target = ArtifactPDFNavigation.nextPage(from: pageNumber, pageCount: page.count, delta: 1) else {
                 return .ignored
             }

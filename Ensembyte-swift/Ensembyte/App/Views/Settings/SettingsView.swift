@@ -572,6 +572,7 @@ private struct AppZoomCard: View {
     @Binding var percent: Int
 
     private var current: Int { AppZoom.normalized(percent) }
+    private var hidesReset: Bool { SettingsAccessibility.hidesZoomReset(percent: current) }
 
     var body: some View {
         ChromeCard {
@@ -619,14 +620,27 @@ private struct AppZoomCard: View {
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .disabled(current == 100)
-                    .opacity(current == 100 ? 0 : 1)
+                    .disabled(hidesReset)
+                    .opacity(hidesReset ? 0 : 1)
+                    .accessibilityHidden(hidesReset)
                     .help("Back to the stock size")
                     .accessibilityLabel("Reset zoom to 100%")
                 }
                 .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: current)
             }
         }
+    }
+}
+
+nonisolated enum SettingsAccessibility {
+    static let backdropOpacityLabel = "Window opacity"
+
+    static func backdropOpacityValue(_ opacity: Double) -> String {
+        "\(Int((max(0, min(1, opacity)) * 100).rounded()))%"
+    }
+
+    static func hidesZoomReset(percent: Int) -> Bool {
+        AppZoom.normalized(percent) == 100
     }
 }
 
@@ -647,8 +661,8 @@ private struct BackdropOpacitySlider: View {
             Slider(value: $value, in: 0...1)
                 .controlSize(.small)
                 .frame(width: 140)
-                .accessibilityLabel("Window transparency")
-                .accessibilityValue("\(Int((value * 100).rounded()))%")
+                .accessibilityLabel(SettingsAccessibility.backdropOpacityLabel)
+                .accessibilityValue(SettingsAccessibility.backdropOpacityValue(value))
             Image(systemName: "circle.fill")
                 .font(.system(.subheadline))
                 .foregroundStyle(Chrome.secondaryText)

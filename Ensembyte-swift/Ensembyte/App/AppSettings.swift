@@ -937,7 +937,11 @@ final class AppSettings {
         if let data = defaults.data(forKey: Key.projectThreadSelections),
            data.count <= Self.projectThreadSelectionBytes,
            let selections = try? JSONDecoder().decode([ProjectThreadSelection].self, from: data) {
-            projectThreadSelections = Array(selections.prefix(Self.projectThreadSelectionLimit))
+            var seenProjects: Set<UUID> = []
+            projectThreadSelections = Array(
+                selections.filter { seenProjects.insert($0.projectID).inserted }
+                    .prefix(Self.projectThreadSelectionLimit)
+            )
         }
         projectsEnabled = defaults.object(forKey: Key.projectsEnabled) as? Bool ?? true
         projectActivationOverrides = Self.load([String: Bool].self, forKey: Key.projectActivationOverrides, defaults: defaults) ?? [:]

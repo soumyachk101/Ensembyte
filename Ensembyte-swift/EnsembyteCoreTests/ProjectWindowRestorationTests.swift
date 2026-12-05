@@ -75,6 +75,7 @@ final class ProjectWindowRestorationTests: XCTestCase {
                 model.navigateToWorkspaceProject(second.id)
                 model.navigateToWorkspaceProject(first.id)
                 XCTAssertEqual(model.selectedThreadID, sidebarFirst.id, "Saved ID \(invalidID)")
+                XCTAssertNil(model.settings.lastThreadID(in: first.id), "Stale saved ID \(invalidID) should be pruned")
 
                 model.selectedThreadID = nil
                 model.openThreadOnLaunch()
@@ -178,6 +179,158 @@ final class ProjectWindowRestorationTests: XCTestCase {
         XCTAssertEqual(reopened.lastThreadID(in: projects[0]), replacement)
         XCTAssertNil(reopened.lastThreadID(in: projects[1]))
         XCTAssertEqual(reopened.lastThreadID(in: projects[128]), chat)
+    }
+
+    func testLaunchSkipsInterruptedThreadWithUnavailableWorktree() async throws {
+        try await withProjects { model, _, first, _ in
+            let fallback = addThread(to: first, in: model, timestamp: 10)
+            let saved = addThread(to: first, in: model, timestamp: 20)
+            let missing = URL(fileURLWithPath: first.path).appending(path: "missing-interrupted").path
+            addThread(to: first, in: model, timestamp: 50) {
+                $0.lastStatus = .interrupted
+                $0.worktreePath = missing
+            }
+
+            model.selectedThreadID = saved.id
+            model.selectedThreadID = nil
+            model.openThreadOnLaunch()
+            XCTAssertEqual(model.selectedThreadID, saved.id)
+
+            model.updateThread(saved.id) { $0.worktreePath = missing }
+            model.selectedThreadID = nil
+            model.openThreadOnLaunch()
+            XCTAssertEqual(model.selectedThreadID, fallback.id)
+        }
+    }
+
+    func testDeletingOrArchivingSavedChatClearsProjectSelection() async throws {
+        try await withProjects { model, defaults, first, second in
+            let firstChat = addThread(to: first, in: model, timestamp: 10)
+            let firstFallback = addThread(to: first, in: model, timestamp: 20)
+            let secondChat = addThread(to: second, in: model, timestamp: 30)
+
+            model.selectedThreadID = firstChat.id
+            model.delete(firstChat.id)
+            XCTAssertNil(model.settings.lastThreadID(in: first.id))
+            XCTAssertNotEqual(model.selectedThreadID, firstChat.id)
+            XCTAssertNotNil(model.selectedThreadID)
+
+            model.selectedThreadID = secondChat.id
+            model.archive(secondChat.id)
+            XCTAssertNil(model.settings.lastThreadID(in: second.id))
+            model.navigateToWorkspaceProject(first.id)
+            XCTAssertEqual(model.selectedThreadID, firstFallback.id)
+
+            let reopened = AppSettings(defaults: defaults)
+            XCTAssertNil(reopened.lastThreadID(in: first.id))
+            XCTAssertNil(reopened.lastThreadID(in: second.id))
+        }
+    }
+
+    func testDefaultsDeduplicateCorruptedProjectEntriesOnLoad() throws {
+        let suite = "ProjectWindowRestorationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let projectA = UUID()
+        let firstSelection = UUID()
+        let duplicateSelection = UUID()
+        var entries: [[String: String]] = [["projectID": projectA.uuidString, "threadID": firstSelection.uuidString]]
+        for _ in 0..<130 {
+            entries.append(["projectID": projectA.uuidString, "threadID": duplicateSelection.uuidString])
+        }
+        let projectB = UUID()
+        let survivingB = UUID()
+        entries.append(["projectID": projectB.uuidString, "threadID": survivingB.uuidString])
+        defaults.set(try JSONSerialization.data(withJSONObject: entries), forKey: "projectThreadSelections")
+
+        let settings = AppSettings(defaults: defaults)
+        XCTAssertEqual(settings.lastThreadID(in: projectA), firstSelection)
+        XCTAssertEqual(settings.lastThreadID(in: projectB), survivingB)
+    }
+
+    func testSettingsAccessibilityLabelsAndZoomResetHiding() {
+        XCTAssertEqual(SettingsAccessibility.backdropOpacityLabel, "Window opacity")
+        XCTAssertEqual(SettingsAccessibility.backdropOpacityValue(0.0), "0%")
+        XCTAssertEqual(SettingsAccessibility.backdropOpacityValue(0.65), "65%")
+        XCTAssertEqual(SettingsAccessibility.backdropOpacityValue(1.5), "100%")
+        XCTAssertTrue(SettingsAccessibility.hidesZoomReset(percent: 100))
+        XCTAssertFalse(SettingsAccessibility.hidesZoomReset(percent: 110))
+    }
+
+    func testHighConcurrencyProjectSwitchingAndPersistenceStaysBoundedAndIsolated() async throws {
+        let suite = "ProjectWindowRestorationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let model = AppModel(settings: AppSettings(defaults: defaults))
+        let loaded = await model.loadLocalLibrary()
+        XCTAssertTrue(loaded)
+
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+
+        var projects: [Project] = []
+        var projectChats: [UUID: [ChatThread]] = [:]
+        for index in 0..<180 {
+            let folder = workspace.directory.appending(path: "project-\(index)", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let project = model.addProject(at: folder)
+            projects.append(project)
+            let older = addThread(to: project, in: model, timestamp: TimeInterval(index * 2))
+            let newer = addThread(to: project, in: model, timestamp: TimeInterval(index * 2 + 1))
+            projectChats[project.id] = [older, newer]
+        }
+
+        let firstProjectID = projects[0].id
+        let readerTask = Self.startConcurrentDefaultsReaders(suiteName: suite, firstProjectID: firstProjectID)
+        for step in 0..<600 {
+            let project = projects[step % projects.count]
+            let chats = try XCTUnwrap(projectChats[project.id])
+            model.selectedThreadID = chats[step % 2].id
+            let neighbor = projects[(step + 1) % projects.count]
+            model.navigateToWorkspaceProject(neighbor.id)
+            if step % 15 == 0 {
+                model.navigateToWorkspaceProject(project.id)
+                XCTAssertEqual(model.selectedThreadID, chats[step % 2].id)
+            }
+            if step % 100 == 0 {
+                await Task.yield()
+            }
+        }
+        try await readerTask.value
+
+        let encoded = try XCTUnwrap(defaults.data(forKey: "projectThreadSelections"))
+        let decoded = try JSONSerialization.jsonObject(with: encoded) as? [[String: String]]
+        XCTAssertLessThanOrEqual(decoded?.count ?? 0, 128)
+        XCTAssertLessThanOrEqual(encoded.count, 32 * 1_024)
+        XCTAssertTrue(model.liveRuntimes.isEmpty)
+    }
+
+    nonisolated private static func startConcurrentDefaultsReaders(
+        suiteName: String,
+        firstProjectID: UUID
+    ) -> Task<Void, any Error> {
+        Task.detached {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for _ in 0..<8 {
+                    group.addTask {
+                        let readerDefaults = UserDefaults(suiteName: suiteName)
+                        for _ in 0..<150 {
+                            if let raw = readerDefaults?.data(forKey: "projectThreadSelections") {
+                                XCTAssertLessThanOrEqual(raw.count, 32 * 1_024)
+                            }
+                            _ = await MainActor.run {
+                                guard let reopened = UserDefaults(suiteName: suiteName) else { return nil as UUID? }
+                                return AppSettings(defaults: reopened).lastThreadID(in: firstProjectID)
+                            }
+                            try await Task.sleep(for: .microseconds(100))
+                        }
+                    }
+                }
+                try await group.waitForAll()
+            }
+        }
     }
 
     private func withProjects(
