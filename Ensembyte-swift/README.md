@@ -1,7 +1,7 @@
 # Ensembyte for macOS
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Swift](https://img.shields.io/badge/Swift-6.0-orange.svg?logo=swift)](project.yml)
+[![Swift](https://img.shields.io/badge/Swift-6.0-orange.svg?logo=swift)](Ensembyte.xcodeproj/project.pbxproj)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(macOS%2026%2B)-black.svg?logo=apple)]()
 [![Releases](https://img.shields.io/badge/DMG-Ensembyte-blue)](https://github.com/soumyachk101/Ensembyte/releases)
 
@@ -33,6 +33,14 @@ It connects directly to local coding agent CLIs (Claude Code, Codex, Cursor, Gro
 Open the command palette and select **Search Content** to search saved conversation text and workspace-relative Markdown and text artifacts recorded in those conversations. Filter by project, navigate results with the arrow keys, and press Return to open the conversation or artifact.
 
 Search uses a private, rebuildable SQLite cache. It indexes completed assistant prose and eligible user messages after credential redaction. It checks live workspace membership and artifact revisions before opening results. Known credential patterns, hidden files, and sensitive artifact paths are excluded. Search applies limits to large transcripts, artifacts, and result pages. The **Search Index** menu can delete or rebuild the cache while preserving the source files and transcripts.
+
+## Local language servers
+
+In the IDE, choose **Configure Language Server**. Select a trusted local executable, review its exact arguments, and save approval for the current project and workspace. Choose **Start** each time you want to use it. Ensembyte leaves installation and updates to you and stops the session when you close the IDE or switch workspaces. Stop or revoke the executable from the same pane.
+
+The client uses stdio LSP with UTF-16 positions. Known file extensions map to their LSP language identifiers, including Swift, TypeScript, JavaScript, Python, and JSON. The capabilities advertised by your selected server determine which editor actions appear. Built-in syntax highlighting and line navigation remain available without a server.
+
+The editor accepts diagnostics with a matching document version. Definitions open only authorized workspace files. Completion shows a preview before inserting a single supported edit into the current buffer through normal undo. Additional or workspace edits remain preview-only. Snippets and server-initiated workspace changes are unsupported. The approved executable runs with your macOS user privileges and a restricted environment. Ensembyte limits protocol traffic, document size, and request duration.
 
 ## Installation
 
@@ -334,17 +342,21 @@ contains the individual samples and counts.
 
 ## Packaging the macOS DMG
 
-From the Swift worktree, build and package the arm64 macOS app.
+Build the arm64 Release app using [native verification](#native-tests-and-ci).
+Set `release_root` to that build's derived-data directory and `release_version`
+to the candidate's marketing version. Package a copy because the packager
+attempts ad-hoc signing on its input.
 
 ```sh
-xcodebuild -project Ensembyte.xcodeproj -scheme Ensembyte -configuration Release \
-  -destination 'platform=macOS,arch=arm64' -derivedDataPath build.noindex/release \
-  CODE_SIGNING_ALLOWED=NO build
-scripts/package_dmg.sh --app build.noindex/release/Build/Products/Release/Ensembyte.app \
-  --output build.noindex/Ensembyte.dmg
+mkdir "$release_root/stage"
+ditto "$release_root/Build/Products/Release/Ensembyte.app" "$release_root/stage/Ensembyte.app"
+scripts/package_dmg.sh --app "$release_root/stage/Ensembyte.app" \
+  --output "$release_root/Ensembyte-$release_version-arm64.dmg"
 ```
 
-Use the [release workflow](../AGENTS.md#releases) for publication.
+Follow the [exact-SHA release checklist](RELEASE_CHECKLIST.md) to verify the
+local DMG and its Ed25519 sidecars. See the [release signing policy](SECURITY.md#swift-release-signing)
+for publication prerequisites.
 
 ## Contributing
 

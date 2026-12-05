@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider sessions, lifecycle gates, DiskWriter, and workspace services.
- * [OUTPUT]: Binds provider sessions, checkpoints interruption evidence, delegates pacing and approval policy, and supplies exact timeline list versions.
+ * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, and scopes Mission Control actions to the displayed goal.
  * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -496,6 +496,13 @@ final class ThreadRuntime {
         guard focus != diffFocusEdits else { return }
         diffFocusEdits = focus
         diffFocusRevision += 1
+    }
+
+    func showThreadDiff() {
+        clearDiffFocus()
+        diffAnchor = nil
+        if diffSelection != nil { diffSelection = nil }
+        if !isDiffVisible { isDiffVisible = true }
     }
 
     /// The changes tab, the toolbar button, ⌘D and the palette: they show the whole
@@ -4481,14 +4488,17 @@ final class ThreadRuntime {
         hydraGraphs.first(where: { $0.id == batchID })?.graph.attempt(for: headID)
     }
 
-    func pauseHydraGoal() async -> Bool {
+    func pauseHydraGoal(expectedGoalID: UUID? = nil) async -> Bool {
+        if expectedGoalID == nil { hydraPublicationLaunchGate?.revoke() }
+        guard await loadHydraGoal(), let goalID = persistedHydraGoal?.id,
+              expectedGoalID == nil || expectedGoalID == goalID else { return false }
         hydraPublicationLaunchGate?.revoke()
-        guard await loadHydraGoal(), let goalID = persistedHydraGoal?.id else { return false }
         return await hydraGoalJournal.update(goalID: goalID) { $0.pause() }
     }
 
-    func resumeHydraGoal() async -> Bool {
+    func resumeHydraGoal(expectedGoalID: UUID? = nil) async -> Bool {
         guard await loadHydraGoal(), let goalID = persistedHydraGoal?.id,
+              expectedGoalID == nil || expectedGoalID == goalID,
               let app, let lead = thread, !lead.isArchived, app.settings.hydraIsolateHeads,
               app.hydraLaunch(for: lead)?.solo == false else { return false }
         guard await hydraGoalJournal.update(goalID: goalID, { $0.resume() }),
@@ -4499,9 +4509,11 @@ final class ThreadRuntime {
         return true
     }
 
-    func cancelHydraGoal() async -> Bool {
+    func cancelHydraGoal(expectedGoalID: UUID? = nil) async -> Bool {
+        if expectedGoalID == nil { hydraPublicationLaunchGate?.revoke() }
+        guard await loadHydraGoal(), let goalID = persistedHydraGoal?.id,
+              expectedGoalID == nil || expectedGoalID == goalID else { return false }
         hydraPublicationLaunchGate?.revoke()
-        guard await loadHydraGoal(), let goalID = persistedHydraGoal?.id else { return false }
         let stopped = hydraGraphStopRequested
         hydraGraphStopRequested = true
         guard await hydraGoalJournal.update(goalID: goalID, { $0.cancel(at: .now) }) else {
@@ -4515,8 +4527,9 @@ final class ThreadRuntime {
         return true
     }
 
-    func retryHydraGoalTask(_ taskID: String) async -> Bool {
+    func retryHydraGoalTask(_ taskID: String, expectedGoalID: UUID? = nil) async -> Bool {
         guard await loadHydraGoal(), let goalID = persistedHydraGoal?.id,
+              expectedGoalID == nil || expectedGoalID == goalID,
               hydraGraphs.allSatisfy({ $0.graph.activeHeadIDs.isEmpty }),
               hydraGraphDispatchOwnership.claim(.rebuild) else { return false }
         defer {

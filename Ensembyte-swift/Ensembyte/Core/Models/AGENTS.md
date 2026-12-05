@@ -10,7 +10,7 @@
 - HydraCandidateVerification.swift binds locally approved commands and observed results to the exact candidate, target, and project.
 - HydraCookbook.swift defines provider and model recipes for Hydra pairs.
 - HydraDelegationStream.swift decodes legacy delegation entries as they arrive.
-- HydraGoalCheckpoint.swift records owned operations and exact verification evidence. Recovery retains a publication fence when a recorded request conflicts with the launch flag.
+- HydraGoalCheckpoint.swift records owned operations and exact verification evidence and identifies the prerequisite that blocks a task. Recovery retains a publication fence when a recorded request conflicts with the launch flag.
 - HydraTaskScheduler.swift validates dependencies and reserves capacity for live attempts.
 - IDECodeAnalysis.swift reuses line lexer state and emits UTF-16 syntax and outline ranges for a bounded native editor buffer.
 - Library.swift defines persistent projects and threads. Legacy thread records can supply interruption evidence for older turns.

@@ -19,6 +19,10 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - IDEConflictOverwriteTests.swift checks byte-for-byte backups, review revisions, and editor state after an approved overwrite.
 - IDEHunkReviewTests.swift checks exact hunk decisions, stale revisions, workspace boundaries, and unrelated edits.
 - IDESaveAsTests.swift checks exclusive file creation, source preservation, and workspace boundaries.
+- IDELanguageServerConfigurationTests.swift verifies approval scope, exact arguments, and replaced executable identities.
+- IDELanguageServerToolsTests.swift verifies UTF-16 editor ranges, stale replies, and explicit completion through AppKit undo.
+- IDELanguageServerWorkspaceTests.swift checks approved startup, file-scoped diagnostics, and retirement when the workspace changes.
+- LanguageServerSessionTests.swift verifies LSP admission, UTF-16 synchronization, cancellation, and scoped previews with a synthetic transport.
 - IDEWorkspaceTabsTests.swift verifies workspace-specific tab restoration and draft preservation after closing a tab.
 - IDEWorkspaceNavigationTests.swift verifies split and draft recovery, keyboard selection, and bounded scoped file search.
 - TerminalLifecycleTests.swift verifies reconnect ownership, workspace replacement, and scrollback limits with a recording launcher.
@@ -28,6 +32,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - HydraVerificationSettingsTests.swift checks that project-scoped verification requires approval and supports persistent revocation.
 - HydraGoalEffectsTests.swift checks restart worktree preservation, project-scoped recovery fences, and exact forge publication evidence.
 - HydraGoalInterruptionIntegrationTests.swift checks restart recovery across local effects. Startup fixtures cover orphaned journals, competing ownership, missing worktrees, and preserved edits and drafts.
+- HydraMissionControlTests.swift checks dependency status at the task limit, restart recovery, cancellation, bounded journal paging, and orphan action fences for checkpoint revisions and lead ownership and checks shortcut precedence for saved bindings.
 - HydraProcessRestartTests.swift forces interruption in isolated Debug app children and checks durable restart reconciliation across dispatch, dirty worktree, and publication boundaries. The opt-in benchmark times each boundary to a validated child receipt and measures integrated library, conversation, provider, and editor recovery.
 - HydraPublicationVerificationIntegrationTests.swift checks that publication denies target movement and concurrent edits to candidate paths.
 - HydraGoalCheckpointTests.swift tests durable task ownership, bounded retries, restart recovery, and publication evidence with a conflicting launch flag.

@@ -144,6 +144,7 @@ final class AppModel {
     var sidebarRevealThreadID: UUID?
 
     var isCommandPalettePresented = false
+    var isHydraMissionControlPresented = false
     var alert: AppAlert?
     /// The notice floating over the window, if any (see `showToast`).
     var toast: AppToast?

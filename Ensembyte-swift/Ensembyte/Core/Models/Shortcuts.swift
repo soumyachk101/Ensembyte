@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses physical key positions and user shortcut preferences.
+ * [OUTPUT]: Defines named app commands and their editable default key chords.
+ * [POS]: Shares menu shortcut identities with settings and command navigation.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
@@ -124,6 +130,7 @@ enum AppShortcut: String, CaseIterable, Identifiable {
     case toggleTerminal
     case toggleChanges
     case toggleHydraPanel
+    case openHydraMissionControl
     case toggleActivityView
     case showMainWindow
     case openSettings
@@ -169,7 +176,7 @@ enum AppShortcut: String, CaseIterable, Identifiable {
         switch self {
         case .newThread, .newWorktreeThread, .addProject, .stopTurn, .queueChat, .togglePlanMode, .previousThread, .nextThread, .runScript, .finishThread, .archiveThread, .settleThread:
             .threads
-        case .commandPalette, .toggleSidebar, .toggleTerminal, .toggleChanges, .toggleHydraPanel, .toggleActivityView, .showMainWindow, .openSettings:
+        case .commandPalette, .toggleSidebar, .toggleTerminal, .toggleChanges, .toggleHydraPanel, .openHydraMissionControl, .toggleActivityView, .showMainWindow, .openSettings:
             .window
         case .browserToggle, .browserFocusAddress, .browserNewTab, .browserCloseTab, .browserBack, .browserForward, .browserReload:
             .browser
@@ -195,6 +202,7 @@ enum AppShortcut: String, CaseIterable, Identifiable {
         case .toggleTerminal: "Toggle terminal"
         case .toggleChanges: "Toggle changes"
         case .toggleHydraPanel: "Toggle Hydra panel"
+        case .openHydraMissionControl: "Hydra Mission Control"
         case .toggleActivityView: "Activity view"
         case .showMainWindow: "Show Ensembyte"
         case .openSettings: "Settings"
@@ -227,6 +235,7 @@ enum AppShortcut: String, CaseIterable, Identifiable {
         case .toggleTerminal: "Shows or hides the thread's terminal."
         case .toggleChanges: "Shows or hides the changes panel."
         case .toggleHydraPanel: "Shows or hides the Hydra agent panel."
+        case .openHydraMissionControl: "Opens the saved Hydra goals and their task controls."
         case .toggleActivityView: "Lists every thread by when it was last active."
         case .showMainWindow: "Brings the main window to the front."
         case .openSettings: "Opens Settings, or goes back to your threads."
@@ -259,6 +268,7 @@ enum AppShortcut: String, CaseIterable, Identifiable {
         case .toggleTerminal: KeyChord(keyCode: 38, modifiers: .command)
         case .toggleChanges: KeyChord(keyCode: 2, modifiers: .command)
         case .toggleHydraPanel: KeyChord(keyCode: 34, modifiers: .command)
+        case .openHydraMissionControl: KeyChord(keyCode: 16, modifiers: [.command, .shift])
         case .toggleActivityView: KeyChord(keyCode: 32, modifiers: [.option, .command])
         case .showMainWindow: KeyChord(keyCode: 29, modifiers: .command)
         case .openSettings: KeyChord(keyCode: 43, modifiers: .command)
@@ -313,7 +323,12 @@ final class ShortcutStore {
 
     func chord(for shortcut: AppShortcut) -> KeyChord? {
         if let override = overrides[shortcut.rawValue] { return override.chord }
-        return shortcut.defaultChord
+        guard let defaultChord = shortcut.defaultChord else { return nil }
+        // A saved binding can predate the addition of a command with the same default.
+        let alreadyAssigned = overrides.contains { name, override in
+            override.chord == defaultChord && AppShortcut(rawValue: name) != nil
+        }
+        return alreadyAssigned ? nil : defaultChord
     }
 
     func keyboardShortcut(for shortcut: AppShortcut) -> KeyboardShortcut? {

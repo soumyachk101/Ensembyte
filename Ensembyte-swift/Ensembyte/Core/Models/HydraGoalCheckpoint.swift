@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses validated Hydra task specifications, resource limits, and trusted lifecycle events.
- * [OUTPUT]: Provides versioned goal checkpoints, exact verification evidence, and restart decisions that retain ambiguous operations.
+ * [OUTPUT]: Provides versioned goal checkpoints, exact verification evidence, blocked prerequisites, and restart decisions that retain ambiguous operations.
  * [POS]: Defines durable state for the lead. Services store it and App owns external effects.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -300,7 +300,7 @@ struct HydraGoalCheckpoint: Codable, Equatable, Sendable {
         !requiresRecovery && tasks.allSatisfy { task in
             switch task.state {
             case .finished: !task.canRetry || isCancelled
-            case .pending: isBlocked(task.id)
+            case .pending: blockingPrerequisite(of: task.id) != nil
             case .active, .recoveryRequired: false
             }
         } && publications.allSatisfy {
@@ -592,21 +592,21 @@ struct HydraGoalCheckpoint: Codable, Equatable, Sendable {
         }
     }
 
-    private func isBlocked(_ taskID: String) -> Bool {
-        guard let index = taskIndex(taskID) else { return true }
+    func blockingPrerequisite(of taskID: String) -> String? {
+        guard let index = taskIndex(taskID) else { return nil }
         var pending = tasks[index].specification.dependencies
         var visited: Set<String> = []
         while let id = pending.popLast() {
             guard visited.insert(id).inserted else { continue }
-            guard let prerequisite = taskIndex(id) else { return true }
+            guard let prerequisite = taskIndex(id) else { return id }
             let task = tasks[prerequisite]
             if case .finished = task.state {
-                if !hasSucceeded(task) && !task.canRetry { return true }
+                if !hasSucceeded(task) && !task.canRetry { return id }
             } else {
                 pending.append(contentsOf: task.specification.dependencies)
             }
         }
-        return false
+        return nil
     }
 
     private func taskIndex(_ id: String) -> Int? {
