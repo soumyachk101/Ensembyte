@@ -142,6 +142,7 @@ final class AppSettings {
         static let workspaceMode = "defaultWorkspaceMode"
         static let notify = "notifyWhenFinished"
         static let chime = "chimeWhenFinished"
+        static let menuBarSessionStatus = "showsMenuBarSessionStatus"
         static let confirmDelete = "confirmBeforeDeleting"
         static let autoContinueAfterLimit = "autoContinueAfterLimit"
         static let threadFinishAction = "threadFinishAction"
@@ -240,6 +241,10 @@ final class AppSettings {
     /// A soft chime plays when a turn finishes, whether or not the thread is in view.
     var chimeWhenFinished: Bool {
         didSet { defaults.set(chimeWhenFinished, forKey: Key.chime) }
+    }
+
+    var showsMenuBarSessionStatus: Bool {
+        didSet { defaults.set(showsMenuBarSessionStatus, forKey: Key.menuBarSessionStatus) }
     }
 
     var confirmBeforeDeleting: Bool {
@@ -867,6 +872,7 @@ final class AppSettings {
         defaultWorkspaceMode = WorkspaceMode(rawValue: defaults.string(forKey: Key.workspaceMode) ?? "") ?? .local
         notifyWhenFinished = defaults.object(forKey: Key.notify) as? Bool ?? true
         chimeWhenFinished = defaults.object(forKey: Key.chime) as? Bool ?? true
+        showsMenuBarSessionStatus = defaults.object(forKey: Key.menuBarSessionStatus) as? Bool ?? false
         confirmBeforeDeleting = defaults.object(forKey: Key.confirmDelete) as? Bool ?? true
         autoContinueAfterLimit = defaults.object(forKey: Key.autoContinueAfterLimit) as? Bool ?? false
         threadFinishAction = ThreadFinishAction(rawValue: defaults.string(forKey: Key.threadFinishAction) ?? "") ?? .settle
