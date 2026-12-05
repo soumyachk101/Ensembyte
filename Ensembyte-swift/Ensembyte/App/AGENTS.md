@@ -26,6 +26,7 @@
 - Views/RootView.swift hosts the selected chat and retires hidden chat columns after runtime eviction.
 - Views/Chat/HydraMissionControlView.swift routes live goal controls through the lead runtime, scopes orphan recovery to AppModel, and sets the sheet’s first keyboard focus.
 - Views/Chat/HydraMissionControlSnapshot.swift projects dependencies and matches displayed checkpoints against current orphan recovery.
+- Views/Chat/ArtifactFilePreview.swift checks the owning thread's workspace and renders bounded text, raster images, and PDF pages from authorized bytes.
 - Views/ presents workspace features and their actions.
 - Views/Terminal/TerminalStore.swift owns shared in-memory shells and binds reconnect to the ended session and workspace.
 - Views/Terminal/TerminalPanel.swift hosts the shared terminal in chat and resolves the current directory for shell actions.

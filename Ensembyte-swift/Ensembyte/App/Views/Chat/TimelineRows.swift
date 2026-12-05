@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses timeline entries, run state, and the shared chat presentation components.
- * [OUTPUT]: Renders transcript rows, tool states, and account-bound continuation notices.
+ * [INPUT]: Uses timeline entries, run state, shared chat components, and the authorized artifact preview.
+ * [OUTPUT]: Renders transcript rows, tool states, account-bound continuation notices, and artifact cards.
  * [POS]: Supplies the row views used by the Swift chat timeline.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -2279,35 +2279,45 @@ struct PlanCard: View {
     }
 }
 
-/// One file, document or code output of the turn, as a badge the plan's badge twins:
-/// the glyph for what it is, its title, and the content one tap away. Code reads in
-/// the card's own code box, markdown in the markdown view, and a file artifact is the
-/// file itself: the preview the attachments show, its size, and the way to the file.
+/// Opens the turn's code, Markdown, or authorized file preview from a timeline badge.
 struct ArtifactCard: View {
     let artifact: Artifact
-    /// The entry the artifact landed under, when it has one: nothing reads it here yet,
-    /// it rides along for the menu the row's context carries.
-    var entry: TimelineEntry?
-    /// The thread's working directory, to resolve a relative path against.
-    var workingDirectory: String? = nil
+    let entry: TimelineEntry
+    let threadID: UUID
 
+    @Environment(AppModel.self) private var model: AppModel?
+
+    private struct PresentationID: Hashable {
+        let artifact: Artifact
+        let entry: ObjectIdentifier
+        let threadID: UUID
+        let workspace: String?
+    }
+
+    var body: some View {
+        let workspace = ArtifactFilePreview.workspace(for: threadID, in: model)
+        ArtifactBadge(artifact: artifact, entry: entry, threadID: threadID, workspace: workspace, model: model)
+            .id(PresentationID(artifact: artifact, entry: ObjectIdentifier(entry), threadID: threadID, workspace: workspace))
+    }
+}
+
+private struct ArtifactBadge: View {
+    let artifact: Artifact
+    let entry: TimelineEntry
+    let threadID: UUID
+    let workspace: String?
+    let model: AppModel?
+
+    @Environment(\.chatColumnIsShown) private var chatColumnIsShown
     @State private var isShowingArtifact = false
 
     private var content: String? { artifact.content }
-    /// A relative path, resolved against the working directory.
-    private var path: String {
-        if artifact.path.hasPrefix("/") { return artifact.path }
-        guard let workingDirectory, !artifact.path.hasPrefix("~/") else { return artifact.path }
-        return (workingDirectory as NSString).appendingPathComponent(artifact.path)
-    }
-    /// Whether the file is there, for the size caption and the open and reveal buttons.
-    private var fileExists: Bool { FileManager.default.fileExists(atPath: path) }
 
     var body: some View {
         ChatBadge(
             title: artifact.title,
             showsChevron: true,
-            isEnabled: true,
+            isEnabled: artifact.kind != .file || chatColumnIsShown,
             isPresented: $isShowingArtifact,
             glyph: {
                 Image(systemName: Self.glyph(for: artifact.kind))
@@ -2317,9 +2327,11 @@ struct ArtifactCard: View {
                 artifactDetail
             }
         )
+        .onChange(of: chatColumnIsShown) { _, isShown in
+            if !isShown, artifact.kind == .file { isShowingArtifact = false }
+        }
     }
 
-    /// The popover's body: the content, the size of the file, and its buttons.
     @ViewBuilder
     private var artifactDetail: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -2331,28 +2343,17 @@ struct ArtifactCard: View {
                     CopyButton(text: content)
                 }
             }
-            PopoverScroll(maxHeight: 420) {
-                artifactBody
-                    .padding(.horizontal, 16)
-            }
-            HStack(spacing: 8) {
-                if fileExists, let size = PreviewImages.fileSize(path) {
-                    Text(verbatim: size)
-                        .font(.chat(.caption))
-                        .foregroundStyle(Chrome.secondaryText)
-                }
-                if artifact.kind == .code, content != nil {
-                    CopyButton(text: content ?? "")
-                }
-                if fileExists {
-                    Button("Open") {
-                        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            if artifact.kind == .file {
+                ArtifactFilePreview(artifact: artifact, entry: entry, threadID: threadID, workspace: workspace, model: model)
+            } else {
+                PopoverScroll(maxHeight: 420) {
+                    if artifact.kind == .code {
+                        CodeBlock(language: nil, code: content ?? "")
+                            .padding(.horizontal, 16)
+                    } else {
+                        MarkdownView(text: content ?? "").equatable()
+                            .padding(.horizontal, 16)
                     }
-                    .buttonStyle(.glass)
-                    Button("Reveal") {
-                        Workspace.revealInFinder(path)
-                    }
-                    .buttonStyle(.glass)
                 }
             }
         }
@@ -2360,22 +2361,6 @@ struct ArtifactCard: View {
         .frame(width: 520)
     }
 
-    /// The content, as it is: code in the code box, markdown read as markdown, a file
-    /// as the preview its attachments show.
-    @ViewBuilder
-    private var artifactBody: some View {
-        switch artifact.kind {
-        case .code:
-            CodeBlock(language: nil, code: content ?? "")
-        case .markdown:
-            MarkdownView(text: content ?? "").equatable()
-        case .file:
-            AttachmentLargePreview(attachment: PreviewImages.attachment(for: path))
-        }
-    }
-
-    /// What the badge's glyph is: a file that is not code, and nothing else, gets
-    /// the code's chevron.
     private static func glyph(for kind: Artifact.Kind) -> String {
         switch kind {
         case .code: "chevron.left.forwardslash.chevron.right"
@@ -2979,7 +2964,7 @@ struct TurnFinishedBlock: View {
                                 NoticeRow(entry: entry)
                             case .artifact:
                                 if case .artifact(let artifact) = entry.item.content {
-                                    ArtifactCard(artifact: artifact, entry: entry, workingDirectory: workingDirectory)
+                                    ArtifactCard(artifact: artifact, entry: entry, threadID: runtime.threadID)
                                 }
                             case .user, .reasoning, .turnEnd:
                                 EmptyView()
@@ -3005,7 +2990,7 @@ struct TurnFinishedBlock: View {
                             PlanCard(entry: entry, runtime: runtime)
                         case .artifact:
                             if case .artifact(let artifact) = entry.item.content {
-                                ArtifactCard(artifact: artifact, entry: entry, workingDirectory: workingDirectory)
+                                ArtifactCard(artifact: artifact, entry: entry, threadID: runtime.threadID)
                             }
                         default:
                             NoticeRow(entry: entry)
