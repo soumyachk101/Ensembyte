@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses a marked Debug profile, the production window and timeline, and ScreenCaptureKit.
- * [OUTPUT]: Emits startup, displayed input, stream timing, and scroll-time timeline operation receipts.
+ * [OUTPUT]: Emits startup, displayed input, stream timing, timeline operations, and transcript retention.
  * [POS]: Drives only synthetic transcripts and local startup services in a disposable child process.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -30,12 +30,22 @@ final class InteractivePerformanceFixture {
         let visibleFrames: Int
         let idleCPUPercent: Double
         let idleResidentBytes: UInt64
+        let transcriptMemoryRetention: TranscriptMemoryRetention?
         let samples: [DisplayedBenchmarkCorrelation.Sample]
         let scrollFrameIntervals: [TimeInterval]
         let streamDeltasDuringScroll: [Int]
         let scrollStreamActivity: ScrollStreamActivity
         let scrollTimelineOperations: [String: OperationSamples]
         let scrollCapture: ScrollCapture?
+    }
+
+    struct TranscriptMemoryRetention: Codable {
+        let selectedMessages: Int
+        let inactiveMessagesBeforeRelease: Int
+        let didReleaseInactiveRuntime: Bool
+        let inactiveRuntimeStillAlive: Bool?
+        let residentBytesBeforeRelease: UInt64
+        let residentBytesAfterRelease: UInt64?
     }
 
     struct ScrollStreamActivity: Codable {
@@ -298,9 +308,11 @@ final class InteractivePerformanceFixture {
 
         guard localServiceReady else { throw Failure.localService }
         guard model.isLibraryLoaded, let selected = model.selectedThreadID else { throw Failure.invalidFixture }
-        let runtime = model.runtime(for: selected)
-        await runtime.ensureLoaded()
-        guard runtime.entries.count == profile.request.messageCount else { throw Failure.transcriptNotReady }
+        do {
+            let runtime = model.runtime(for: selected)
+            await runtime.ensureLoaded()
+            guard runtime.entries.count == profile.request.messageCount else { throw Failure.transcriptNotReady }
+        }
         let readyUptime = ProcessInfo.processInfo.systemUptime
         let readyAt = Self.now
         mark("Benchmark Ready", token: 0, at: readyAt)
@@ -323,15 +335,41 @@ final class InteractivePerformanceFixture {
         let samples = correlation.finished(reason: missingReason)
         let scrollFrames = samples.filter { $0.kind == .scroll }.compactMap(\.presentedAt).sorted()
         let intervals = zip(scrollFrames.dropFirst(), scrollFrames).map { later, earlier in later - earlier }
+        let retention = try await Self.measureTranscriptMemoryRetention(model: model)
         return Receipt(request: profile.request, processID: getpid(), windowNumber: correlation.window, readyAt: readyAt,
                        captureRequestedAt: captureRequestedAt, captureStartedAt: captureStartedAt,
                        captureFailure: captureFailure, deliveredFrames: counters?.delivered ?? 0,
                        completeFrames: counters?.complete ?? 0, timestampedFrames: counters?.timestamped ?? 0,
                        visibleFrames: visibleFrames, idleCPUPercent: idle.idleCPUPercent,
-                       idleResidentBytes: idle.idleResidentBytes, samples: samples,
+                       idleResidentBytes: idle.idleResidentBytes, transcriptMemoryRetention: retention, samples: samples,
                        scrollFrameIntervals: intervals, streamDeltasDuringScroll: streamDeltas,
                        scrollStreamActivity: scrollStreamActivity, scrollTimelineOperations: scrollTimelineOperations,
                        scrollCapture: scrollFrameProbe?.receipt)
+    }
+
+    static func measureTranscriptMemoryRetention(
+        model: AppModel, settle: Duration = .seconds(2)
+    ) async throws -> TranscriptMemoryRetention {
+        guard let selected = model.selectedThreadID,
+              let inactive = model.sidebarThreads.first(where: { $0.id != selected })?.id else {
+            throw Failure.invalidFixture
+        }
+        let selectedMessages = model.existingRuntime(for: selected)?.entries.count ?? 0
+        weak var inactiveRuntime = model.existingRuntime(for: inactive)
+        let inactiveMessages = inactiveRuntime?.entries.count ?? 0
+        let residentBytesBeforeRelease = try AppDelegate.benchmarkResidentBytes()
+        let released = inactiveMessages > 0 && model.releaseIdleRuntime(inactive)
+        var residentBytesAfterRelease: UInt64?
+        if released {
+            try await Task.sleep(for: settle)
+            residentBytesAfterRelease = try AppDelegate.benchmarkResidentBytes()
+        }
+        return TranscriptMemoryRetention(selectedMessages: selectedMessages,
+                                         inactiveMessagesBeforeRelease: inactiveMessages,
+                                         didReleaseInactiveRuntime: released,
+                                         inactiveRuntimeStillAlive: released ? inactiveRuntime != nil : nil,
+                                         residentBytesBeforeRelease: residentBytesBeforeRelease,
+                                         residentBytesAfterRelease: residentBytesAfterRelease)
     }
 
     private func measureSwitch() async throws {

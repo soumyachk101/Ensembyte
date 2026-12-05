@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """[INPUT]: Reads raw displayed-window XCTest attachments and native verification metadata.
-[OUTPUT]: Reports grouped latency distributions, frame coverage, and missing reasons.
+[OUTPUT]: Reports latency, frame coverage, and paired process RSS after inactive transcript release.
 [POS]: Summarizes actual compositor observations for repeatable, same-machine comparisons.
 [PROTOCOL]: Update this header on change, then check AGENTS.md
 """
@@ -115,6 +115,9 @@ def summarize_workload(group, workers):
             "frame_intervals_seconds": distribution(frame_intervals),
             "dropped": dropped,
         }
+    retention = [row["transcriptMemoryRetention"] for row in receipts if row.get("transcriptMemoryRetention") is not None]
+    if retention:
+        result["transcriptMemoryRetention"] = summarize_transcript_retention(retention)
     for kind in ("firstFrame", "threadSwitch", "scroll"):
         matches = [sample for sample in samples if sample["kind"] == kind]
         latencies = []
@@ -131,6 +134,34 @@ def summarize_workload(group, workers):
         result[kind] = {"requested": len(matches), "observed": len(latencies),
                         "missing_reasons": dict(sorted(reasons.items())), "latency_seconds": distribution(latencies)}
     return result
+
+
+def summarize_transcript_retention(receipts):
+    before, after = [], []
+    alive = 0
+    for row in receipts:
+        baseline = row.get("residentBytesBeforeRelease")
+        released = row.get("didReleaseInactiveRuntime")
+        settled = row.get("residentBytesAfterRelease")
+        still_alive = row.get("inactiveRuntimeStillAlive")
+        if type(baseline) is not int or baseline <= 0 or type(released) is not bool:
+            raise ValueError("invalid transcript retention receipt")
+        if not released:
+            if settled is not None or still_alive is not None:
+                raise ValueError("invalid transcript retention release state")
+            continue
+        if type(settled) is not int or settled <= 0 or type(still_alive) is not bool:
+            raise ValueError("invalid transcript retention release state")
+        before.append(baseline)
+        after.append(settled)
+        alive += still_alive
+    return {
+        "measured_launches": len(receipts),
+        "released_inactive_runtimes": len(before),
+        "released_runtimes_still_alive": alive,
+        "paired_rss_before_bytes": distribution(before),
+        "paired_rss_after_bytes": distribution(after),
+    }
 
 
 def main():

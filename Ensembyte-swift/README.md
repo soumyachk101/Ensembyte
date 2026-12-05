@@ -259,6 +259,11 @@ receives keyboard thread switches and scroll events. A timeline marker
 correlates each observed frame with the input that produced it. The
 receipts preserve missing-frame reasons and observed update intervals.
 After capture stops, a one-second sample records app-process CPU and RSS.
+The receipt also samples whole-process RSS immediately before releasing a
+hydrated inactive transcript and two seconds after a successful release.
+It records whether another owner still retains that runtime. Compare the paired
+samples and release counts together. Allocator retention and other app objects
+also affect process RSS.
 The fixture substitutes one local provider handshake for account-backed
 startup services. Its startup and idle timings describe that boundary.
 
