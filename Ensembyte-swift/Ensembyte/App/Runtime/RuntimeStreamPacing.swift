@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses prose size, scroll activity, and monotonic timestamps for active head streams.
- * [OUTPUT]: Provides the flush delay for a transcript and the shared delay for active heads.
+ * [OUTPUT]: Provides the flush delay for a transcript, the wait left when a flush wakes during scrolling, and the shared delay for active heads.
  * [POS]: Keeps pacing policy separate from ThreadRuntime's delivery, task ownership, and row mutation.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -15,6 +15,19 @@ nonisolated enum RuntimeStreamPacing {
         }
         // While the reader scrolls, software layout yields to the scroll.
         return scrolling ? max(paced, 160) : paced
+    }
+
+    /// How long a flush that just woke should wait before applying buffered text.
+    /// Idle wakes flush immediately: the task already slept for the idle delay.
+    /// A scroll wake waits only until the scroll interval (or a longer head budget)
+    /// has elapsed since the last flush, then flushes even if the reader is still scrolling.
+    static func remainingScrollWait(
+        elapsed: Duration, proseBytes: Int, scrolling: Bool, headDelayMilliseconds: Int = 0
+    ) -> Duration {
+        guard scrolling else { return .zero }
+        let interval = Duration.milliseconds(max(flushDelay(proseBytes: proseBytes, scrolling: true), headDelayMilliseconds, 0))
+        guard elapsed < interval else { return .zero }
+        return interval - elapsed
     }
 }
 
