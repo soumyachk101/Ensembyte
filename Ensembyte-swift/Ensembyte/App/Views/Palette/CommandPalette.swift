@@ -44,6 +44,7 @@ struct CommandPalette: View {
         var query: String
         var threads: [ChatThread]
         var projects: [Project]
+        var currentProjectID: UUID?
         var selectedThreadID: UUID?
         var finishActionTitle: String
         var libraryReady: Bool
@@ -157,6 +158,7 @@ struct CommandPalette: View {
         .onAppear { isFocused = true }
         .onChange(of: ResultsKey(
             query: query, threads: model.threads, projects: model.projects,
+            currentProjectID: model.currentProject?.id,
             selectedThreadID: model.selectedThreadID, finishActionTitle: model.finishActionTitle,
             libraryReady: libraryReady, reviewThreadIDs: reviewThreadIDs,
             hasInterruptedGoals: !model.orphanHydraRecoveries.isEmpty
@@ -221,22 +223,28 @@ struct CommandPalette: View {
         let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
         // Chords come from the shortcut store, so the column never shows a key the user
         // has remapped away, and shows nothing at all once a chord is cleared.
-        let canCreateThread = { model.isLibraryLoaded && !model.isTransferringWorkspace && model.currentProject != nil }
+        let currentProject = model.currentProject
+        let projectContext = currentProject?.id.uuidString ?? "unselected"
+        func currentCreationProject() -> Project? {
+            guard let currentProject else { return nil }
+            return model.workspaceNavigationProject(matching: currentProject, requireCurrent: true)
+        }
         let newThreadReason: String? = if !libraryReady {
             "Wait for the workspace library."
-        } else if model.currentProject == nil {
+        } else if currentProject == nil {
             "Add a project first."
         } else {
             nil
         }
         var actions = [
-            Item(id: "new-thread", title: "New thread", symbol: "square.and.pencil", shortcut: ShortcutStore.label(for: .newThread),
-                 disabledReason: newThreadReason, isCurrent: canCreateThread) {
-                model.newThread()
+            Item(id: "new-thread-\(projectContext)", title: "New thread", symbol: "square.and.pencil", shortcut: ShortcutStore.label(for: .newThread),
+                 disabledReason: newThreadReason, isCurrent: { currentCreationProject() != nil }) {
+                if let project = currentCreationProject() { model.newThread(in: project) }
             },
-            Item(id: "new-worktree", title: "New thread in worktree", symbol: "arrow.triangle.branch",
-                 shortcut: ShortcutStore.label(for: .newWorktreeThread), disabledReason: newThreadReason, isCurrent: canCreateThread) {
-                model.newThread(workspace: .worktree)
+            Item(id: "new-worktree-\(projectContext)", title: "New thread in worktree", symbol: "arrow.triangle.branch",
+                 shortcut: ShortcutStore.label(for: .newWorktreeThread), disabledReason: newThreadReason,
+                 isCurrent: { currentCreationProject() != nil }) {
+                if let project = currentCreationProject() { model.newThread(in: project, workspace: .worktree) }
             },
             Item(id: "add-project", title: "Add project", symbol: "folder.badge.plus", shortcut: ShortcutStore.label(for: .addProject)) {
                 model.chooseProjectFolder()
@@ -336,7 +344,7 @@ struct CommandPalette: View {
                     || "new thread in \($0.name)".lowercased().contains(needle)
             }
             .flatMap { project in
-                let available = { model.isLibraryLoaded && !model.isTransferringWorkspace && model.project(project.id) != nil }
+                let available = { model.workspaceNavigationProject(matching: project) != nil }
                 return [
                     Item(id: "project-\(project.id)", title: "Open \(project.name)", icon: project.icon,
                          symbol: "folder", isCurrent: available) {
@@ -345,7 +353,7 @@ struct CommandPalette: View {
                     },
                     Item(id: "new-project-thread-\(project.id)", title: "New thread in \(project.name)", icon: project.icon,
                          symbol: "square.and.pencil", isCurrent: available) {
-                        if let current = model.project(project.id) { model.newThread(in: current) }
+                        if let current = model.workspaceNavigationProject(matching: project) { model.newThread(in: current) }
                     },
                 ]
             }

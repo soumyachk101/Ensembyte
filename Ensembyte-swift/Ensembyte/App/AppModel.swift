@@ -812,6 +812,13 @@ final class AppModel {
         return thread
     }
 
+    func workspaceNavigationProject(matching target: Project, requireCurrent: Bool = false) -> Project? {
+        guard isLibraryLoaded, !isTransferringWorkspace,
+              let project = project(target.id), project.path == target.path,
+              !requireCurrent || currentProject?.id == target.id else { return nil }
+        return project
+    }
+
     @discardableResult
     func navigateToWorkspaceThread(_ id: UUID, in projectID: UUID? = nil) -> Bool {
         guard isLibraryLoaded, !isTransferringWorkspace, workspaceNavigationThread(id, in: projectID) != nil else { return false }
