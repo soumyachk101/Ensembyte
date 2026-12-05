@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses temporary homes, the Debug fixture child, and deterministic compositor events.
- * [OUTPUT]: Checks launch admission, transcript selection, and displayed sample correlation.
+ * [OUTPUT]: Checks launch admission, transcript release, and displayed sample correlation.
  * [POS]: Keeps offline contract tests separate from opt-in WindowServer measurements.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -10,6 +10,22 @@ import XCTest
 @testable import Ensembyte
 
 final class NativeDisplayedBenchmarkTests: XCTestCase {
+    func testScrollCaptureCadenceUsesOnlyDistinctFramesInsideTheWorkload() throws {
+        var probe = InteractivePerformanceFixture.ScrollFrameProbe(startedAt: 1, sampleLimit: 3)
+        probe.record(0.75)
+        probe.record(1.5)
+        probe.record(1.25)
+        probe.record(1.25)
+        probe.stop(at: 2)
+        probe.record(2.25)
+        probe.record(1.75)
+        probe.record(1.875)
+        let value = try XCTUnwrap(probe.receipt)
+        XCTAssertEqual(value.workloadSeconds, 1)
+        XCTAssertEqual(value.recordedVisibleCompleteFrames, 3)
+        XCTAssertEqual(value.dropped, 1)
+        XCTAssertEqual(value.intervalsSeconds, [0.25, 0.25])
+    }
     func testLaunchProfileRequiresOptInAndAMarkedDisposableHome() throws {
         let workspace = try TemporaryTestWorkspace()
         defer { workspace.cleanUp() }
@@ -151,6 +167,56 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
         XCTAssertNil(receipt.finished(reason: "coalesced").first?.elapsed)
     }
 
+    @MainActor
+    func testTranscriptRetentionReceiptPreservesSelectedAndStoredHistory() async throws {
+        try XCTSkipUnless(EnsembyteApp.isUnitTestHost, "Use the isolated Debug XCTest host.")
+        let environment = ProcessInfo.processInfo.environment
+        let home = URL(fileURLWithPath: try XCTUnwrap(environment["HOME"])).resolvingSymlinksInPath()
+        let support = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
+        guard environment["CFFIXED_USER_HOME"] == environment["HOME"], !CaptureRun.isEnabled,
+              support.resolvingSymlinksInPath().path.hasPrefix(home.path + "/") else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let model = AppModel()
+        let project = model.addProject(at: workspace.directory)
+        let threads = (0..<2).map { _ in
+            ChatThread(projectID: project.id, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        }
+        defer {
+            model.selectedThreadID = nil
+            for thread in threads {
+                model.existingRuntime(for: thread.id)?.cancelPersistence()
+                try? FileManager.default.removeItem(at: Storage.threadURL(thread.id))
+            }
+        }
+        for (index, thread) in threads.enumerated() {
+            model.insertThread(thread)
+            var document = ThreadDocument(threadID: thread.id)
+            document.items = InteractivePerformanceFixture.messages(count: 100, thread: index)
+            try JSONEncoder.storage.encode(document).write(to: Storage.threadURL(thread.id), options: .withoutOverwriting)
+            await model.runtime(for: thread.id).ensureLoaded()
+        }
+        let selected = threads[0].id
+        let inactive = threads[1].id
+        model.selectedThreadID = selected
+
+        let sample = try await InteractivePerformanceFixture.measureTranscriptMemoryRetention(model: model, settle: .zero)
+        let decoded = try JSONDecoder().decode(InteractivePerformanceFixture.TranscriptMemoryRetention.self,
+                                               from: JSONEncoder().encode(sample))
+        XCTAssertEqual(decoded.selectedMessages, 100)
+        XCTAssertEqual(decoded.inactiveMessagesBeforeRelease, 100)
+        XCTAssertTrue(decoded.didReleaseInactiveRuntime)
+        XCTAssertNotNil(decoded.inactiveRuntimeStillAlive)
+        XCTAssertGreaterThan(decoded.residentBytesBeforeRelease, 0)
+        XCTAssertGreaterThan(try XCTUnwrap(decoded.residentBytesAfterRelease), 0)
+        XCTAssertNil(model.existingRuntime(for: inactive))
+        XCTAssertEqual(model.selectedThreadID, selected)
+        await model.runtime(for: inactive).ensureLoaded()
+        XCTAssertEqual(model.existingRuntime(for: inactive)?.entries.count, 100)
+    }
+
     private struct RecordedRun: Encodable {
         let spawnedAt: TimeInterval
         let readinessSeconds: TimeInterval
@@ -200,6 +266,20 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
                 XCTAssertEqual(sample.samples.filter { $0.kind == .firstFrame }.count, 1)
                 XCTAssertEqual(sample.samples.filter { $0.kind == .threadSwitch }.count, 12)
                 XCTAssertEqual(sample.samples.filter { $0.kind == .scroll }.count, 60)
+                let retention = try XCTUnwrap(sample.transcriptMemoryRetention)
+                XCTAssertEqual(retention.selectedMessages, count + workerCount)
+                XCTAssertGreaterThan(retention.residentBytesBeforeRelease, 0)
+                if sample.samples.contains(where: { $0.kind == .threadSwitch && $0.presentedAt != nil }) {
+                    XCTAssertEqual(retention.inactiveMessagesBeforeRelease, count)
+                    XCTAssertTrue(retention.didReleaseInactiveRuntime)
+                }
+                if retention.didReleaseInactiveRuntime {
+                    XCTAssertGreaterThan(try XCTUnwrap(retention.residentBytesAfterRelease), 0)
+                    XCTAssertNotNil(retention.inactiveRuntimeStillAlive)
+                } else {
+                    XCTAssertNil(retention.residentBytesAfterRelease)
+                    XCTAssertNil(retention.inactiveRuntimeStillAlive)
+                }
                 for observation in sample.samples {
                     XCTAssertTrue((observation.elapsed == nil) != (observation.missingReason == nil))
                     XCTAssertGreaterThan(observation.startedAt, started)

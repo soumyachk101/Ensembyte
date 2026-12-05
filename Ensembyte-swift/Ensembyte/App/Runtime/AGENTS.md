@@ -7,7 +7,7 @@
 - RuntimeConversation.swift binds live approvals to a provider generation and turn and tracks saved approval evidence, continuation delivery, stream batching and transcript positions.
 - RuntimeLifecycle.swift coordinates provider generations, validates interrupted-turn reads, and claims terminal turn ownership.
 - RuntimeStreamPacing.swift sets transcript flush cadence from prose size and scrolling and shares a monotonic activity budget among streaming heads.
-- ThreadRuntime.swift verifies continuations before provider sends and checks interrupted Codex turns against the original workspace, account, and session. The Debug fixture feeds synthetic Codex fragments into its stream buffer and observes timer wakes during scroll. It journals exact Hydra verification through the store startup inventories.
+- ThreadRuntime.swift verifies continuations and interrupted provider ownership. It versions entry structure and summary edits for the warm timeline cache, exposes Debug stream timing, and journals exact Hydra verification.
 - VoiceController.swift coordinates voice input and audio capture for the thread.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

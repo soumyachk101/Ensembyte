@@ -48,7 +48,12 @@ HYDRA_RESTART = {
     for boundary in ("beforeDispatch", "dirtyWorktree", "publication")
 }
 APPLICATION_RESTART = {f"application-restart-{count}": "seconds" for count in TRANSCRIPT_SIZES}
-RECOGNIZED = EXPECTED | PERSISTENCE_RESTART
+WARM_TIMELINE_GROUPING = {
+    f"warm-timeline-grouping-{path}-{count}": "seconds"
+    for count in TRANSCRIPT_SIZES
+    for path in ("scan", "version")
+}
+RECOGNIZED = EXPECTED | PERSISTENCE_RESTART | WARM_TIMELINE_GROUPING
 
 
 def toolchain(profile):
@@ -96,6 +101,8 @@ def read_metrics(profile, required, accepted, *, require_persistence_restart=Fal
     missing = required.keys() - results.keys()
     if require_persistence_restart or PERSISTENCE_RESTART.keys() & results.keys():
         missing |= PERSISTENCE_RESTART.keys() - results.keys()
+    if WARM_TIMELINE_GROUPING.keys() & results.keys():
+        missing |= WARM_TIMELINE_GROUPING.keys() - results.keys()
     if missing:
         raise ValueError(f"{profile}: missing metrics: {', '.join(sorted(missing))}")
     return results

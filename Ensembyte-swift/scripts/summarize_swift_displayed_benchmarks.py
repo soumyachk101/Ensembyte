@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """[INPUT]: Reads raw displayed-window XCTest attachments and native verification metadata.
-[OUTPUT]: Reports grouped latency distributions, frame coverage, and missing reasons.
+[OUTPUT]: Reports latency, frame coverage, and paired process RSS after inactive transcript release.
 [POS]: Summarizes actual compositor observations for repeatable, same-machine comparisons.
 [PROTOCOL]: Update this header on change, then check AGENTS.md
 """
@@ -72,6 +72,52 @@ def summarize_workload(group, workers):
             key: sum(probe[key] for probe in probes)
             for key in ("timersArmed", "timerWakesWhileScrolling", "timerWakesBeforeCurrentDeadline", "rowsDrained")
         }
+    operations = [row["scrollTimelineOperations"] for row in receipts if "scrollTimelineOperations" in row]
+    if operations:
+        keys = ("grouping", "mountWindow", "loadEarlier")
+        if any(not isinstance(operation, dict) or operation.keys() != set(keys) for operation in operations):
+            raise ValueError("unexpected scroll timeline operations")
+        result["scrollTimelineOperations"] = {}
+        for key in keys:
+            times, dropped = [], 0
+            for operation in operations:
+                measurement = operation[key]
+                if (not isinstance(measurement, dict) or type(measurement.get("dropped")) is not int
+                        or measurement["dropped"] < 0):
+                    raise ValueError("invalid timeline operation drop count")
+                seconds = measurement.get("seconds")
+                if not isinstance(seconds, list) or len(seconds) > 512:
+                    raise ValueError("invalid timeline operation samples")
+                times.extend(seconds)
+                dropped += measurement["dropped"]
+            result["scrollTimelineOperations"][key] = distribution(times) | {"dropped": dropped}
+    capture = [row["scrollCapture"] for row in receipts if row.get("scrollCapture") is not None]
+    if capture:
+        frame_intervals = []
+        frame_counts = []
+        workload_times = []
+        dropped = 0
+        for group in capture:
+            frame_count = group["recordedVisibleCompleteFrames"]
+            intervals = group["intervalsSeconds"]
+            if (type(frame_count) is not int or not 0 <= frame_count <= 512 or not isinstance(intervals, list)
+                    or len(intervals) != max(0, frame_count - 1)):
+                raise ValueError("invalid scroll capture count")
+            if type(group["dropped"]) is not int or group["dropped"] < 0:
+                raise ValueError("invalid scroll capture drop count")
+            frame_counts.append(frame_count)
+            workload_times.append(group["workloadSeconds"])
+            frame_intervals.extend(intervals)
+            dropped += group["dropped"]
+        result["scrollCapture"] = {
+            "recorded_frames": distribution(frame_counts),
+            "workload_seconds": distribution(workload_times),
+            "frame_intervals_seconds": distribution(frame_intervals),
+            "dropped": dropped,
+        }
+    retention = [row["transcriptMemoryRetention"] for row in receipts if row.get("transcriptMemoryRetention") is not None]
+    if retention:
+        result["transcriptMemoryRetention"] = summarize_transcript_retention(retention)
     for kind in ("firstFrame", "threadSwitch", "scroll"):
         matches = [sample for sample in samples if sample["kind"] == kind]
         latencies = []
@@ -88,6 +134,34 @@ def summarize_workload(group, workers):
         result[kind] = {"requested": len(matches), "observed": len(latencies),
                         "missing_reasons": dict(sorted(reasons.items())), "latency_seconds": distribution(latencies)}
     return result
+
+
+def summarize_transcript_retention(receipts):
+    before, after = [], []
+    alive = 0
+    for row in receipts:
+        baseline = row.get("residentBytesBeforeRelease")
+        released = row.get("didReleaseInactiveRuntime")
+        settled = row.get("residentBytesAfterRelease")
+        still_alive = row.get("inactiveRuntimeStillAlive")
+        if type(baseline) is not int or baseline <= 0 or type(released) is not bool:
+            raise ValueError("invalid transcript retention receipt")
+        if not released:
+            if settled is not None or still_alive is not None:
+                raise ValueError("invalid transcript retention release state")
+            continue
+        if type(settled) is not int or settled <= 0 or type(still_alive) is not bool:
+            raise ValueError("invalid transcript retention release state")
+        before.append(baseline)
+        after.append(settled)
+        alive += still_alive
+    return {
+        "measured_launches": len(receipts),
+        "released_inactive_runtimes": len(before),
+        "released_runtimes_still_alive": alive,
+        "paired_rss_before_bytes": distribution(before),
+        "paired_rss_after_bytes": distribution(after),
+    }
 
 
 def main():

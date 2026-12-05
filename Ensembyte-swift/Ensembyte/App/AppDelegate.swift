@@ -91,7 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let cpu = try cpuSeconds() - cpuStart
         let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
         return BenchmarkHostSample(readyUptime: readyUptime, idleCPUPercent: cpu / elapsed * 100,
-                                   idleResidentBytes: try residentBytes())
+                                   idleResidentBytes: try benchmarkResidentBytes())
     }
 
     private static func cpuSeconds() throws -> Double {
@@ -101,7 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             + Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1_000_000
     }
 
-    private static func residentBytes() throws -> UInt64 {
+    static func benchmarkResidentBytes() throws -> UInt64 {
         var info = mach_task_basic_info()
         var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
         let capacity = Int(count)

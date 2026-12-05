@@ -1064,6 +1064,7 @@ final class AppModel {
         runtime.saveNow()
         runtime.cancelPersistence()
         runtimes[id] = nil
+        TimelineBlockCache.discard(for: id)
         runtimeLastAccess[id] = nil
         idleSessionStops.removeValue(forKey: id)?.cancel()
         return true
@@ -1813,6 +1814,7 @@ final class AppModel {
         runtimes[thread.id]?.cancelPersistence()
         runtimes[thread.id]?.stopSession()
         runtimes[thread.id] = nil
+        TimelineBlockCache.discard(for: thread.id)
         // The released runtime's last-access mark and its head's door-retry count go with
         // it: neither is read again for a thread that is gone, and both would otherwise sit
         // in their tables for the rest of the app's life.

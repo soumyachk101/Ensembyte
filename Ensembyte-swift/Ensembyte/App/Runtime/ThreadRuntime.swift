@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider sessions, lifecycle gates, DiskWriter, and workspace services.
- * [OUTPUT]: Binds provider sessions to accounts, checkpoints interruption evidence, and applies provider and Hydra events using separate stream pacing and saved approval rules.
+ * [OUTPUT]: Binds provider sessions, checkpoints interruption evidence, delegates pacing and approval policy, and supplies exact timeline list versions.
  * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -176,21 +176,38 @@ enum RuntimePhase: Equatable {
     case running
 }
 
+struct TimelineEntriesVersion: Equatable {
+    let runtimeID: UUID
+    let revision: UInt64
+    let summaryRevision: UInt64
+}
+
 /// Owns a thread's live state: its timeline, its provider session and its pending requests.
 @MainActor
 @Observable
 final class ThreadRuntime {
     let threadID: UUID
+    private let timelineRuntimeID = UUID()
+    @ObservationIgnored private var timelineRevision: UInt64 = 0
+    private var summaryRevision: UInt64 = 0
+
+    var timelineEntriesVersion: TimelineEntriesVersion {
+        .init(runtimeID: timelineRuntimeID, revision: timelineRevision, summaryRevision: summaryRevision)
+    }
 
     private(set) var entries: [TimelineEntry] = [] {
         didSet {
+            timelineRevision &+= 1
             let previous = Set(oldValue.map(\.id))
             let current = Set(entries.map(\.id))
             for entry in oldValue where !current.contains(entry.id) { markTurnDirty(entry.turnID) }
-            for entry in entries where !previous.contains(entry.id) {
+            for entry in entries where !previous.contains(entry.id) || entry.onChange == nil {
                 entry.onChange = { [weak self, weak entry] in
                     guard let self, let entry else { return }
                     self.markTurnDirty(entry.turnID)
+                    if entry.kind == .turnEnd {
+                        self.summaryRevision &+= 1
+                    }
                 }
                 markTurnDirty(entry.turnID)
             }
