@@ -199,13 +199,16 @@ struct CommandPalette: View {
         }
         .background {
             CommandPaletteWindowProbe { window in
-                focusRestorer.captureIfNeeded(from: window)
+                Task { @MainActor in
+                    focusRestorer.captureIfNeeded(from: window)
+                }
             }
         }
         .onAppear {
             focusRestorer.captureIfNeeded(from: NSApp.keyWindow)
         }
         .onDisappear {
+            isFocused = false
             focusRestorer.restoreIfNeeded()
         }
     }
@@ -552,8 +555,23 @@ struct CommandPalette: View {
     private func focusSearchField() {
         isFocused = false
         Task { @MainActor in
-            guard !searchConversations else { return }
-            isFocused = true
+            for delayMs in [0, 20, 60, 120] {
+                if delayMs == 0 {
+                    await Task.yield()
+                } else {
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                }
+                guard !Task.isCancelled, model.isCommandPalettePresented, !searchConversations else { return }
+                if let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
+                   textView.isFieldEditor,
+                   textView.delegate is NSTextField {
+                    return
+                }
+                isFocused = false
+                await Task.yield()
+                guard !Task.isCancelled, model.isCommandPalettePresented, !searchConversations else { return }
+                isFocused = true
+            }
         }
     }
 
