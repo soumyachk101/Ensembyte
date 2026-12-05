@@ -23,7 +23,7 @@
 - Browser/ owns the in-app browser state and presentation.
 - Captures/ supplies app capture modes and fixtures.
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
-- Views/RootView.swift hosts the selected chat, retires hidden columns after runtime eviction, and supplies Mission Control with the enclosing scroll view.
+- Views/RootView.swift hosts the selected chat, prebuilds only eligible existing runtimes, retires evicted columns, and supplies Mission Control with the enclosing scroll view.
 - Views/Chat/HydraMissionControlView.swift routes live and orphan goal controls and moves keyboard and VoiceOver focus to selected dependency headers.
 - Views/Chat/HydraMissionControlSnapshot.swift indexes checkpoint dependencies, scopes task selection to a goal, and matches orphan recovery checkpoints.
 - Views/Chat/ArtifactFilePreview.swift checks the owning thread's workspace and renders bounded text, raster images, and PDF pages from authorized bytes.
@@ -36,6 +36,6 @@
 - Window/ coordinates native windows and window-owned state.
 - Views/Chat/TimelineBlockPositions.swift resolves scroll anchors against the displayed block snapshot and preserves repeated-ID ordering.
 - Views/Chat/ThreadTimeline.swift mounts paged transcript rows, caches the scroll outline and last user marker, and disconnects reveal callbacks on disappearance.
-- Views/Chat/TimelineMinimap.swift uses the live scroll marker with the cached last user marker as its fallback.
+- Views/Chat/TimelineMinimap.swift draws visible outline ticks in a Canvas, uses the cached last user marker as fallback, and supports adjustable VoiceOver navigation.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

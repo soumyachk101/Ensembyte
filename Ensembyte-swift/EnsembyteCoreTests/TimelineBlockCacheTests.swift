@@ -4,8 +4,11 @@
  * [POS]: Protects the timeline cache and its scroll tracking consumer against stale transcript structure.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import AppKit
+import Darwin
 import Foundation
 import Observation
+import SwiftUI
 import Synchronization
 import XCTest
 @testable import Ensembyte
@@ -196,6 +199,49 @@ final class TimelineBlockCacheTests: XCTestCase {
         XCTAssertTrue(cache.outline().ids.isEmpty)
     }
 
+    func testTimelinePrebuildAdmitsOnlyExistingChatsWithRuntimes() throws {
+        let model = AppModel()
+        let projectID = UUID()
+        let cold = ChatThread(projectID: projectID, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        let opened = ChatThread(projectID: projectID, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        let deleted = ChatThread(projectID: projectID, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        let archived = ChatThread(projectID: projectID, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        for thread in [cold, opened, deleted, archived] { model.insertThread(thread) }
+        let openedRuntime = model.runtime(for: opened.id)
+        openedRuntime.draft.text = "Unsent draft"
+        _ = model.runtime(for: deleted.id)
+        model.delete(deleted.id)
+        let archivedRuntime = model.runtime(for: archived.id)
+        model.archive(archived.id)
+
+        let window = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
+        let liveResize = WindowLiveResize(window: window)
+        let pane = NSView()
+        let columns = ThreadColumns.Coordinator()
+        let candidates = [cold.id, opened.id, deleted.id, archived.id]
+
+        columns.prebuild(candidates, in: pane, model: model, liveResize: liveResize)
+        XCTAssertNil(model.existingRuntime(for: cold.id))
+        XCTAssertNil(model.existingRuntime(for: deleted.id))
+        XCTAssertTrue(model.existingRuntime(for: archived.id) === archivedRuntime)
+        XCTAssertTrue(model.existingRuntime(for: opened.id) === openedRuntime)
+        XCTAssertEqual(pane.subviews.count, 1)
+        let openedHost = try XCTUnwrap(pane.subviews.first)
+        XCTAssertTrue(openedHost.isHidden)
+
+        model.selectedThreadID = cold.id
+        columns.show(cold.id, in: pane, model: model, liveResize: liveResize)
+        XCTAssertNotNil(model.existingRuntime(for: cold.id))
+        columns.prebuild(candidates, in: pane, model: model, liveResize: liveResize)
+        XCTAssertEqual(pane.subviews.count, 2)
+        XCTAssertEqual(pane.subviews.filter { !$0.isHidden }.count, 1)
+
+        model.selectedThreadID = opened.id
+        columns.show(opened.id, in: pane, model: model, liveResize: liveResize)
+        XCTAssertTrue(pane.subviews.first(where: { !$0.isHidden }) === openedHost)
+        XCTAssertEqual(openedRuntime.draft.text, "Unsent draft")
+    }
+
     func testReleasingAnIdleRuntimeReleasesItsGroupedEntries() async throws {
         let model = AppModel()
         let thread = ChatThread(projectID: UUID(), provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
@@ -280,6 +326,71 @@ final class TimelineBlockCacheTests: XCTestCase {
         XCTAssertNotEqual(updated.first, original.first)
         let cold = TimelineBlockCache().blocks(for: snapshot, showReasoning: true, isRunning: false, hydraMergeID: nil)
         XCTAssertEqual(updated, cold)
+    }
+
+    func testMinimapVisibleRangeAndAccessibilityStep() {
+        let entries = (0..<5_000).map { index in
+            TimelineMinimapEntry(id: "prompt-\(index)", title: "Prompt \(index)", snippet: "", weight: 0.4)
+        }
+        let metrics = MinimapRailMetrics(centeringHeight: 900, count: entries.count)
+        let visible = metrics.visibleRange(in: 900, count: entries.count)
+        XCTAssertFalse(visible.isEmpty)
+        XCTAssertLessThan(visible.count, 240)
+        XCTAssertEqual(metrics.entryID(at: metrics.centerY(for: visible.lowerBound), entries: entries), entries[visible.lowerBound].id)
+        XCTAssertEqual(metrics.entryID(at: metrics.centerY(for: visible.upperBound - 1), entries: entries), entries[visible.upperBound - 1].id)
+        XCTAssertTrue(MinimapRailMetrics(centeringHeight: 900, count: 0).visibleRange(in: 900, count: 0).isEmpty)
+        XCTAssertTrue(metrics.visibleRange(in: 0, count: entries.count).isEmpty)
+
+        XCTAssertEqual(TimelineMinimap.adjacentEntryID(from: nil, in: entries, step: 1), "prompt-0")
+        XCTAssertEqual(TimelineMinimap.adjacentEntryID(from: nil, in: entries, step: -1), "prompt-4999")
+        XCTAssertEqual(TimelineMinimap.adjacentEntryID(from: "prompt-0", in: entries, step: 1), "prompt-1")
+        XCTAssertNil(TimelineMinimap.adjacentEntryID(from: "prompt-0", in: entries, step: -1))
+        XCTAssertEqual(TimelineMinimap.adjacentEntryID(from: "prompt-4999", in: entries, step: -1), "prompt-4998")
+        XCTAssertNil(TimelineMinimap.adjacentEntryID(from: "prompt-4999", in: entries, step: 1))
+        XCTAssertNil(TimelineMinimap.adjacentEntryID(from: "missing", in: [], step: 1))
+    }
+
+    func testMinimapRailHostStaysUnderMemoryBudget() {
+        let entries = InteractivePerformanceFixture.messages(count: 10_000, thread: 0).map(TimelineEntry.init)
+        let blocks = DisplayBlock.build(
+            entries, meta: TimelineMeta.build(entries), showReasoning: false, isRunning: false, hydraMergeID: nil
+        )
+        let ticks = TimelineMinimap.entries(for: blocks)
+        let hostBefore = Self.residentBytes()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 40, height: 900),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        let rail = TimelineMinimapRail(
+            entries: ticks, centerHeight: 900, selectedID: ticks.last?.id, onNavigate: { _, _ in }
+        )
+        .environment(WindowLiveResize(window: window))
+        let host = NSHostingView(rootView: rail)
+        host.frame = window.contentRect(forFrameRect: window.frame)
+        window.contentView = host
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        let hostGrowth = Self.residentBytes() &- hostBefore
+        window.orderOut(nil)
+        print("minimap-rail-host-growth-bytes=\(hostGrowth) ticks=\(ticks.count)")
+        XCTAssertEqual(ticks.count, 5_000)
+        XCTAssertLessThan(
+            hostGrowth, 16 * 1_024 * 1_024,
+            "Minimap rail host grew by \(hostGrowth) bytes for \(ticks.count) ticks."
+        )
+        withExtendedLifetime((entries, blocks, ticks, host)) {}
+    }
+
+    private static func residentBytes() -> UInt64 {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        precondition(result == KERN_SUCCESS)
+        return info.resident_size
     }
 
     private func render(_ cache: TimelineBlockCache, _ entries: [TimelineEntry],
