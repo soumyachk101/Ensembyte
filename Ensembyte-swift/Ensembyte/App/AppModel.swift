@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host modes.
- * [OUTPUT]: Coordinates projects, threads, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals.
+ * [OUTPUT]: Coordinates projects, threads, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals. Publishes idle runtime evictions.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision. Startup and refresh reconcile the Hydra inventory before maintenance.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -151,6 +151,7 @@ final class AppModel {
     @ObservationIgnored private var toastTask: Task<Void, Never>?
 
     @ObservationIgnored private var runtimes: [UUID: ThreadRuntime] = [:]
+    private(set) var runtimeEvictionRevision: UInt64 = 0
     @ObservationIgnored private var runtimeLastAccess: [UUID: ContinuousClock.Instant] = [:]
     @ObservationIgnored private var runtimeCapacityScheduled = false
     @ObservationIgnored private var idleSessionStops: [UUID: Task<Void, Never>] = [:]
@@ -1107,6 +1108,7 @@ final class AppModel {
         TimelineBlockCache.discard(for: id)
         runtimeLastAccess[id] = nil
         idleSessionStops.removeValue(forKey: id)?.cancel()
+        runtimeEvictionRevision &+= 1
         return true
     }
 
