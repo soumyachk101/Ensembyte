@@ -184,17 +184,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
         let userInfo = response.notification.request.content.userInfo
-        let identifier = userInfo["threadID"] as? String
+        let threadID = (userInfo["threadID"] as? String).flatMap(UUID.init(uuidString:))
         let isUpdate = userInfo["update"] != nil
         await MainActor.run {
-            if !isUpdate { WindowManager.shared.showMain() }
-            if let identifier, let threadID = UUID(uuidString: identifier) {
-                WindowManager.shared.hideSettings()
-                self.model?.selectedThreadID = threadID
+            if isUpdate {
+                WindowManager.shared.showSettings(page: .about)
+            } else {
+                WindowManager.shared.showMain()
+                if let threadID {
+                    (model ?? WindowManager.shared.model).navigateFromThreadNotification(threadID)
+                }
             }
             NSApp.activate()
-            if isUpdate { WindowManager.shared.showSettings(page: .about) }
         }
     }
 }

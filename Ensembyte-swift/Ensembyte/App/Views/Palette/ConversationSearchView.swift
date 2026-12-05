@@ -76,6 +76,12 @@ struct ConversationSearchView: View {
                         return .handled
                     }
                 Button("Commands", action: showCommands)
+                Button(action: close) {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("Close command palette")
             }
 
             HStack {

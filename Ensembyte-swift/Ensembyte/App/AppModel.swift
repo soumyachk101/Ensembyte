@@ -203,6 +203,7 @@ final class AppModel {
     @ObservationIgnored private var isCommittingWorkspaceArchive = false
     @ObservationIgnored private var libraryLoad: Task<LibraryStore.LoadResult, Never>?
     @ObservationIgnored private var restoreSelectionAfterLoad = false
+    @ObservationIgnored private var pendingNotificationThreadID: UUID?
     @ObservationIgnored private var persistenceEnabled = true
     @ObservationIgnored private var didRequestNotifications = false
 
@@ -392,7 +393,10 @@ final class AppModel {
         if let lastID = settings.lastProjectID, project(lastID) == nil {
             settings.lastProjectID = nil
         }
-        if restoreSelectionAfterLoad { openThreadOnLaunch() }
+        let openedNotification = pendingNotificationThreadID.map { navigateToWorkspaceThread($0) } ?? false
+        pendingNotificationThreadID = nil
+        if openedNotification { restoreSelectionAfterLoad = false }
+        else if restoreSelectionAfterLoad { openThreadOnLaunch() }
         // The threads most likely to be opened first decode in the background from the start,
         // so the first click into a conversation never parses its history on the main thread.
         let recent = threads.filter { !$0.isArchived && !$0.isInPanel }.sorted { $0.updatedAt > $1.updatedAt }.prefix(12).map(\.id)
@@ -803,10 +807,45 @@ final class AppModel {
         }
     }
 
+    func workspaceNavigationThread(_ id: UUID, in projectID: UUID? = nil) -> ChatThread? {
+        guard let thread = thread(id), !thread.isArchived, project(thread.projectID) != nil,
+              projectID == nil || projectID == thread.projectID else { return nil }
+        return thread
+    }
+
+    func workspaceNavigationProject(matching target: Project, requireCurrent: Bool = false) -> Project? {
+        guard isLibraryLoaded, !isTransferringWorkspace,
+              let project = project(target.id), project.path == target.path,
+              !requireCurrent || currentProject?.id == target.id else { return nil }
+        return project
+    }
+
+    @discardableResult
+    func navigateToWorkspaceThread(_ id: UUID, in projectID: UUID? = nil) -> Bool {
+        guard isLibraryLoaded, !isTransferringWorkspace, workspaceNavigationThread(id, in: projectID) != nil else { return false }
+        selectedThreadID = id
+        return true
+    }
+
+    func navigateToWorkspaceProject(_ id: UUID) {
+        guard isLibraryLoaded, !isTransferringWorkspace, let project = project(id) else { return }
+        if selectedThread?.projectID == id, selectedThread?.isArchived == false { return }
+        selectedThreadID = threads(in: project).first?.id
+        rememberLastProject(id)
+    }
+
+    func navigateFromThreadNotification(_ id: UUID) {
+        guard isLibraryLoaded else {
+            pendingNotificationThreadID = id
+            return
+        }
+        if navigateToWorkspaceThread(id) { WindowManager.shared.hideSettings() }
+    }
+
     func openSearchResult(_ result: LocalSearchService.Match) {
-        guard localSearchScope[result.threadID] == result.scope else { return }
+        guard localSearchScope[result.threadID] == result.scope,
+              navigateToWorkspaceThread(result.threadID, in: result.scope.projectID) else { return }
         WindowManager.shared.hideSettings()
-        selectedThreadID = result.threadID
         if let target = result.artifact, target.workspace == workingDirectory {
             localSearchFileRequest = .init(threadID: result.threadID, scope: result.scope, target: target)
             runtime(for: result.threadID).isIDESectionVisible = true
