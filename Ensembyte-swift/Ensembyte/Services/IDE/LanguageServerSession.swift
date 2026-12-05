@@ -720,7 +720,7 @@ final class LanguageServerSession {
         ]
     }
 
-    private static func stdioTransport(
+    static func stdioTransport(
         executable: URL, directory: URL, arguments: [String], environment: [String: String]
     ) -> any LanguageServerTransport {
         let process = StdioProcess(
