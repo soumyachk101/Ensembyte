@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses runtime transcript entries, window and scroll state, and Debug benchmark hooks.
  * [OUTPUT]: Renders the active transcript, scopes row callbacks to its mounted scroll view, and reports scroll timing.
- * [POS]: Caches transcript grouping and its scroll outline, and owns row mounting and viewport behavior.
+ * [POS]: Caches transcript grouping and the scroll outline with its minimap fallback. Owns row mounting and viewport behavior.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -299,6 +299,7 @@ struct ThreadTimeline: View, Equatable {
                     // the chrome row at the top of the column.
                     TimelineMinimapColumn(
                         blocks: blocks,
+                        lastUserBlockID: outline.lastUserBlockID,
                         tracking: tracking,
                         centerHeight: max(0, columnHeight - WindowChrome.titlebarHeight),
                         onNavigate: { id, animated in jump(to: id, in: blocks, animated: animated) }
@@ -2362,6 +2363,7 @@ final class TimelineOutlineSnapshot {
     let ids: [String]
     let userBlockIDs: Set<String>
     let userBlockCount: Int
+    let lastUserBlockID: String?
     fileprivate let includesBackgroundTasks: Bool
 
     fileprivate init(blocks: [DisplayBlock], includesBackgroundTasks: Bool) {
@@ -2369,18 +2371,21 @@ final class TimelineOutlineSnapshot {
         ids.reserveCapacity(blocks.count + (includesBackgroundTasks ? 1 : 0))
         var userBlockIDs: Set<String> = []
         var userBlockCount = 0
+        var lastUserBlockID: String? = nil
         for block in blocks {
             let id = block.id
             ids.append(id)
             if block.hasUserMessage {
                 userBlockIDs.insert(id)
                 userBlockCount += 1
+                lastUserBlockID = id
             }
         }
         if includesBackgroundTasks { ids.append(DisplayBlock.backgroundTasks([]).id) }
         self.ids = ids
         self.userBlockIDs = userBlockIDs
         self.userBlockCount = userBlockCount
+        self.lastUserBlockID = lastUserBlockID
         self.includesBackgroundTasks = includesBackgroundTasks
     }
 }

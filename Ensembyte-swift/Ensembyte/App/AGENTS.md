@@ -35,6 +35,7 @@
 - Views/Palette/ConversationSearchView.swift filters and pages redacted conversation and artifact excerpts, rechecks library scope, and shares keyboard dismissal with the command palette.
 - Window/ coordinates native windows and window-owned state.
 - Views/Chat/TimelineBlockPositions.swift resolves scroll anchors against the displayed block snapshot and preserves repeated-ID ordering.
-- Views/Chat/ThreadTimeline.swift mounts paged transcript rows, reuses the grouped scroll outline, and disconnects reveal callbacks on disappearance.
+- Views/Chat/ThreadTimeline.swift mounts paged transcript rows, caches the scroll outline and last user marker, and disconnects reveal callbacks on disappearance.
+- Views/Chat/TimelineMinimap.swift uses the live scroll marker with the cached last user marker as its fallback.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md
