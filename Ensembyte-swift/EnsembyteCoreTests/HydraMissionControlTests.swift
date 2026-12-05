@@ -262,6 +262,56 @@ final class HydraMissionControlTests: XCTestCase {
         XCTAssertEqual(HydraMissionControlSnapshot.page(ordered, index: 0).count, 20)
         XCTAssertEqual(HydraMissionControlSnapshot.page(ordered, index: 2).count, 11)
         XCTAssertTrue(HydraMissionControlSnapshot.page(ordered, index: .max).isEmpty)
+        XCTAssertEqual(HydraMissionControlSnapshot.pageCount(for: 0), 1)
+        XCTAssertEqual(HydraMissionControlSnapshot.pageCount(for: 20), 1)
+        XCTAssertEqual(HydraMissionControlSnapshot.pageCount(for: 21), 2)
+        XCTAssertTrue(HydraMissionControlSnapshot.page(Array(ids.prefix(20)), index: 1).isEmpty)
+    }
+
+    func testSnapshotSummaryCountsActualTaskStatesWithoutFabricatedMetrics() throws {
+        var goal = try makeGoal(dependencies: [[], ["task-0"], ["task-0"], [], []])
+        let attempt0 = UUID()
+        let attempt3 = UUID()
+        let attempt4 = UUID()
+        XCTAssertTrue(goal.beginTask("task-0", attemptID: attempt0, operationID: UUID(), at: date))
+        XCTAssertTrue(goal.finishTask("task-0", attemptID: attempt0, result: .failed, at: date))
+        XCTAssertTrue(goal.beginTask("task-3", attemptID: attempt3, operationID: UUID(), at: date))
+        XCTAssertTrue(goal.advanceTask("task-3", attemptID: attempt3, to: .provider, operationID: UUID(), at: date))
+        XCTAssertTrue(goal.advanceTask("task-3", attemptID: attempt3, to: .landing, operationID: UUID(), at: date))
+        XCTAssertTrue(goal.finishTask("task-3", attemptID: attempt3, result: .succeeded(.verifiedNoChanges), at: date))
+        XCTAssertTrue(goal.beginTask("task-4", attemptID: attempt4, operationID: UUID(), at: date))
+
+        let snapshot = HydraMissionControlSnapshot(checkpoint: goal)
+        XCTAssertEqual(snapshot.summary.total, 5)
+        XCTAssertEqual(snapshot.summary.completed, 1)
+        XCTAssertEqual(snapshot.summary.failed, 1)
+        XCTAssertEqual(snapshot.summary.blocked, 2)
+        XCTAssertEqual(snapshot.summary.active, 1)
+        XCTAssertEqual(snapshot.summary.recoveryRequired, 0)
+        XCTAssertEqual(snapshot.summary.pending, 0)
+        XCTAssertTrue(snapshot.summary.summaryLine.contains("1 completed"))
+        XCTAssertTrue(snapshot.summary.summaryLine.contains("1 active"))
+        XCTAssertTrue(snapshot.summary.summaryLine.contains("2 blocked"))
+        XCTAssertTrue(snapshot.summary.summaryLine.contains("1 failed"))
+        XCTAssertTrue(snapshot.summary.summaryLine.contains("of 5 tasks"))
+    }
+
+    func testAdjacentTaskTraversalAndWorktreeValidation() throws {
+        let goal = try makeGoal(taskCount: 3)
+        let snapshot = HydraMissionControlSnapshot(checkpoint: goal)
+        XCTAssertEqual(HydraMissionControlSnapshot.adjacentTaskID(from: nil, in: snapshot.tasks, step: 1), "task-0")
+        XCTAssertEqual(HydraMissionControlSnapshot.adjacentTaskID(from: nil, in: snapshot.tasks, step: -1), "task-2")
+        XCTAssertEqual(HydraMissionControlSnapshot.adjacentTaskID(from: "task-0", in: snapshot.tasks, step: -1), "task-0")
+        XCTAssertEqual(HydraMissionControlSnapshot.adjacentTaskID(from: "task-0", in: snapshot.tasks, step: 1), "task-1")
+        XCTAssertEqual(HydraMissionControlSnapshot.adjacentTaskID(from: "task-2", in: snapshot.tasks, step: 1), "task-2")
+        XCTAssertNil(HydraMissionControlSnapshot.adjacentTaskID(from: nil, in: [], step: 1))
+
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        XCTAssertNotNil(HydraMissionControlSnapshot.validatedWorktreeURL(workspace.directory.path))
+        XCTAssertNil(HydraMissionControlSnapshot.validatedWorktreeURL(nil))
+        XCTAssertNil(HydraMissionControlSnapshot.validatedWorktreeURL(""))
+        XCTAssertNil(HydraMissionControlSnapshot.validatedWorktreeURL(workspace.directory.appending(path: "missing").path))
     }
 
     func testVisibleMissionControlOpensAndClosesWithEscape() async throws {

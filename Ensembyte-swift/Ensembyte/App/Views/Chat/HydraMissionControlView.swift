@@ -1,9 +1,10 @@
 /**
  * [INPUT]: Reads the live Hydra runtime, committed journals, and AppModel orphan recovery state.
- * [OUTPUT]: Presents paged goals, keyboard and VoiceOver dependency navigation, evidence, and authorized goal actions.
+ * [OUTPUT]: Presents paged goals, keyboard and VoiceOver dependency navigation, dense-graph task summaries, Reduce Motion scrolling, evidence, and authorized goal/worktree actions.
  * [POS]: Routes live controls through the lead runtime and orphan controls through AppModel's scoped recovery actions.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import AppKit
 import SwiftUI
 
 struct HydraMissionControlView: View {
@@ -51,10 +52,17 @@ struct HydraMissionControlView: View {
                     .focused($focusedControl, equals: .refreshGoals)
                 }
                 if journalIDs.count > HydraMissionControlSnapshot.pageSize {
-                    HStack {
-                        Button("Previous goals") { movePage(-1) }.disabled(page == 0 || isLoading)
+                    let pageCount = HydraMissionControlSnapshot.pageCount(for: journalIDs.count)
+                    HStack(spacing: 10) {
+                        Button("Previous goals") { movePage(-1) }
+                            .disabled(page == 0 || isLoading)
+                            .accessibilityHint("Shows the previous page of saved Hydra goals")
+                        Text("Page \(page + 1) of \(pageCount)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Button("Next goals") { movePage(1) }
                             .disabled((page + 1) * HydraMissionControlSnapshot.pageSize >= journalIDs.count || isLoading)
+                            .accessibilityHint("Shows the next page of saved Hydra goals")
                     }
                     .controlSize(.small)
                 }
@@ -186,7 +194,12 @@ private struct HydraMissionGoalView: View {
                 Text("Goal complete")
             } else if checkpoint.isTerminal {
                 Text("Goal ended")
+            } else {
+                Text("Goal in progress")
             }
+            Text(snapshot.summary.summaryLine)
+                .font(.caption)
+                .foregroundStyle(.secondary)
             HStack {
                 if lead != nil {
                     Button("Open lead chat") { navigateToLead() }
@@ -206,6 +219,11 @@ private struct HydraMissionGoalView: View {
             }
             .controlSize(.small)
             .disabled(isWorking)
+            if lead != nil && !controlsAvailable && recovery == nil && !isLoading && failure == nil {
+                Text("Open the lead chat to pause, resume, cancel, or retry this goal.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if let recovery {
                 orphanRecovery(recovery, checkpoint: orphanCheckpoint)
             }
@@ -366,6 +384,7 @@ private struct HydraMissionGoalView: View {
 
 private struct HydraMissionTaskGraphView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var keyboardTaskID: String?
     @AccessibilityFocusState(for: .voiceOver) private var voiceOverTaskID: String?
     @State private var selection: HydraMissionControlSnapshot.TaskSelection?
@@ -381,25 +400,61 @@ private struct HydraMissionTaskGraphView: View {
         // The checkpoint caps this list at 32 tasks. Keep offscreen focus targets mounted.
         VStack(alignment: .leading, spacing: 8) {
             Text("Task dependencies").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
-            ForEach(snapshot.tasks) { row in
-                let isSelected = row.id == selectedTaskID
-                VStack(alignment: .leading, spacing: 4) {
-                    taskButton(row, isSelected: isSelected)
-                        .id(HydraMissionControlSnapshot.TaskSelection(goalID: snapshot.checkpoint.id, taskID: row.id))
-                    if isSelected { taskDetails(row) }
+            if snapshot.tasks.isEmpty {
+                Text("No tasks recorded in this checkpoint.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(snapshot.tasks) { row in
+                    let isSelected = row.id == selectedTaskID
+                    let isFocused = keyboardTaskID == row.id
+                    VStack(alignment: .leading, spacing: 4) {
+                        taskButton(row, isSelected: isSelected, isFocused: isFocused)
+                            .id(HydraMissionControlSnapshot.TaskSelection(goalID: snapshot.checkpoint.id, taskID: row.id))
+                        if isSelected { taskDetails(row) }
+                    }
                 }
             }
         }
+        .onKeyPress(.upArrow) {
+            moveFocus(step: -1)
+        }
+        .onKeyPress(.downArrow) {
+            moveFocus(step: 1)
+        }
         .onChange(of: selectedTaskID) { _, taskID in
             guard let taskID, let selection = snapshot.selection(for: taskID) else { return }
-            scrollProxy.scrollTo(selection)
+            scrollToTask(selection)
             keyboardTaskID = taskID
             voiceOverTaskID = taskID
         }
     }
 
-    private func taskButton(_ row: HydraMissionControlSnapshot.TaskRow, isSelected: Bool) -> some View {
+    private func moveFocus(step: Int) -> KeyPress.Result {
+        guard let nextID = HydraMissionControlSnapshot.adjacentTaskID(from: keyboardTaskID ?? snapshot.selectedTaskID(selection), in: snapshot.tasks, step: step),
+              let target = snapshot.selection(for: nextID) else {
+            return .ignored
+        }
+        keyboardTaskID = nextID
+        voiceOverTaskID = nextID
+        scrollToTask(target)
+        return .handled
+    }
+
+    private func scrollToTask(_ target: HydraMissionControlSnapshot.TaskSelection) {
+        if reduceMotion {
+            scrollProxy.scrollTo(target, anchor: .center)
+        } else {
+            withAnimation(.smooth(duration: 0.2)) {
+                scrollProxy.scrollTo(target, anchor: .center)
+            }
+        }
+    }
+
+    private func taskButton(_ row: HydraMissionControlSnapshot.TaskRow, isSelected: Bool, isFocused: Bool) -> some View {
         let status = status(for: row)
+        let predecessors = snapshot.dependencies.predecessors(of: row.id).count
+        let successors = snapshot.dependencies.successors(of: row.id).count
         return Button {
             selection = isSelected ? nil : snapshot.selection(for: row.id)
         } label: {
@@ -407,18 +462,64 @@ private struct HydraMissionTaskGraphView: View {
                 Image(systemName: isSelected ? "chevron.down" : "chevron.right")
                     .font(.caption2).foregroundStyle(.secondary)
                     .accessibilityHidden(true)
+                Image(systemName: statusSymbol(for: row))
+                    .font(.caption)
+                    .foregroundStyle(statusColor(for: row))
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(row.id) · \(row.task.delegation.task)").font(.callout.weight(.medium))
-                    Text(status).font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text(status).font(.caption).foregroundStyle(.secondary)
+                        if predecessors > 0 || successors > 0 {
+                            Text("· \(predecessors) in · \(successors) out")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
                 }
+                Spacer(minLength: 0)
             }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? Chrome.overlay(0.08) : .clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(isFocused ? Chrome.accent.opacity(0.75) : .clear, lineWidth: 1.5)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(row.id), \(row.task.delegation.task)")
         .accessibilityValue("\(status), \(isSelected ? "expanded" : "collapsed")")
+        .accessibilityHint(isSelected ? "Collapses task details and dependency links" : "Expands task details and dependency links")
         .focused($keyboardTaskID, equals: row.id)
         .accessibilityFocused($voiceOverTaskID, equals: row.id)
+    }
+
+    private func statusSymbol(for row: HydraMissionControlSnapshot.TaskRow) -> String {
+        if row.task.retainsLandingFence { return "exclamationmark.triangle.fill" }
+        switch row.status {
+        case .pending: return "clock"
+        case .active: return "play.circle.fill"
+        case .blocked: return "pause.circle"
+        case .finished(.succeeded): return "checkmark.circle.fill"
+        case .finished(.failed), .finished(.failedBeforeProvider): return "xmark.circle.fill"
+        case .finished(.interrupted): return "stop.circle"
+        case .recoveryRequired: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private func statusColor(for row: HydraMissionControlSnapshot.TaskRow) -> Color {
+        if row.task.retainsLandingFence { return Chrome.warning }
+        switch row.status {
+        case .pending, .blocked, .finished(.interrupted): return .secondary
+        case .active: return Chrome.accent
+        case .finished(.succeeded): return Chrome.success
+        case .finished(.failed), .finished(.failedBeforeProvider), .recoveryRequired: return Chrome.danger
+        }
     }
 
     private func taskDetails(_ row: HydraMissionControlSnapshot.TaskRow) -> some View {
@@ -473,7 +574,15 @@ private struct HydraMissionTaskGraphView: View {
             if let sessionID = binding.providerSessionID { Text("Provider session: \(sessionID)") }
             if let base = binding.baseCommit { Text("Base commit: \(base)").monospaced() }
             if let tree = binding.resultTree { Text("Result tree: \(tree)").monospaced() }
-            if let path = binding.worktreePath { Text("Worktree: \(path)").monospaced() }
+            if let path = binding.worktreePath {
+                Text("Worktree: \(path)").monospaced()
+                if let url = HydraMissionControlSnapshot.validatedWorktreeURL(path) {
+                    Button("Reveal worktree") {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                    .accessibilityLabel("Reveal worktree for task \(row.id)")
+                }
+            }
             if let elapsed = attempt.measurements?.elapsed {
                 Text("Elapsed: \(elapsed, format: .number.precision(.fractionLength(2))) s")
             }
