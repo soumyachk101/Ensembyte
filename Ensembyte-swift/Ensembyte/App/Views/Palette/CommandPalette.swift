@@ -34,7 +34,7 @@ final class CommandPaletteFocusRestorer {
         target = nil
     }
 
-    func restoreIfNeeded() {
+    func restoreIfNeeded(deferReassert: Bool = false) {
         guard isPendingRestore else { return }
         isPendingRestore = false
         guard let window else {
@@ -45,6 +45,16 @@ final class CommandPaletteFocusRestorer {
         target = nil
         if let savedTarget, savedTarget.window === window, !savedTarget.isHiddenOrHasHiddenAncestor {
             window.makeFirstResponder(savedTarget)
+            if deferReassert {
+                Task { @MainActor [weak window, weak savedTarget] in
+                    await Task.yield()
+                    guard let window, let savedTarget,
+                          savedTarget.window === window,
+                          !savedTarget.isHiddenOrHasHiddenAncestor,
+                          window.firstResponder == nil || window.firstResponder === window else { return }
+                    window.makeFirstResponder(savedTarget)
+                }
+            }
         } else if let current = Self.focusTarget(from: window.firstResponder), current.window !== window {
             window.makeFirstResponder(nil)
         }
@@ -208,8 +218,7 @@ struct CommandPalette: View {
             focusRestorer.captureIfNeeded(from: NSApp.keyWindow)
         }
         .onDisappear {
-            isFocused = false
-            focusRestorer.restoreIfNeeded()
+            focusRestorer.restoreIfNeeded(deferReassert: true)
         }
     }
 
@@ -564,7 +573,8 @@ struct CommandPalette: View {
                 guard !Task.isCancelled, model.isCommandPalettePresented, !searchConversations else { return }
                 if let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
                    textView.isFieldEditor,
-                   textView.delegate is NSTextField {
+                   let field = textView.delegate as? NSView,
+                   field !== focusRestorer.target {
                     return
                 }
                 isFocused = false
