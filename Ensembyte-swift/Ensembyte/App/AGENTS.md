@@ -24,8 +24,8 @@
 - Captures/ supplies app capture modes and fixtures.
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
 - Views/RootView.swift hosts the selected chat, retires hidden columns after runtime eviction, and supplies Mission Control with the enclosing scroll view.
-- Views/Chat/HydraMissionControlView.swift routes live and orphan goal controls and moves keyboard and VoiceOver focus to selected dependency headers.
-- Views/Chat/HydraMissionControlSnapshot.swift indexes checkpoint dependencies, scopes task selection to a goal, and matches orphan recovery checkpoints.
+- Views/Chat/HydraMissionControlView.swift routes live and orphan goal controls, moves keyboard and VoiceOver focus to selected dependency headers, respects Reduce Motion, and validates worktree reveal actions.
+- Views/Chat/HydraMissionControlSnapshot.swift indexes checkpoint dependencies, derives task state summaries, scopes task selection and keyboard traversal, and matches orphan recovery checkpoints.
 - Views/Chat/ArtifactFilePreview.swift checks the owning thread's workspace and renders bounded text, raster images, and PDF pages from authorized bytes.
 - Views/Diff/DiffInspector.swift presents thread changes with path-specific review controls, inline comments, and Reduce Motion.
 - Views/ presents workspace features and their actions.
