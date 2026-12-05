@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host modes.
- * [OUTPUT]: Coordinates projects, threads, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals. Publishes idle runtime evictions.
+ * [OUTPUT]: Coordinates projects, threads, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals. Publishes idle runtime evictions and delivers fixed-copy native thread notifications.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision. Startup and refresh reconcile the Hydra inventory before maintenance.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -1922,7 +1922,7 @@ final class AppModel {
             markRead(id)
             return
         }
-        notify(threadID: id, title: thread.title, body: "Waiting for your decision.")
+        notify(threadID: id, event: .waitingForInput)
         NSApp.requestUserAttention(.informationalRequest)
     }
 
@@ -1962,15 +1962,10 @@ final class AppModel {
         // whether or not the thread is in view.
         let chimed = settings.chimeWhenFinished && status != .interrupted
         if chimed { Chime.finish.play() }
-        guard !isVisible, settings.notifyWhenFinished, let thread = thread(id) else { return }
-        let body = switch status {
-        case .completed: "Finished."
-        case .interrupted: "Stopped."
-        case .failed: "Stopped with an error."
-        case .running: ""
-        }
+        guard !isVisible, settings.notifyWhenFinished, thread(id) != nil,
+              let event = ThreadNotification(finishedTurn: status) else { return }
         // The chime has already sounded, so the banner stays quiet rather than doubling it.
-        notify(threadID: id, title: thread.title, body: body, sound: chimed ? nil : .default)
+        notify(threadID: id, event: event, sound: chimed ? nil : .default)
     }
 
     func markRead(_ id: UUID) {
@@ -2003,16 +1998,45 @@ final class AppModel {
         }
     }
 
-    func notify(threadID: UUID, title: String, body: String, sound: UNNotificationSound? = .default) {
+    enum ThreadNotification {
+        case completed
+        case failed
+        case interrupted
+        case waitingForInput
+        case hydraUpdate
+        case usageLimitReached
+
+        init?(finishedTurn status: TurnStatus) {
+            switch status {
+            case .completed: self = .completed
+            case .failed: self = .failed
+            case .interrupted: self = .interrupted
+            case .running: return nil
+            }
+        }
+
+        func request(threadID: UUID, sound: UNNotificationSound?) -> UNNotificationRequest {
+            let content = UNMutableNotificationContent()
+            content.title = "Ensembyte"
+            content.body = switch self {
+            case .completed: "Finished."
+            case .failed: "Stopped with an error."
+            case .interrupted: "Stopped."
+            case .waitingForInput: "Waiting for your decision."
+            case .hydraUpdate: "Hydra has an update."
+            case .usageLimitReached: "Usage limit reached. Open Ensembyte for details."
+            }
+            content.sound = sound
+            content.userInfo = ["threadID": threadID.uuidString]
+            return UNNotificationRequest(identifier: threadID.uuidString, content: content, trigger: nil)
+        }
+    }
+
+    func notify(threadID: UUID, event: ThreadNotification, sound: UNNotificationSound? = .default) {
         guard !CaptureRun.isEnabled else { return }
         if NSApp.isActive, let thread = thread(threadID), isOnScreen(thread) { return }
         requestNotificationPermission()
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = sound
-        content.userInfo = ["threadID": threadID.uuidString]
-        let request = UNNotificationRequest(identifier: threadID.uuidString, content: content, trigger: nil)
+        let request = event.request(threadID: threadID, sound: sound)
         Task { try? await UNUserNotificationCenter.current().add(request) }
     }
 
