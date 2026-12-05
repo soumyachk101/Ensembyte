@@ -2,7 +2,7 @@
 > L2 | Parent: ../../../AGENTS.md
 
 - AppCommands.swift connects native menu commands to the active workspace and opens Mission Control through its configurable shortcut.
-- AppDelegate.swift routes macOS lifecycle events and starts isolated Debug fixtures before interactive services.
+- AppDelegate.swift routes macOS lifecycle events and notification destinations and starts isolated Debug fixtures before interactive services.
 - AppModel.swift owns the project library and local search scope, releases transcript blocks with idle runtimes, and reconciles startup journals.
 - AppModel+Hydra.swift prepares head worktrees, records landing intent, and protects recovery-owned copies.
 - AppModel+HydraMerge.swift gates candidate publication and checks interrupted requests through the forge.
@@ -28,8 +28,8 @@
 - Views/ presents workspace features and their actions.
 - Views/Terminal/TerminalStore.swift owns shared in-memory shells and binds reconnect to the ended session and workspace.
 - Views/Terminal/TerminalPanel.swift hosts the shared terminal in chat and resolves the current directory for shell actions.
-- Views/Palette/CommandPalette.swift routes commands and switches to explicit conversation search.
-- Views/Palette/ConversationSearchView.swift filters and pages redacted conversation and artifact excerpts, rechecks library scope, and controls the rebuildable search cache.
+- Views/Palette/CommandPalette.swift routes commands by stable identity, rechecks live selection, and switches to explicit conversation search.
+- Views/Palette/ConversationSearchView.swift filters and pages redacted conversation and artifact excerpts, rechecks library scope, and shares keyboard dismissal with the command palette.
 - Window/ coordinates native windows and window-owned state.
 - Views/Chat/TimelineBlockPositions.swift resolves scroll anchors against the displayed block snapshot and preserves repeated-ID ordering.
 

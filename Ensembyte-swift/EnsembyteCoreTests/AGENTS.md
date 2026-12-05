@@ -69,4 +69,6 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - WorkspaceArchiveTests.swift checks portable archive validation, redaction, independent thread identities, and interrupted import recovery.
 - WorkspaceFileBoundaryTests.swift tests native and IDE workspace access, redacted denials, and bounded file reads and edits.
 - ZaiResetConfirmTests.swift tests usage reset confirmation from allowance windows.
+- CommandPaletteSelectionTests.swift checks stable command selection, bounded movement, and the removal of stale identities.
+
 [PROTOCOL]: Update this header on change, then check AGENTS.md

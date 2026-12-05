@@ -6,17 +6,38 @@
  */
 import SwiftUI
 
+nonisolated struct CommandPaletteSelection {
+    private(set) var id: String?
+
+    mutating func update(_ available: [String], reset: Bool) {
+        if reset { id = available.first }
+        else if let id, !available.contains(id) { self.id = nil }
+    }
+
+    mutating func select(_ id: String) { self.id = id }
+
+    mutating func move(_ offset: Int, through available: [String]) {
+        guard !available.isEmpty else { return }
+        guard let id, let current = available.firstIndex(of: id) else {
+            self.id = offset < 0 ? available.last : available.first
+            return
+        }
+        self.id = available[min(available.count - 1, max(0, current + offset))]
+    }
+}
+
 struct CommandPalette: View {
     @Environment(AppModel.self) private var model
 
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var query = ""
-    @State private var selection = 0
+    @State private var selection = CommandPaletteSelection()
     @State private var searchConversations = false
     /// The rows for the query as the library stands: built when either changes, not on
     /// every arrow key or selection change.
     @State private var items: [Item] = []
+    @State private var resultsQuery = ""
     @FocusState private var isFocused: Bool
 
     private struct ResultsKey: Equatable {
@@ -25,6 +46,9 @@ struct CommandPalette: View {
         var projects: [Project]
         var selectedThreadID: UUID?
         var finishActionTitle: String
+        var libraryReady: Bool
+        var reviewThreadIDs: [UUID]
+        var hasInterruptedGoals: Bool
     }
 
     private struct Item: Identifiable {
@@ -34,6 +58,8 @@ struct CommandPalette: View {
         var icon: ProjectIcon?
         let symbol: String
         var shortcut: String?
+        var disabledReason: String?
+        var isCurrent: () -> Bool = { true }
         let perform: () -> Void
     }
 
@@ -68,13 +94,13 @@ struct CommandPalette: View {
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($isFocused)
-                    .onSubmit { run(items) }
+                    .onSubmit { if let id = selection.id { run(id) } }
                     .onKeyPress(.upArrow) {
-                        selection = max(0, selection - 1)
+                        selection.move(-1, through: enabledIDs)
                         return .handled
                     }
                     .onKeyPress(.downArrow) {
-                        selection = min(max(0, items.count - 1), selection + 1)
+                        selection.move(1, through: enabledIDs)
                         return .handled
                     }
                     .onKeyPress(.escape) {
@@ -83,6 +109,12 @@ struct CommandPalette: View {
                     }
                 Button("Search Content") { searchConversations = true }
                     .help("Search locally stored conversations and artifacts")
+                Button(action: close) {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("Close command palette")
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 15)
@@ -98,33 +130,55 @@ struct CommandPalette: View {
                     .padding(.horizontal, 18)
                     .padding(.bottom, 16)
             } else {
-                VStack(spacing: 2) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        row(item, isSelected: index == selection)
-                            // Hovering moves the selection, so the pointer and the
-                            // arrow keys never disagree about what Return will run.
-                            .onHover { hovering in
-                                if hovering { selection = index }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(spacing: 2) {
+                            ForEach(items) { item in
+                                Button { run(item.id) } label: {
+                                    row(item, isSelected: item.id == selection.id)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(item.disabledReason != nil)
+                                .accessibilityAddTraits(item.id == selection.id ? .isSelected : [])
+                                .id(item.id)
+                                .onHover { if $0, item.disabledReason == nil { selection.select(item.id) } }
                             }
-                            .onTapGesture {
-                                selection = index
-                                run(items)
-                            }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.bottom, 6)
+                    }
+                    .frame(maxHeight: min(420, CGFloat(items.count * 44 + 6)))
+                    .onChange(of: selection.id) { _, id in
+                        if let id { proxy.scrollTo(id) }
                     }
                 }
-                .padding(.horizontal, 6)
-                .padding(.bottom, 6)
             }
         }
         .onAppear { isFocused = true }
-        .onChange(of: query) { selection = 0 }
         .onChange(of: ResultsKey(
             query: query, threads: model.threads, projects: model.projects,
-            selectedThreadID: model.selectedThreadID, finishActionTitle: model.finishActionTitle
-        ), initial: true) { _, _ in
+            selectedThreadID: model.selectedThreadID, finishActionTitle: model.finishActionTitle,
+            libraryReady: libraryReady, reviewThreadIDs: reviewThreadIDs,
+            hasInterruptedGoals: !model.orphanHydraRecoveries.isEmpty
+        ), initial: true) { previous, current in
+            let initial = items.isEmpty && selection.id == nil && previous == current
             items = results
+            resultsQuery = current.query
+            selection.update(enabledIDs, reset: initial || previous.query != current.query)
         }
     }
+
+    private var libraryReady: Bool { model.isLibraryLoaded && !model.isTransferringWorkspace }
+
+    private var reviewThreadIDs: [UUID] {
+        guard libraryReady else { return [] }
+        return model.liveRuntimes.compactMap { runtime in
+            guard !runtime.approvals.isEmpty, model.workspaceNavigationThread(runtime.threadID) != nil else { return nil }
+            return runtime.threadID
+        }.sorted { $0.uuidString < $1.uuidString }
+    }
+
+    private var enabledIDs: [String] { items.filter { $0.disabledReason == nil }.map(\.id) }
 
     private func row(_ item: Item, isSelected: Bool) -> some View {
         HStack(spacing: 12) {
@@ -140,7 +194,7 @@ struct CommandPalette: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.title)
                     .lineLimit(1)
-                if let subtitle = item.subtitle {
+                if let subtitle = item.disabledReason ?? item.subtitle {
                     Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -159,21 +213,29 @@ struct CommandPalette: View {
         .padding(.vertical, 8)
         .background(isSelected ? AnyShapeStyle(.tint.opacity(0.16)) : AnyShapeStyle(Color.clear), in: .rect(cornerRadius: 12, style: .continuous))
         .contentShape(.rect)
-        // A tap gesture on its own is invisible to VoiceOver: the row reads as one
-        // element that says it can be run, and says which one Return will run.
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 
     private var results: [Item] {
+        let model = model
+        let libraryReady = model.isLibraryLoaded && !model.isTransferringWorkspace
         let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
         // Chords come from the shortcut store, so the column never shows a key the user
         // has remapped away, and shows nothing at all once a chord is cleared.
+        let canCreateThread = { model.isLibraryLoaded && !model.isTransferringWorkspace && model.currentProject != nil }
+        let newThreadReason: String? = if !libraryReady {
+            "Wait for the workspace library."
+        } else if model.currentProject == nil {
+            "Add a project first."
+        } else {
+            nil
+        }
         var actions = [
-            Item(id: "new-thread", title: "New thread", symbol: "square.and.pencil", shortcut: ShortcutStore.label(for: .newThread)) {
+            Item(id: "new-thread", title: "New thread", symbol: "square.and.pencil", shortcut: ShortcutStore.label(for: .newThread),
+                 disabledReason: newThreadReason, isCurrent: canCreateThread) {
                 model.newThread()
             },
-            Item(id: "new-worktree", title: "New thread in worktree", symbol: "arrow.triangle.branch", shortcut: ShortcutStore.label(for: .newWorktreeThread)) {
+            Item(id: "new-worktree", title: "New thread in worktree", symbol: "arrow.triangle.branch",
+                 shortcut: ShortcutStore.label(for: .newWorktreeThread), disabledReason: newThreadReason, isCurrent: canCreateThread) {
                 model.newThread(workspace: .worktree)
             },
             Item(id: "add-project", title: "Add project", symbol: "folder.badge.plus", shortcut: ShortcutStore.label(for: .addProject)) {
@@ -183,24 +245,75 @@ struct CommandPalette: View {
                 GitHubClonePanel.shared.present(model: model)
             },
         ]
-        if let threadID = model.selectedThreadID {
-            let runtime = model.runtime(for: threadID)
-            actions.append(Item(id: "terminal", title: "Toggle terminal", symbol: "terminal", shortcut: ShortcutStore.label(for: .toggleTerminal)) {
-                runtime.isTerminalVisible.toggle()
-            })
-            actions.append(Item(id: "changes", title: "Toggle changes", symbol: "plusminus", shortcut: ShortcutStore.label(for: .toggleChanges)) {
-                runtime.toggleDiff()
-            })
-            actions.append(Item(id: "hydra-panel", title: "Toggle Hydra panel", symbol: "eye.slash", shortcut: ShortcutStore.label(for: .toggleHydraPanel)) {
-                withAnimation(.easeInOut(duration: 0.25)) { runtime.isHydraPanelHidden.toggle() }
-            })
-            actions.append(Item(id: "finish", title: model.finishActionTitle, symbol: model.finishActionSymbol, shortcut: ShortcutStore.label(for: .finishThread)) {
-                model.finishSelectedThread()
-            })
+        let threadID = model.selectedThreadID
+        let selectedReason: String? = if !libraryReady {
+            "Wait for the workspace library."
+        } else if threadID == nil {
+            "Select a thread."
+        } else {
+            nil
         }
+        let context = threadID?.uuidString ?? "unselected"
+        let canRunInSelectedThread = {
+            guard model.isLibraryLoaded, !model.isTransferringWorkspace,
+                  let threadID, model.selectedThreadID == threadID,
+                  model.thread(threadID)?.isArchived == false else { return false }
+            return true
+        }
+        let finishTitle = model.finishActionTitle
+        actions += [
+            Item(id: "terminal-\(context)", title: "Toggle terminal", symbol: "terminal", shortcut: ShortcutStore.label(for: .toggleTerminal),
+                 disabledReason: selectedReason, isCurrent: canRunInSelectedThread) {
+                if let threadID { model.runtime(for: threadID).isTerminalVisible.toggle() }
+            },
+            Item(id: "changes-\(context)", title: "Toggle changes", symbol: "plusminus", shortcut: ShortcutStore.label(for: .toggleChanges),
+                 disabledReason: selectedReason, isCurrent: canRunInSelectedThread) {
+                if let threadID { model.runtime(for: threadID).toggleDiff() }
+            },
+            Item(id: "review-\(context)", title: "Review thread changes", symbol: "checkmark.bubble",
+                 disabledReason: selectedReason, isCurrent: canRunInSelectedThread) {
+                if let threadID { model.runtime(for: threadID).showThreadDiff() }
+            },
+            Item(id: "hydra-panel-\(context)", title: "Toggle Hydra panel", symbol: "eye.slash",
+                 shortcut: ShortcutStore.label(for: .toggleHydraPanel), disabledReason: selectedReason, isCurrent: canRunInSelectedThread) {
+                if let threadID {
+                    withAnimation(.easeInOut(duration: 0.25)) { model.runtime(for: threadID).isHydraPanelHidden.toggle() }
+                }
+            },
+            Item(id: "finish-\(context)", title: finishTitle, symbol: model.finishActionSymbol,
+                 shortcut: ShortcutStore.label(for: .finishThread), disabledReason: selectedReason,
+                 isCurrent: { canRunInSelectedThread() && model.finishActionTitle == finishTitle }) {
+                model.finishSelectedThread()
+            },
+            Item(id: "mission-control", title: "Hydra Mission Control", symbol: "point.3.connected.trianglepath.dotted",
+                 shortcut: ShortcutStore.label(for: .openHydraMissionControl), disabledReason: libraryReady ? nil : "Wait for the workspace library.",
+                 isCurrent: { model.isLibraryLoaded && !model.isTransferringWorkspace }) {
+                model.isHydraMissionControlPresented = true
+            },
+        ]
         actions.append(Item(id: "settings", title: "Settings", symbol: "gearshape", shortcut: ShortcutStore.label(for: .openSettings)) {
             WindowManager.shared.showSettings()
         })
+
+        let queuedReviews = reviewThreadIDs.compactMap { id -> Item? in
+            guard let thread = model.workspaceNavigationThread(id) else { return nil }
+            return Item(id: "approval-review-\(id)", title: "Review approval in \(thread.title)",
+                        subtitle: model.project(thread.projectID)?.name, symbol: "checkmark.shield", isCurrent: {
+                guard model.isLibraryLoaded, !model.isTransferringWorkspace,
+                      model.workspaceNavigationThread(id, in: thread.projectID) != nil,
+                      let runtime = model.existingRuntime(for: id) else { return false }
+                return !runtime.approvals.isEmpty
+            }) {
+                if model.navigateToWorkspaceThread(id, in: thread.projectID) { WindowManager.shared.hideSettings() }
+            }
+        }
+        if !model.orphanHydraRecoveries.isEmpty {
+            actions.insert(Item(id: "review-goal-recovery", title: "Review interrupted Hydra goals", symbol: "exclamationmark.triangle",
+                                isCurrent: { !model.orphanHydraRecoveries.isEmpty }) {
+                model.isHydraMissionControlPresented = true
+            }, at: 0)
+        }
+        actions.insert(contentsOf: queuedReviews, at: 0)
 
         let matchingActions = needle.isEmpty ? actions : actions.filter { $0.title.lowercased().contains(needle) }
         let threads = model.threads
@@ -208,25 +321,44 @@ struct CommandPalette: View {
             .sorted { $0.updatedAt > $1.updatedAt }
             .prefix(needle.isEmpty ? 6 : 10)
             .map { thread in
-                Item(id: thread.id.uuidString, title: thread.title, subtitle: model.project(thread.projectID)?.name, symbol: "bubble.left") {
-                    WindowManager.shared.hideSettings()
-                    model.selectedThreadID = thread.id
+                Item(id: "thread-\(thread.id)", title: thread.title, subtitle: model.project(thread.projectID)?.name,
+                     symbol: "bubble.left", isCurrent: {
+                    guard model.isLibraryLoaded, !model.isTransferringWorkspace,
+                          let live = model.workspaceNavigationThread(thread.id, in: thread.projectID) else { return false }
+                    return !live.isInPanel
+                }) {
+                    if model.navigateToWorkspaceThread(thread.id, in: thread.projectID) { WindowManager.shared.hideSettings() }
                 }
             }
         let projects = needle.isEmpty ? [] : model.projects
-            .filter { $0.name.lowercased().contains(needle) }
-            .map { project in
-                Item(id: project.id.uuidString, title: "New thread in \(project.name)", subtitle: project.path, icon: project.icon, symbol: "folder") {
-                    model.newThread(in: project)
-                }
+            .filter {
+                $0.name.lowercased().contains(needle) || "open \($0.name)".lowercased().contains(needle)
+                    || "new thread in \($0.name)".lowercased().contains(needle)
             }
-        let ordered = needle.isEmpty ? Array(threads) + matchingActions : matchingActions + Array(threads) + projects
+            .flatMap { project in
+                let available = { model.isLibraryLoaded && !model.isTransferringWorkspace && model.project(project.id) != nil }
+                return [
+                    Item(id: "project-\(project.id)", title: "Open \(project.name)", icon: project.icon,
+                         symbol: "folder", isCurrent: available) {
+                        model.navigateToWorkspaceProject(project.id)
+                        WindowManager.shared.hideSettings()
+                    },
+                    Item(id: "new-project-thread-\(project.id)", title: "New thread in \(project.name)", icon: project.icon,
+                         symbol: "square.and.pencil", isCurrent: available) {
+                        if let current = model.project(project.id) { model.newThread(in: current) }
+                    },
+                ]
+            }
+        let ordered = needle.isEmpty ? Array(threads) + matchingActions : matchingActions + projects + Array(threads)
         return Array(ordered.prefix(12))
     }
 
-    private func run(_ items: [Item]) {
-        guard items.indices.contains(selection) else { return }
-        let item = items[selection]
+    private func run(_ id: String) {
+        guard resultsQuery == query, let item = items.first(where: { $0.id == id }), item.disabledReason == nil else { return }
+        guard item.isCurrent() else {
+            model.showToast("This command is no longer available.")
+            return
+        }
         close()
         item.perform()
     }
