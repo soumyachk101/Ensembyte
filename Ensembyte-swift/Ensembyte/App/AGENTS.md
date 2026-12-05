@@ -23,9 +23,11 @@
 - Browser/ owns the in-app browser state and presentation.
 - Captures/ supplies app capture modes and fixtures.
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
-- Views/ presents workspace features and their actions.
 - Views/Chat/HydraMissionControlView.swift routes live goal controls through the lead runtime and orphan recovery through AppModel.
 - Views/Chat/HydraMissionControlSnapshot.swift projects dependencies and matches displayed checkpoints against current orphan recovery.
+- Views/ presents workspace features and their actions.
+- Views/Terminal/TerminalStore.swift owns shared in-memory shells and binds reconnect to the ended session and workspace.
+- Views/Terminal/TerminalPanel.swift hosts the shared terminal in chat and resolves the current directory for shell actions.
 - Views/Palette/CommandPalette.swift routes commands and switches to explicit conversation search.
 - Views/Palette/ConversationSearchView.swift filters and pages redacted conversation and artifact excerpts, rechecks library scope, and controls the rebuildable search cache.
 - Window/ coordinates native windows and window-owned state.

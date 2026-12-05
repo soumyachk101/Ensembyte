@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses Git working changes, DiffParser, and RevertPreview line counts.
- * [OUTPUT]: Provides IDEChangesColumn for the current workspace diff.
- * [POS]: Owns the Changes tab's polling and selected diff within IDESectionView.
+ * [INPUT]: Uses Git working changes, persisted tool edits, IDEEditorStore, and IDEHunkReview.
+ * [OUTPUT]: Previews workspace diffs and offers decisions for exact AI hunks.
+ * [POS]: Binds the Changes tab's displayed file revision to the active workspace and thread.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -14,13 +14,25 @@ struct IDEChangesColumn: View {
     let directory: String
     let store: IDEEditorStore
 
+    @Environment(AppModel.self) private var model
     @State private var files: [DiffFile] = []
     @State private var selectedDiffPath: String?
     @State private var hasLoaded = false
-    @State private var isPolling = false
-    /// The directory the pane is pointed at now: an in-flight poll captures the
-    /// one it started against and drops its result once this has moved on.
-    @State private var currentDirectory = ""
+    @State private var reviews: [Int: IDEHunkReview.Review] = [:]
+    @State private var accepted: [Int: IDEHunkReview.Review] = [:]
+    @State private var decisionTask: Task<Void, Never>?
+    @State private var reviewMessage: String?
+
+    private struct Scope: Equatable {
+        let directory: String
+        let threadID: UUID?
+    }
+
+    private var scope: Scope { Scope(directory: directory, threadID: model.selectedThreadID) }
+
+    private func isCurrent(_ scope: Scope) -> Bool {
+        !Task.isCancelled && model.workingDirectory == scope.directory && model.selectedThreadID == scope.threadID
+    }
 
     @ViewBuilder
     var body: some View {
@@ -41,19 +53,22 @@ struct IDEChangesColumn: View {
                 }
             }
         }
-        // The loop runs while the pane is on screen and this tab is selected;
-        // the task cancels when the view disappears, so switching tabs stops
-        // it, and `isPolling` keeps one poll in flight at a time.
-        .task(id: directory) {
-            currentDirectory = directory
+        .task(id: scope) {
+            let scope = self.scope
+            decisionTask?.cancel()
+            files = []
+            selectedDiffPath = nil
+            hasLoaded = false
+            reviews = [:]
+            accepted = [:]
+            reviewMessage = nil
+            await store.loadState()
             while !Task.isCancelled {
-                guard !isPolling else { break }
-                isPolling = true
-                await poll()
-                isPolling = false
+                await poll(scope)
                 try? await Task.sleep(for: .seconds(2))
             }
         }
+        .onDisappear { decisionTask?.cancel() }
     }
 
     /// The list's header line: the grand total of changed files and their
@@ -142,7 +157,11 @@ struct IDEChangesColumn: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
+            guard selectedDiffPath != file.path else { return }
             selectedDiffPath = file.path
+            reviews = [:]
+            accepted = [:]
+            reviewMessage = nil
         }
         .accessibilityLabel("\(file.path), plus \(file.additions) lines, minus \(file.deletions) lines")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -151,10 +170,30 @@ struct IDEChangesColumn: View {
     private func diffBody(for file: DiffFile) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(file.hunks) { hunk in
-                    Text(hunk.header)
+                if let reviewMessage {
+                    Text(reviewMessage)
                         .foregroundStyle(Chrome.secondaryText)
-                        .padding(.vertical, 2)
+                        .padding(.bottom, 6)
+                }
+                ForEach(file.hunks) { hunk in
+                    HStack {
+                        Text(hunk.header)
+                            .foregroundStyle(Chrome.secondaryText)
+                        if let review = reviews[hunk.id], review.workspace == directory,
+                           review.proposal.threadID == model.selectedThreadID {
+                            Spacer()
+                            if accepted[hunk.id] == review {
+                                Text("Accepted").foregroundStyle(Chrome.secondaryText)
+                            } else {
+                                Button("Accept") { decide(.apply, review: review, hunkID: hunk.id, file: file) }
+                                    .accessibilityHint(Text(hunk.header))
+                                Button("Reject") { decide(.reject, review: review, hunkID: hunk.id, file: file) }
+                                    .accessibilityHint(Text(hunk.header))
+                            }
+                        }
+                    }
+                    .disabled(decisionTask != nil)
+                    .padding(.vertical, 2)
                     ForEach(hunk.lines) { line in
                         diffLine(line)
                     }
@@ -224,11 +263,16 @@ struct IDEChangesColumn: View {
     /// One poll: the patch answers the hunks, the numstat answers the counts a
     /// truncated patch would leave off, and the status-only paths (untracked
     /// files) come in so the list matches what the working tree shows.
-    private func poll() async {
-        // A thread switch cancels the poll loop but not this in-flight work, so capture the
-        // directory this poll started with and re-check it before committing below.
-        let startedIn = directory
-        let git = Git(directory)
+    private func poll(_ scope: Scope) async {
+        let selectedPath = selectedDiffPath
+        let git = Git(scope.directory)
+        var reviewInput: (root: String, disk: IDEFileIO.OpenedFile)?
+        if let selectedPath, !store.recoveryBlocked,
+           let root = try? await git.repositoryRoot().path,
+           let path = IDEHunkReview.targetPath(selectedPath, repositoryRoot: root),
+           let disk = await IDEFileIO.loadTextFile(path, workspace: scope.directory) {
+            reviewInput = (root, disk)
+        }
         let changes = await git.workingChanges()
         var parsed = DiffParser.parse(changes.patch)
 
@@ -263,12 +307,96 @@ struct IDEChangesColumn: View {
             .filter { !listed.contains($0) }
             .map { DiffFile(path: $0, change: .added, isBinary: false, hunks: []) }
 
-        // A stale poll from the previous thread's directory must not write onto the new one.
-        guard startedIn == currentDirectory else { return }
+        var prepared: [Int: IDEHunkReview.Review] = [:]
+        if let reviewInput, let file = parsed.first(where: { $0.path == selectedPath }),
+           isCurrent(scope), let proposals = proposals(in: scope), !proposals.isEmpty,
+           await hasUnstagedReviewPath(file.path, git: git) {
+            prepared = (try? await IDEHunkReview.prepareDisplayed(
+                file, repositoryRoot: reviewInput.root, workspace: scope.directory, proposals: proposals,
+                matching: reviewInput.disk
+            )) ?? [:]
+        }
+
+        guard isCurrent(scope) else { return }
         if let selectedDiffPath, !parsed.contains(where: { $0.path == selectedDiffPath }) {
             self.selectedDiffPath = nil
         }
+        reviews = selectedPath == selectedDiffPath ? prepared : [:]
+        accepted = accepted.filter { reviews[$0.key] == $0.value }
         files = parsed
         hasLoaded = true
+    }
+
+    private func proposals(in scope: Scope) -> [IDEHunkReview.Proposal]? {
+        guard let threadID = scope.threadID, isCurrent(scope),
+              let thread = model.thread(threadID), !thread.isArchived else { return nil }
+        let runtime = model.runtime(for: threadID)
+        guard !runtime.isLoadingHistory, !runtime.isRunning, !runtime.hasWorkingHeads, !runtime.isReverting else { return nil }
+        return runtime.entries.flatMap { entry -> [IDEHunkReview.Proposal] in
+            guard let turnID = entry.turnID, case .tool(let tool) = entry.item.content else { return [] }
+            return tool.edits.enumerated().map { index, edit in
+                var evidence = edit
+                if tool.status != .completed { evidence.diff = nil }
+                return IDEHunkReview.Proposal(
+                    threadID: threadID, turnID: turnID, itemID: entry.id, editIndex: index, edit: evidence
+                )
+            }
+        }
+    }
+
+    private func hasUnstagedReviewPath(_ path: String, git: Git) async -> Bool {
+        guard let staged = try? await git.output([
+            "diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff",
+        ]) else { return false }
+        return !staged.split(separator: "\0").contains { String($0).caseInsensitiveCompare(path) == .orderedSame }
+    }
+
+    private func decide(_ decision: IDEHunkReview.Decision, review: IDEHunkReview.Review, hunkID: Int, file: DiffFile) {
+        guard decisionTask == nil else { return }
+        let scope = self.scope
+        reviewMessage = nil
+        decisionTask = Task { @MainActor in
+            defer { decisionTask = nil }
+            let git = Git(scope.directory)
+            let root = try? await git.repositoryRoot().path
+            let changes = await git.workingChanges()
+            let current = DiffParser.parse(changes.patch).first { $0.path == file.path }
+            let unstaged = await hasUnstagedReviewPath(file.path, git: git)
+            guard isCurrent(scope), selectedDiffPath == file.path else { return }
+            guard let root, IDEHunkReview.targetPath(file.path, repositoryRoot: root) == review.path,
+                  unstaged, let current, current.change == file.change, current.oldPath == file.oldPath,
+                  current.isBinary == file.isBinary, current.hunks == file.hunks,
+                  reviews[hunkID] == review, let proposals = proposals(in: scope) else {
+                reviewMessage = "The hunk changed. Review the latest diff."
+                return
+            }
+            guard !store.recoveryBlocked, !hasDirtyBuffer(for: review) else {
+                reviewMessage = "Resolve the file’s editor draft before reviewing this hunk."
+                return
+            }
+            do {
+                try IDEHunkReview.decide(decision, review: review, workspace: scope.directory, proposals: proposals)
+                switch decision {
+                case .apply:
+                    accepted[hunkID] = review
+                case .reject:
+                    reviews = [:]
+                    await poll(scope)
+                }
+            } catch {
+                reviewMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func hasDirtyBuffer(for review: IDEHunkReview.Review) -> Bool {
+        let access = WorkspaceFileAccess(root: review.workspace)
+        guard let target = try? access.authorize(review.path, operation: .read) else { return true }
+        return store.openFiles.contains { buffer in
+            guard buffer.isDirty else { return false }
+            if buffer.path.caseInsensitiveCompare(review.path) == .orderedSame { return true }
+            guard let url = try? access.authorize(buffer.path, operation: .read) else { return false }
+            return url.path.caseInsensitiveCompare(target.path) == .orderedSame
+        }
     }
 }
