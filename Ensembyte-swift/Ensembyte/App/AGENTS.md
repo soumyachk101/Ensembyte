@@ -3,7 +3,7 @@
 
 - AppCommands.swift connects native menu commands to the active workspace and opens Mission Control through its configurable shortcut.
 - AppDelegate.swift routes macOS lifecycle events and notification destinations and starts isolated Debug fixtures before interactive services.
-- AppModel.swift owns the project library and local search scope, releases transcript blocks with idle runtimes, and reconciles startup journals.
+- AppModel.swift owns library and search scope, releases idle runtimes, reconciles startup journals, and delivers fixed-copy thread notifications.
 - AppModel+Hydra.swift prepares head worktrees, records landing intent, and protects recovery-owned copies.
 - AppModel+HydraMerge.swift gates candidate publication and checks interrupted requests through the forge.
 - AppModel+HydraPairs.swift applies configured provider pairs to chat model selection.
