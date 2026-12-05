@@ -191,12 +191,16 @@ final class LanguageServerSession {
         let start: Position
         let end: Position
 
+        init(start: Position, end: Position) {
+            self.start = start
+            self.end = end
+        }
+
         fileprivate init?(_ raw: JSONValue?) {
             guard let start = Position(raw?["start"]), let end = Position(raw?["end"]),
                   start.line < end.line || (start.line == end.line && start.character <= end.character)
             else { return nil }
-            self.start = start
-            self.end = end
+            self.init(start: start, end: end)
         }
     }
 

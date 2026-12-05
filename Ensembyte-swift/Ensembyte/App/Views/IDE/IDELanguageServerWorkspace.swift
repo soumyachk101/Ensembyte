@@ -10,6 +10,14 @@ import Observation
 @MainActor
 @Observable
 final class IDELanguageServerWorkspace {
+    enum Failure: LocalizedError {
+        case unsupportedSynchronization
+
+        var errorDescription: String? {
+            "The language server cannot synchronize this editor. Built-in highlighting and navigation are still available."
+        }
+    }
+
     struct Scope: Equatable, Hashable, Identifiable {
         let projectID: UUID
         let path: String
@@ -78,13 +86,16 @@ final class IDELanguageServerWorkspace {
             self.stop()
         }
         do {
-            _ = try await lease.session.start(approvedExecutable: executable, workspace: scope.path, isAuthorized: {
+            let capabilities = try await lease.session.start(approvedExecutable: executable, workspace: scope.path, isAuthorized: {
                 [weak self, weak lease] path in
                 guard let self, let lease, self.lease === lease, scope.path == path, isCurrent() else { return false }
                 return self.approvals.isApproved(executable, projectID: scope.projectID, workspacePath: path)
             }, makeTransport: makeTransport)
             try Task.checkCancellation()
             guard self.lease === lease else { throw CancellationError() }
+            guard IDELanguageServerTools.supportsDocumentSync(capabilities) else {
+                throw Failure.unsupportedSynchronization
+            }
             ready = true
         } catch {
             if self.lease === lease { stop() }

@@ -51,6 +51,16 @@ final class IDELanguageServerWorkspaceTests: XCTestCase {
         XCTAssertNil(server.definitionPath(file, in: scope, from: session))
         XCTAssertNil(server.diagnostic(for: file.path, in: scope))
         XCTAssertEqual(transport.closes, 1)
+
+        let unsupported = Transport(syncKind: 0)
+        do {
+            try await server.start(approval.executable, in: scope, isCurrent: { true },
+                                   makeTransport: { _, _, _, _ in unsupported })
+            XCTFail("Expected an unsupported synchronization error")
+        } catch IDELanguageServerWorkspace.Failure.unsupportedSynchronization {
+            XCTAssertNil(server.session(for: scope))
+            XCTAssertEqual(unsupported.closes, 1)
+        }
     }
 
     func testDefinitionSelectionRequiresExactUnchangedTextAndScalarBoundaries() throws {
@@ -72,9 +82,13 @@ final class IDELanguageServerWorkspaceTests: XCTestCase {
         var onRequest: ((RPCID, String, JSONValue) -> Void)?
         var onClose: ((String) -> Void)?
         var closes = 0
+        let syncKind: Int
+
+        init(syncKind: Int = 1) { self.syncKind = syncKind }
+
         func start() throws {}
         func request(_ method: String, _ params: JSONValue, timeout: Duration?) async throws -> JSONValue {
-            ["capabilities": ["textDocumentSync": 1]]
+            ["capabilities": ["textDocumentSync": .int(syncKind)]]
         }
         func notify(_ method: String, _ params: JSONValue) {}
         func reject(_ id: RPCID) {}
