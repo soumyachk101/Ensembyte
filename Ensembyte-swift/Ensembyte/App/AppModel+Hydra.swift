@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider routes, thread runtimes, goal checkpoints, and Git worktrees.
- * [OUTPUT]: Prepares heads, gates graph worktree and patch effects, and excludes recovery-owned copies from startup cleanup.
+ * [OUTPUT]: Prepares heads, gates graph worktree and patch effects, validates Mission Control worktree reveal ownership, and excludes recovery-owned copies from startup cleanup.
  * [POS]: Connects the lead's thread to its heads and owns their checkout preparation.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -1563,7 +1563,70 @@ extension AppModel {
         }
     }
 
-    static func isHydraGraphWorktree(named name: String) -> Bool {
+    func authorizedHydraWorktreeURL(
+        for checkpoint: HydraGoalCheckpoint,
+        taskID: String,
+        attemptID: UUID,
+        authoritativeCheckpoint: HydraGoalCheckpoint?,
+        worktreesDirectory: URL = Storage.worktreesDirectory
+    ) -> URL? {
+        HydraMissionControlSnapshot.validatedWorktreeURL(
+            for: checkpoint,
+            taskID: taskID,
+            attemptID: attemptID,
+            authority: .init(
+                authoritativeCheckpoint: authoritativeCheckpoint,
+                projects: projects,
+                threads: threads,
+                worktreesDirectory: worktreesDirectory
+            )
+        )
+    }
+
+    @discardableResult
+    func revealAuthorizedHydraWorktree(
+        for checkpoint: HydraGoalCheckpoint,
+        taskID: String,
+        attemptID: UUID,
+        worktreesDirectory: URL = Storage.worktreesDirectory,
+        reveal: @MainActor (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+    ) async -> Bool {
+        let leadID = checkpoint.leadThreadID
+        if let runtime = existingRuntime(for: leadID), runtime.hydraGoalJournalFailure != nil {
+            showToast("This Hydra checkpoint cannot be verified. Refresh goals before continuing.")
+            return false
+        }
+        let storeCheckpoint = try? await hydraGoalStore.load(leadThreadID: leadID)
+        let currentRuntime = existingRuntime(for: leadID)
+        if let currentRuntime, currentRuntime.hydraGoalJournalFailure != nil {
+            showToast("This Hydra checkpoint cannot be verified. Refresh goals before continuing.")
+            return false
+        }
+        let authoritativeCheckpoint: HydraGoalCheckpoint?
+        if let currentRuntime, let live = currentRuntime.persistedHydraGoal {
+            guard storeCheckpoint == live else {
+                showToast("The Hydra checkpoint changed. Refresh goals before continuing.")
+                return false
+            }
+            authoritativeCheckpoint = live
+        } else {
+            authoritativeCheckpoint = storeCheckpoint
+        }
+        guard let url = authorizedHydraWorktreeURL(
+            for: checkpoint,
+            taskID: taskID,
+            attemptID: attemptID,
+            authoritativeCheckpoint: authoritativeCheckpoint,
+            worktreesDirectory: worktreesDirectory
+        ) else {
+            showToast("This worktree could not be authorized for reveal. Refresh goals before continuing.")
+            return false
+        }
+        reveal(url)
+        return true
+    }
+
+    nonisolated static func isHydraGraphWorktree(named name: String) -> Bool {
         let prefix = "hydra-"
         guard name.hasPrefix(prefix) else { return false }
         let suffix = name.dropFirst(prefix.count)

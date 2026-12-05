@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Reads the live Hydra runtime, committed journals, and AppModel orphan recovery state.
- * [OUTPUT]: Presents paged goals, keyboard and VoiceOver dependency navigation, dense-graph task summaries, Reduce Motion scrolling, evidence, and authorized goal/worktree actions.
- * [POS]: Routes live controls through the lead runtime and orphan controls through AppModel's scoped recovery actions.
+ * [OUTPUT]: Presents paged goals, keyboard and VoiceOver dependency navigation, dense-graph task summaries, Reduce Motion scrolling, evidence, and ownership-revalidated worktree actions.
+ * [POS]: Routes live controls through the lead runtime and orphan/worktree actions through AppModel's scoped authorization checks.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -149,8 +149,13 @@ private struct HydraMissionGoalView: View {
                 let snapshot = HydraMissionControlSnapshot(checkpoint: checkpoint)
                 let orphanCheckpoint = snapshot.orphanRecoveryCheckpoint(lead: thread, current: recovery?.checkpoint)
                 let controlsAvailable = liveCheckpoint != nil && runtime?.hydraGoalJournalFailure == nil && failure == nil
-                goal(snapshot, controlsAvailable: controlsAvailable, recovery: recovery,
-                     orphanCheckpoint: failure == nil && !isLoading ? orphanCheckpoint : nil)
+                let recoveryMatches = recovery?.checkpoint.map { $0 == checkpoint } ?? true
+                let authoritativeCheckpoint: HydraGoalCheckpoint? =
+                    runtime?.hydraGoalJournalFailure == nil && failure == nil && recoveryMatches
+                    ? (liveCheckpoint ?? (isLoading ? nil : diskCheckpoint))
+                    : nil
+                goal(snapshot, controlsAvailable: controlsAvailable, authoritativeCheckpoint: authoritativeCheckpoint,
+                     recovery: recovery, orphanCheckpoint: failure == nil && !isLoading ? orphanCheckpoint : nil)
                     .id(checkpoint.id)
                     .confirmationDialog(
                         "Cancel this Hydra goal?", isPresented: $isConfirmingCancel,
@@ -173,6 +178,7 @@ private struct HydraMissionGoalView: View {
 
     private func goal(
         _ snapshot: HydraMissionControlSnapshot, controlsAvailable: Bool,
+        authoritativeCheckpoint: HydraGoalCheckpoint?,
         recovery: AppModel.OrphanHydraRecovery?, orphanCheckpoint: HydraGoalCheckpoint?
     ) -> some View {
         let checkpoint = snapshot.checkpoint
@@ -227,8 +233,10 @@ private struct HydraMissionGoalView: View {
             if let recovery {
                 orphanRecovery(recovery, checkpoint: orphanCheckpoint)
             }
-            HydraMissionTaskGraphView(snapshot: snapshot, leadID: leadID, scrollProxy: scrollProxy,
-                                      canRetry: controlsAvailable && snapshot.canRetry && !isWorking) { taskID in
+            HydraMissionTaskGraphView(snapshot: snapshot, authoritativeCheckpoint: authoritativeCheckpoint,
+                                      leadID: leadID, scrollProxy: scrollProxy,
+                                      canRetry: controlsAvailable && snapshot.canRetry && !isWorking,
+                                      onRefresh: { await loadCheckpoint() }) { taskID in
                 perform(.retry(taskID), for: checkpoint)
             }
             evidence(checkpoint)
@@ -388,11 +396,14 @@ private struct HydraMissionTaskGraphView: View {
     @FocusState private var keyboardTaskID: String?
     @AccessibilityFocusState(for: .voiceOver) private var voiceOverTaskID: String?
     @State private var selection: HydraMissionControlSnapshot.TaskSelection?
+    @State private var isRevealingWorktree = false
 
     let snapshot: HydraMissionControlSnapshot
+    let authoritativeCheckpoint: HydraGoalCheckpoint?
     let leadID: UUID
     let scrollProxy: ScrollViewProxy
     let canRetry: Bool
+    let onRefresh: @MainActor () async -> Void
     let retry: (String) -> Void
 
     var body: some View {
@@ -576,10 +587,28 @@ private struct HydraMissionTaskGraphView: View {
             if let tree = binding.resultTree { Text("Result tree: \(tree)").monospaced() }
             if let path = binding.worktreePath {
                 Text("Worktree: \(path)").monospaced()
-                if let url = HydraMissionControlSnapshot.validatedWorktreeURL(path) {
+                if model.authorizedHydraWorktreeURL(
+                    for: snapshot.checkpoint,
+                    taskID: row.id,
+                    attemptID: attempt.id,
+                    authoritativeCheckpoint: authoritativeCheckpoint
+                ) != nil {
                     Button("Reveal worktree") {
-                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                        guard !isRevealingWorktree else { return }
+                        isRevealingWorktree = true
+                        Task { @MainActor in
+                            defer { isRevealingWorktree = false }
+                            let revealed = await model.revealAuthorizedHydraWorktree(
+                                for: snapshot.checkpoint,
+                                taskID: row.id,
+                                attemptID: attempt.id
+                            )
+                            if !revealed {
+                                await onRefresh()
+                            }
+                        }
                     }
+                    .disabled(isRevealingWorktree)
                     .accessibilityLabel("Reveal worktree for task \(row.id)")
                 }
             }

@@ -1,9 +1,10 @@
 /**
- * [INPUT]: Reads Hydra checkpoints from the runtime, journal, and AppModel orphan recovery.
- * [OUTPUT]: Derives DAG row states and summary counts, indexes dependency links, scopes task selection, validates worktree reveal paths, and supports paged keyboard traversal.
+ * [INPUT]: Reads Hydra checkpoints from the runtime, journal, and AppModel orphan recovery, plus owning library projects and threads.
+ * [OUTPUT]: Derives DAG row states and summary counts, indexes dependency links, scopes task selection, validates ownership-bound worktree reveal paths, and supports paged keyboard traversal.
  * [POS]: Adapts stored state for Mission Control without launching or mutating work.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import Darwin
 import Foundation
 
 struct HydraMissionControlSnapshot {
@@ -196,13 +197,134 @@ struct HydraMissionControlSnapshot {
         return tasks[target].id
     }
 
-    static func validatedWorktreeURL(_ path: String?) -> URL? {
-        guard let path, !path.isEmpty else { return nil }
-        let access = WorkspaceFileAccess(root: path)
-        guard let authorized = try? access.authorize(".", operation: .list) else { return nil }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: authorized.path, isDirectory: &isDirectory),
-              isDirectory.boolValue else { return nil }
+    struct WorktreeAuthority {
+        let authoritativeCheckpoint: HydraGoalCheckpoint?
+        let projects: [Project]
+        let threads: [ChatThread]
+        let worktreesDirectory: URL
+
+        init(
+            authoritativeCheckpoint: HydraGoalCheckpoint?,
+            projects: [Project],
+            threads: [ChatThread],
+            worktreesDirectory: URL = Storage.worktreesDirectory
+        ) {
+            self.authoritativeCheckpoint = authoritativeCheckpoint
+            self.projects = projects
+            self.threads = threads
+            self.worktreesDirectory = worktreesDirectory
+        }
+    }
+
+    /// Resolves the worktree URL only when the authoritative checkpoint, owning project,
+    /// goal/task/attempt identity, and canonical worktrees-root directory all agree.
+    static func validatedWorktreeURL(
+        for checkpoint: HydraGoalCheckpoint,
+        taskID: String,
+        attemptID: UUID,
+        authority: WorktreeAuthority
+    ) -> URL? {
+        guard let authoritative = authority.authoritativeCheckpoint,
+              authoritative == checkpoint,
+              let task = authoritative.tasks.first(where: { $0.id == taskID }),
+              let attempt = task.attempts.last,
+              attempt.id == attemptID else {
+            return nil
+        }
+
+        let binding = attempt.binding
+        guard let headID = binding.headID,
+              let projectID = binding.projectID,
+              let recordedPath = binding.worktreePath,
+              let parsedRecorded = normalizedStrictPath(recordedPath) else {
+            return nil
+        }
+
+        guard let project = authority.projects.first(where: { $0.id == projectID }),
+              let projectPath = normalizedStrictPath(project.path),
+              isRealDirectory(at: projectPath),
+              let projectRoot = try? WorkspaceFileAccess(root: projectPath).authorize(".", operation: .list) else {
+            return nil
+        }
+
+        let lead = authority.threads.first(where: { $0.id == authoritative.leadThreadID })
+        if let lead, lead.isHelper { return nil }
+        if let head = authority.threads.first(where: { $0.id == headID }) {
+            guard head.parentThreadID == authoritative.leadThreadID,
+                  head.projectID == projectID,
+                  head.hydra?.graphTaskID == taskID,
+                  head.hydra?.batchID == authoritative.id else {
+                return nil
+            }
+            if let headWorktree = head.worktreePath {
+                guard let parsedHead = normalizedStrictPath(headWorktree),
+                      parsedHead == parsedRecorded else {
+                    return nil
+                }
+            }
+        }
+
+        let expectedName = "hydra-\(headID.uuidString.lowercased())"
+        guard AppModel.isHydraGraphWorktree(named: expectedName),
+              let worktreesPath = normalizedStrictPath(authority.worktreesDirectory.path),
+              isRealDirectory(at: worktreesPath),
+              let worktreesRoot = try? WorkspaceFileAccess(root: worktreesPath).authorize(".", operation: .list) else {
+            return nil
+        }
+
+        let canonicalRoot = worktreesRoot.resolvingSymlinksInPath().standardizedFileURL.path
+        let unresolvedExpected = worktreesPath + "/" + expectedName
+        let canonicalExpected = canonicalRoot + "/" + expectedName
+        guard parsedRecorded == unresolvedExpected || parsedRecorded == canonicalExpected else {
+            return nil
+        }
+
+        let canonicalProjectRoot = projectRoot.resolvingSymlinksInPath().standardizedFileURL.path
+        if let destination = binding.landingDestination {
+            guard let parsedDestination = normalizedStrictPath(destination) else { return nil }
+            let canonicalDestination = URL(fileURLWithPath: parsedDestination).resolvingSymlinksInPath().standardizedFileURL.path
+            let matchesProject = canonicalDestination == canonicalProjectRoot
+            let matchesLeadWorktree: Bool
+            if let lead {
+                matchesLeadWorktree = lead.projectID == projectID
+                    && lead.worktreePath.flatMap(normalizedStrictPath).map {
+                        URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path == canonicalDestination
+                    } == true
+            } else {
+                matchesLeadWorktree = isRealDirectory(at: canonicalDestination)
+                    && URL(fileURLWithPath: canonicalDestination).deletingLastPathComponent().standardizedFileURL.path == canonicalRoot
+            }
+            guard matchesProject || matchesLeadWorktree else { return nil }
+        }
+
+        guard let authorized = try? WorkspaceFileAccess(root: worktreesPath).authorize(expectedName, operation: .list) else {
+            return nil
+        }
+        let authorizedPath = authorized.standardizedFileURL.path
+        let canonicalTarget = authorized.resolvingSymlinksInPath().standardizedFileURL.path
+        guard isRealDirectory(at: authorizedPath),
+              authorizedPath == canonicalTarget,
+              authorized.deletingLastPathComponent().standardizedFileURL.path == canonicalRoot,
+              authorized.lastPathComponent == expectedName else {
+            return nil
+        }
         return authorized
+    }
+
+    private static func normalizedStrictPath(_ raw: String) -> String? {
+        guard raw.hasPrefix("/"), !raw.contains("\0"), !raw.hasPrefix("~"),
+              raw.utf8.count <= Int(PATH_MAX) else { return nil }
+        let components = raw.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
+        let trimmed = components.last?.isEmpty == true ? components.dropLast() : components[...]
+        guard !trimmed.isEmpty,
+              trimmed.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+        return "/" + trimmed.joined(separator: "/")
+    }
+
+    private static func isRealDirectory(at path: String) -> Bool {
+        guard let normalized = normalizedStrictPath(path) else { return false }
+        var info = stat()
+        guard lstat(normalized, &info) == 0 else { return false }
+        return (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR)
     }
 }

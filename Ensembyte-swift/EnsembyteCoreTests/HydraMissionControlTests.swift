@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses synthetic goal graphs and a disposable Hydra journal.
- * [OUTPUT]: Checks Mission Control status projection, dependency navigation, bounded paging, orphan action selection, and the visible accessibility tree.
- * [POS]: Verifies that dashboard labels and recovery controls follow the current durable checkpoint.
+ * [INPUT]: Uses synthetic goal graphs, isolated AppModel instances, and a disposable Hydra journal.
+ * [OUTPUT]: Checks Mission Control status projection, dependency navigation, bounded paging, ownership-bound worktree reveal authorization, orphan action selection, and the visible accessibility tree.
+ * [POS]: Verifies that dashboard labels, recovery controls, and worktree reveals follow the authoritative durable checkpoint and project ownership.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -296,7 +296,7 @@ final class HydraMissionControlTests: XCTestCase {
         XCTAssertTrue(snapshot.summary.summaryLine.contains("of 5 tasks"))
     }
 
-    func testAdjacentTaskTraversalAndWorktreeValidation() throws {
+    func testAdjacentTaskTraversal() throws {
         let goal = try makeGoal(taskCount: 3)
         let snapshot = HydraMissionControlSnapshot(checkpoint: goal)
         XCTAssertEqual(HydraMissionControlSnapshot.adjacentTaskID(from: nil, in: snapshot.tasks, step: 1), "task-0")
@@ -305,13 +305,378 @@ final class HydraMissionControlTests: XCTestCase {
         XCTAssertEqual(HydraMissionControlSnapshot.adjacentTaskID(from: "task-0", in: snapshot.tasks, step: 1), "task-1")
         XCTAssertEqual(HydraMissionControlSnapshot.adjacentTaskID(from: "task-2", in: snapshot.tasks, step: 1), "task-2")
         XCTAssertNil(HydraMissionControlSnapshot.adjacentTaskID(from: nil, in: [], step: 1))
+    }
 
-        let workspace = try TemporaryTestWorkspace()
-        defer { workspace.cleanUp() }
-        XCTAssertNotNil(HydraMissionControlSnapshot.validatedWorktreeURL(workspace.directory.path))
-        XCTAssertNil(HydraMissionControlSnapshot.validatedWorktreeURL(nil))
-        XCTAssertNil(HydraMissionControlSnapshot.validatedWorktreeURL(""))
-        XCTAssertNil(HydraMissionControlSnapshot.validatedWorktreeURL(workspace.directory.appending(path: "missing").path))
+    func testWorktreeAuthorizationRequiresTrustedProjectGoalTaskAndWorktreeIdentity() async throws {
+        let fixture = try await makeWorktreeFixture()
+        defer { fixture.workspace.cleanUp() }
+
+        let authorized = fixture.model.authorizedHydraWorktreeURL(
+            for: fixture.checkpoint,
+            taskID: "task-0",
+            attemptID: fixture.attemptID,
+            authoritativeCheckpoint: fixture.checkpoint,
+            worktreesDirectory: fixture.worktreesDirectory
+        )
+        XCTAssertEqual(
+            authorized?.standardizedFileURL.path,
+            fixture.worktreeDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        )
+
+        var revealed: [URL] = []
+        let didReveal = await fixture.model.revealAuthorizedHydraWorktree(
+            for: fixture.checkpoint,
+            taskID: "task-0",
+            attemptID: fixture.attemptID,
+            worktreesDirectory: fixture.worktreesDirectory
+        ) { url in
+            revealed.append(url)
+        }
+        XCTAssertTrue(didReveal)
+        XCTAssertEqual(revealed.map(\.standardizedFileURL.path), [fixture.worktreeDirectory.resolvingSymlinksInPath().standardizedFileURL.path])
+
+        // Orphaned lead (lead thread removed from library) still authorizes when owning project remains trusted.
+        fixture.model.delete(fixture.checkpoint.leadThreadID)
+        XCTAssertNil(fixture.model.thread(fixture.checkpoint.leadThreadID))
+        XCTAssertNotNil(
+            fixture.model.authorizedHydraWorktreeURL(
+                for: fixture.checkpoint,
+                taskID: "task-0",
+                attemptID: fixture.attemptID,
+                authoritativeCheckpoint: fixture.checkpoint,
+                worktreesDirectory: fixture.worktreesDirectory
+            )
+        )
+    }
+
+    func testWorktreeAuthorizationRejectsRemovedOrMissingProjectsWhilePreservingInspection() async throws {
+        let fixture = try await makeWorktreeFixture()
+        defer { fixture.workspace.cleanUp() }
+
+        // Read-only inspection retains the checkpoint's recorded path even after project removal.
+        let snapshot = HydraMissionControlSnapshot(checkpoint: fixture.checkpoint)
+        XCTAssertEqual(snapshot.tasks.first?.task.attempts.last?.binding.worktreePath, fixture.worktreeDirectory.path)
+
+        fixture.model.removeProject(fixture.project)
+        XCTAssertNil(
+            fixture.model.authorizedHydraWorktreeURL(
+                for: fixture.checkpoint,
+                taskID: "task-0",
+                attemptID: fixture.attemptID,
+                authoritativeCheckpoint: fixture.checkpoint,
+                worktreesDirectory: fixture.worktreesDirectory
+            )
+        )
+
+        var revealed: [URL] = []
+        let didReveal = await fixture.model.revealAuthorizedHydraWorktree(
+            for: fixture.checkpoint,
+            taskID: "task-0",
+            attemptID: fixture.attemptID,
+            worktreesDirectory: fixture.worktreesDirectory
+        ) { url in
+            revealed.append(url)
+        }
+        XCTAssertFalse(didReveal)
+        XCTAssertTrue(revealed.isEmpty)
+
+        // Missing project directory on disk is also rejected.
+        let missingProjectDir = fixture.workspace.directory.appending(path: "missing-project", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: missingProjectDir, withIntermediateDirectories: false)
+        let restoredProject = fixture.model.addProject(at: missingProjectDir)
+        let attemptID = UUID()
+        let headID = UUID()
+        let worktree = fixture.worktreesDirectory.appending(path: "hydra-\(headID.uuidString.lowercased())", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: worktree, withIntermediateDirectories: false)
+        let missingProjectGoal = try await persistBeganGoal(
+            in: fixture.store,
+            attemptID: attemptID,
+            binding: .init(headID: headID, projectID: restoredProject.id, worktreePath: worktree.path)
+        )
+        try FileManager.default.removeItem(at: missingProjectDir)
+
+        XCTAssertNil(
+            fixture.model.authorizedHydraWorktreeURL(
+                for: missingProjectGoal,
+                taskID: "task-0",
+                attemptID: attemptID,
+                authoritativeCheckpoint: missingProjectGoal,
+                worktreesDirectory: fixture.worktreesDirectory
+            )
+        )
+    }
+
+    func testWorktreeAuthorizationRejectsUnrelatedReadableDirectoriesAndWrongIdentity() async throws {
+        let fixture = try await makeWorktreeFixture()
+        defer { fixture.workspace.cleanUp() }
+
+        let unrelatedDir = fixture.workspace.directory.appending(path: "unrelated-readable", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: unrelatedDir, withIntermediateDirectories: false)
+        let wrongHeadDir = fixture.worktreesDirectory.appending(path: "hydra-\(UUID().uuidString.lowercased())", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: wrongHeadDir, withIntermediateDirectories: false)
+        let subdir = fixture.worktreeDirectory.appending(path: "subdir", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: subdir, withIntermediateDirectories: false)
+
+        for candidatePath in [unrelatedDir.path, fixture.projectDirectory.path, wrongHeadDir.path, subdir.path, "/tmp"] {
+            let attemptID = UUID()
+            let headID = UUID()
+            let tampered = try await persistBeganGoal(
+                in: fixture.store,
+                attemptID: attemptID,
+                binding: .init(headID: headID, projectID: fixture.project.id, worktreePath: candidatePath)
+            )
+
+            XCTAssertNil(
+                fixture.model.authorizedHydraWorktreeURL(
+                    for: tampered,
+                    taskID: "task-0",
+                    attemptID: attemptID,
+                    authoritativeCheckpoint: tampered,
+                    worktreesDirectory: fixture.worktreesDirectory
+                ),
+                "Unrelated path \(candidatePath) must never be authorized"
+            )
+            let didReveal = await fixture.model.revealAuthorizedHydraWorktree(
+                for: tampered,
+                taskID: "task-0",
+                attemptID: attemptID,
+                worktreesDirectory: fixture.worktreesDirectory
+            ) { _ in
+                XCTFail("Finder reveal must not run for unrelated path \(candidatePath)")
+            }
+            XCTAssertFalse(didReveal)
+        }
+
+        // Tampered landingDestination outside the owning project is also rejected.
+        let landingAttemptID = UUID()
+        let landingHeadID = UUID()
+        let ownedWorktree = fixture.worktreesDirectory.appending(path: "hydra-\(landingHeadID.uuidString.lowercased())", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: ownedWorktree, withIntermediateDirectories: false)
+        let tamperedLanding = try await persistBeganGoal(
+            in: fixture.store,
+            attemptID: landingAttemptID,
+            binding: .init(headID: landingHeadID, projectID: fixture.project.id, worktreePath: ownedWorktree.path,
+                           landingDestination: unrelatedDir.path)
+        )
+        XCTAssertNil(
+            fixture.model.authorizedHydraWorktreeURL(
+                for: tamperedLanding,
+                taskID: "task-0",
+                attemptID: landingAttemptID,
+                authoritativeCheckpoint: tamperedLanding,
+                worktreesDirectory: fixture.worktreesDirectory
+            )
+        )
+    }
+
+    func testWorktreeAuthorizationRejectsStaleAndUnpersistedCheckpointsBeforeReveal() async throws {
+        let fixture = try await makeWorktreeFixture()
+        defer { fixture.workspace.cleanUp() }
+
+        // Unpersisted checkpoint (no journal in store) cannot authorize.
+        var unpersisted = try makeGoal(taskCount: 1)
+        let unpersistedAttempt = UUID()
+        let unpersistedHead = UUID()
+        let unpersistedDir = fixture.worktreesDirectory.appending(path: "hydra-\(unpersistedHead.uuidString.lowercased())", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: unpersistedDir, withIntermediateDirectories: false)
+        XCTAssertTrue(unpersisted.beginTask(
+            "task-0", attemptID: unpersistedAttempt, operationID: UUID(),
+            binding: .init(headID: unpersistedHead, projectID: fixture.project.id, worktreePath: unpersistedDir.path),
+            at: date
+        ))
+        XCTAssertNil(
+            fixture.model.authorizedHydraWorktreeURL(
+                for: unpersisted,
+                taskID: "task-0",
+                attemptID: unpersistedAttempt,
+                authoritativeCheckpoint: nil,
+                worktreesDirectory: fixture.worktreesDirectory
+            )
+        )
+        let unpersistedRevealed = await fixture.model.revealAuthorizedHydraWorktree(
+            for: unpersisted,
+            taskID: "task-0",
+            attemptID: unpersistedAttempt,
+            worktreesDirectory: fixture.worktreesDirectory
+        ) { _ in
+            XCTFail("Unpersisted checkpoint must not reveal")
+        }
+        XCTAssertFalse(unpersistedRevealed)
+
+        // Advance the persisted checkpoint on disk after render; stale snapshot must fail pre-reveal revalidation.
+        var newer = fixture.checkpoint
+        XCTAssertTrue(newer.pause())
+        let wroteNewer = try await fixture.store.compareAndWrite(newer, replacing: fixture.checkpoint)
+        XCTAssertTrue(wroteNewer)
+
+        XCTAssertNil(
+            fixture.model.authorizedHydraWorktreeURL(
+                for: fixture.checkpoint,
+                taskID: "task-0",
+                attemptID: fixture.attemptID,
+                authoritativeCheckpoint: newer,
+                worktreesDirectory: fixture.worktreesDirectory
+            )
+        )
+        let staleRevealed = await fixture.model.revealAuthorizedHydraWorktree(
+            for: fixture.checkpoint,
+            taskID: "task-0",
+            attemptID: fixture.attemptID,
+            worktreesDirectory: fixture.worktreesDirectory
+        ) { _ in
+            XCTFail("Stale checkpoint must not reveal")
+        }
+        XCTAssertFalse(staleRevealed)
+
+        // Newer checkpoint itself remains valid and reveals.
+        var revealed: [URL] = []
+        let newerRevealed = await fixture.model.revealAuthorizedHydraWorktree(
+            for: newer,
+            taskID: "task-0",
+            attemptID: fixture.attemptID,
+            worktreesDirectory: fixture.worktreesDirectory
+        ) { revealed.append($0) }
+        XCTAssertTrue(newerRevealed)
+        XCTAssertEqual(revealed.count, 1)
+
+        // Removing the owning project after render also blocks pre-reveal revalidation.
+        fixture.model.removeProject(fixture.project)
+        let afterRemoval = await fixture.model.revealAuthorizedHydraWorktree(
+            for: newer,
+            taskID: "task-0",
+            attemptID: fixture.attemptID,
+            worktreesDirectory: fixture.worktreesDirectory
+        ) { _ in
+            XCTFail("Removed project must block pre-reveal revalidation")
+        }
+        XCTAssertFalse(afterRemoval)
+    }
+
+    func testWorktreeAuthorizationRejectsSymlinkAndCanonicalEscapes() async throws {
+        let fixture = try await makeWorktreeFixture()
+        defer { fixture.workspace.cleanUp() }
+
+        let outsideTarget = fixture.workspace.directory.appending(path: "outside-secret", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: outsideTarget, withIntermediateDirectories: false)
+
+        // 1. Symlinked worktree directory inside worktreesDirectory pointing outside.
+        let symlinkAttempt = UUID()
+        let symlinkHead = UUID()
+        let symlinkWorktree = fixture.worktreesDirectory.appending(path: "hydra-\(symlinkHead.uuidString.lowercased())", directoryHint: .isDirectory)
+        try FileManager.default.createSymbolicLink(at: symlinkWorktree, withDestinationURL: outsideTarget)
+        let symlinkGoal = try await persistBeganGoal(
+            in: fixture.store,
+            attemptID: symlinkAttempt,
+            binding: .init(headID: symlinkHead, projectID: fixture.project.id, worktreePath: symlinkWorktree.path)
+        )
+        XCTAssertNil(
+            fixture.model.authorizedHydraWorktreeURL(
+                for: symlinkGoal,
+                taskID: "task-0",
+                attemptID: symlinkAttempt,
+                authoritativeCheckpoint: symlinkGoal,
+                worktreesDirectory: fixture.worktreesDirectory
+            )
+        )
+
+        // 2. Checkpoint path routed through a symlinked parent directory or '..' traversal.
+        let aliasParent = fixture.workspace.directory.appending(path: "alias-worktrees", directoryHint: .isDirectory)
+        try FileManager.default.createSymbolicLink(at: aliasParent, withDestinationURL: fixture.worktreesDirectory)
+        let aliasedPath = aliasParent.appending(path: "hydra-\(fixture.headID.uuidString.lowercased())").path
+        let traversalPath = fixture.worktreesDirectory.path + "/hydra-\(fixture.headID.uuidString.lowercased())/../hydra-\(fixture.headID.uuidString.lowercased())"
+
+        for escapedPath in [aliasedPath, traversalPath] {
+            let attemptID = UUID()
+            let escapedGoal = try await persistBeganGoal(
+                in: fixture.store,
+                attemptID: attemptID,
+                binding: .init(headID: fixture.headID, projectID: fixture.project.id, worktreePath: escapedPath)
+            )
+            XCTAssertNil(
+                fixture.model.authorizedHydraWorktreeURL(
+                    for: escapedGoal,
+                    taskID: "task-0",
+                    attemptID: attemptID,
+                    authoritativeCheckpoint: escapedGoal,
+                    worktreesDirectory: fixture.worktreesDirectory
+                ),
+                "Escaped path \(escapedPath) must be rejected"
+            )
+        }
+
+        // 3. Symlinked worktreesDirectory root itself is rejected.
+        XCTAssertNil(
+            fixture.model.authorizedHydraWorktreeURL(
+                for: fixture.checkpoint,
+                taskID: "task-0",
+                attemptID: fixture.attemptID,
+                authoritativeCheckpoint: fixture.checkpoint,
+                worktreesDirectory: aliasParent
+            )
+        )
+
+        // 4. Pre-reveal TOCTOU swap: valid directory replaced by a symlink before Finder reveal.
+        XCTAssertNotNil(
+            fixture.model.authorizedHydraWorktreeURL(
+                for: fixture.checkpoint,
+                taskID: "task-0",
+                attemptID: fixture.attemptID,
+                authoritativeCheckpoint: fixture.checkpoint,
+                worktreesDirectory: fixture.worktreesDirectory
+            )
+        )
+        try FileManager.default.removeItem(at: fixture.worktreeDirectory)
+        try FileManager.default.createSymbolicLink(at: fixture.worktreeDirectory, withDestinationURL: outsideTarget)
+
+        let didRevealAfterSwap = await fixture.model.revealAuthorizedHydraWorktree(
+            for: fixture.checkpoint,
+            taskID: "task-0",
+            attemptID: fixture.attemptID,
+            worktreesDirectory: fixture.worktreesDirectory
+        ) { _ in
+            XCTFail("TOCTOU symlink swap must block Finder reveal")
+        }
+        XCTAssertFalse(didRevealAfterSwap)
+    }
+
+    func testWorktreeAuthorizationRejectsMismatchedHeadThreadAndCannotBypassWithoutAuthority() async throws {
+        let fixture = try await makeWorktreeFixture()
+        defer { fixture.workspace.cleanUp() }
+
+        // A tampered head thread pointing to another project or lead is rejected.
+        var mismatchedHead = ChatThread(projectID: UUID(), provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        mismatchedHead.id = fixture.headID
+        mismatchedHead.parentThreadID = fixture.checkpoint.leadThreadID
+        var info = HydraHeadInfo(index: 0, task: "Task 0", kind: .ensembyte, origin: .delegated)
+        info.batchID = fixture.checkpoint.id
+        info.graphTaskID = "task-0"
+        mismatchedHead.hydra = info
+        fixture.model.insertThread(mismatchedHead)
+
+        XCTAssertNil(
+            fixture.model.authorizedHydraWorktreeURL(
+                for: fixture.checkpoint,
+                taskID: "task-0",
+                attemptID: fixture.attemptID,
+                authoritativeCheckpoint: fixture.checkpoint,
+                worktreesDirectory: fixture.worktreesDirectory
+            )
+        )
+
+        // Direct snapshot validation rejects nil/empty/wrong attempt/missing project.
+        XCTAssertNil(
+            HydraMissionControlSnapshot.validatedWorktreeURL(
+                for: fixture.checkpoint,
+                taskID: "task-0",
+                attemptID: UUID(),
+                authority: .init(
+                    authoritativeCheckpoint: fixture.checkpoint,
+                    projects: fixture.model.projects,
+                    threads: [],
+                    worktreesDirectory: fixture.worktreesDirectory
+                )
+            )
+        )
     }
 
     func testVisibleMissionControlOpensAndClosesWithEscape() async throws {
@@ -397,6 +762,90 @@ final class HydraMissionControlTests: XCTestCase {
             }
         }
         return labels
+    }
+
+    private struct WorktreeFixture {
+        let workspace: TemporaryTestWorkspace
+        let store: HydraGoalStore
+        let model: AppModel
+        let project: Project
+        let projectDirectory: URL
+        let worktreesDirectory: URL
+        let worktreeDirectory: URL
+        let checkpoint: HydraGoalCheckpoint
+        let attemptID: UUID
+        let headID: UUID
+    }
+
+    private func makeIsolatedModel(store: HydraGoalStore) -> AppModel {
+        let suite = "HydraMissionControlTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return AppModel(hydraGoalStore: store, settings: AppSettings(defaults: defaults))
+    }
+
+    private func makeWorktreeFixture() async throws -> WorktreeFixture {
+        let workspace = try TemporaryTestWorkspace()
+        let projectDirectory = workspace.directory.appending(path: "project", directoryHint: .isDirectory)
+        let worktreesDirectory = workspace.directory.appending(path: "worktrees", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: projectDirectory, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: worktreesDirectory, withIntermediateDirectories: false)
+
+        let store = HydraGoalStore(root: workspace.directory.appending(path: "store", directoryHint: .isDirectory))
+        let model = makeIsolatedModel(store: store)
+        let project = model.addProject(at: projectDirectory)
+
+        let lead = ChatThread(projectID: project.id, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        model.insertThread(lead)
+
+        let headID = UUID()
+        let attemptID = UUID()
+        let worktreeDirectory = worktreesDirectory.appending(path: "hydra-\(headID.uuidString.lowercased())", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: worktreeDirectory, withIntermediateDirectories: false)
+
+        let landing = projectDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let checkpoint = try await persistBeganGoal(
+            in: store,
+            leadThreadID: lead.id,
+            attemptID: attemptID,
+            binding: .init(headID: headID, projectID: project.id, worktreePath: worktreeDirectory.path, landingDestination: landing)
+        )
+
+        return WorktreeFixture(
+            workspace: workspace,
+            store: store,
+            model: model,
+            project: project,
+            projectDirectory: projectDirectory,
+            worktreesDirectory: worktreesDirectory,
+            worktreeDirectory: worktreeDirectory,
+            checkpoint: checkpoint,
+            attemptID: attemptID,
+            headID: headID
+        )
+    }
+
+    private func persistBeganGoal(
+        in store: HydraGoalStore,
+        leadThreadID: UUID = UUID(),
+        attemptID: UUID = UUID(),
+        binding: HydraGoalCheckpoint.AttemptBinding
+    ) async throws -> HydraGoalCheckpoint {
+        let task = try HydraGoalCheckpoint.Task(
+            delegation: .init(task: "Task 0", prompt: "Synthetic", id: "task-0"),
+            provider: .codex
+        )
+        let initial = try HydraGoalCheckpoint(
+            id: UUID(), leadThreadID: leadThreadID, sourceTurnID: UUID(), objective: "Synthetic goal",
+            tasks: [task], limits: .init(heads: 1, cpuUnits: 1, memoryUnits: 1), createdAt: date
+        )
+        let wroteInitial = try await store.compareAndWrite(initial, replacing: nil)
+        XCTAssertTrue(wroteInitial)
+        var updated = initial
+        XCTAssertTrue(updated.beginTask("task-0", attemptID: attemptID, operationID: UUID(), binding: binding, at: date))
+        let wroteUpdated = try await store.compareAndWrite(updated, replacing: initial)
+        XCTAssertTrue(wroteUpdated)
+        return updated
     }
 
     private func makeGoal(taskCount: Int) throws -> HydraGoalCheckpoint {
