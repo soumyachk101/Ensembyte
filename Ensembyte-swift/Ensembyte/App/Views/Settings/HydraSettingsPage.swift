@@ -35,7 +35,7 @@ struct HydraSettingsPage: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 12)
-                    SettingsSwitch(isOn: $settings.hydraEnabled)
+                    SettingsSwitch(label: "Enable Hydra", isOn: $settings.hydraEnabled)
                 }
                 .padding(.leading, 16)
                 .padding(.trailing, Chrome.rowControlTrailingPadding)
@@ -285,7 +285,7 @@ struct HydraSettingsPage: View {
                     title: "Hydra",
                     detail: "Turn Hydra on or off for this chat only. The app-wide switch above sets the default for every chat."
                 ) {
-                    SettingsSwitch(isOn: Binding(
+                    SettingsSwitch(label: "Enable Hydra for this chat", isOn: Binding(
                         get: { model.hydraIsOn(thread) },
                         set: { model.setHydra($0, for: thread.id) }
                     ))
@@ -375,7 +375,7 @@ struct HydraSettingsPage: View {
     /// and inert while there is one.
     private func toggleRow(_ title: String, detail: String, isOn: Binding<Bool>, blockedBy reason: String? = nil) -> some View {
         ChromeRow(title: title, detail: reason ?? detail) {
-            SettingsSwitch(isOn: isOn)
+            SettingsSwitch(label: title, isOn: isOn)
         }
         .disabled(reason != nil)
         .opacity(reason == nil ? 1 : 0.5)

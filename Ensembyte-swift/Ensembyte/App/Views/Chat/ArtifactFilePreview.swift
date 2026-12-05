@@ -213,25 +213,48 @@ private struct ArtifactPreviewContent: View {
     }
 }
 
+nonisolated enum ArtifactPDFNavigation {
+    static func nextPage(from pageNumber: Int, pageCount: Int, delta: Int) -> Int? {
+        guard pageCount > 1, delta != 0 else { return nil }
+        let target = pageNumber + delta
+        guard (1...pageCount).contains(target) else { return nil }
+        return target
+    }
+}
+
 private struct ArtifactPDFPreview: View {
     let bytes: Data
     @State private var pageNumber = 1
     @State private var page: ArtifactPreviewLoader.PDFPage?
     @State private var unavailable = false
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         VStack(spacing: 10) {
             if let page {
-                Image(page.image, scale: 1, label: Text("PDF page \(page.number)"))
+                Image(page.image, scale: 1, label: Text("PDF page \(page.number) of \(page.count)"))
                     .resizable()
                     .scaledToFit()
                 if page.count > 1 {
                     HStack {
-                        Button("Previous page") { pageNumber -= 1 }
-                            .disabled(pageNumber == 1 || page.number != pageNumber)
+                        Button("Previous page") {
+                            if let target = ArtifactPDFNavigation.nextPage(from: pageNumber, pageCount: page.count, delta: -1) {
+                                pageNumber = target
+                            }
+                        }
+                        .keyboardShortcut(.leftArrow, modifiers: [])
+                        .accessibilityHint("Shows the previous PDF page")
+                        .disabled(pageNumber == 1)
                         Text("Page \(page.number) of \(page.count)")
-                        Button("Next page") { pageNumber += 1 }
-                            .disabled(pageNumber == page.count || page.number != pageNumber)
+                            .accessibilityLabel("PDF page \(page.number) of \(page.count)")
+                        Button("Next page") {
+                            if let target = ArtifactPDFNavigation.nextPage(from: pageNumber, pageCount: page.count, delta: 1) {
+                                pageNumber = target
+                            }
+                        }
+                        .keyboardShortcut(.rightArrow, modifiers: [])
+                        .accessibilityHint("Shows the next PDF page")
+                        .disabled(pageNumber == page.count)
                     }
                 }
             } else if unavailable {
@@ -239,6 +262,25 @@ private struct ArtifactPDFPreview: View {
             } else {
                 ProgressView("Loading preview…")
             }
+        }
+        .focusable()
+        .focused($isFocused)
+        .onAppear { isFocused = true }
+        .onKeyPress(.leftArrow) {
+            guard let page,
+                  let target = ArtifactPDFNavigation.nextPage(from: pageNumber, pageCount: page.count, delta: -1) else {
+                return .ignored
+            }
+            pageNumber = target
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            guard let page,
+                  let target = ArtifactPDFNavigation.nextPage(from: pageNumber, pageCount: page.count, delta: 1) else {
+                return .ignored
+            }
+            pageNumber = target
+            return .handled
         }
         .task(id: pageNumber) {
             let number = pageNumber

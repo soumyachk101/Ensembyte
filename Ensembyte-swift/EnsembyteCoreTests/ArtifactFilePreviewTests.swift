@@ -187,6 +187,63 @@ final class ArtifactFilePreviewTests: XCTestCase {
         XCTAssertEqual(preview.height, 2)
     }
 
+    func testPDFPageNavigationRespectsBoundsAndDisabledStates() {
+        XCTAssertNil(ArtifactPDFNavigation.nextPage(from: 1, pageCount: 3, delta: -1))
+        XCTAssertEqual(ArtifactPDFNavigation.nextPage(from: 1, pageCount: 3, delta: 1), 2)
+        XCTAssertEqual(ArtifactPDFNavigation.nextPage(from: 3, pageCount: 3, delta: -1), 2)
+        XCTAssertNil(ArtifactPDFNavigation.nextPage(from: 3, pageCount: 3, delta: 1))
+        XCTAssertNil(ArtifactPDFNavigation.nextPage(from: 1, pageCount: 1, delta: 1))
+        XCTAssertNil(ArtifactPDFNavigation.nextPage(from: 1, pageCount: 0, delta: 1))
+    }
+
+    func testConcurrentArtifactPreviewAndPDFPageSteppingStaysBounded() async throws {
+        let fixture = try Fixture()
+        defer { fixture.root.cleanUp() }
+
+        let pdfFile = fixture.workspace.appending(path: "guide.pdf")
+        let pdf = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: 16, height: 16)
+        let ctx = try XCTUnwrap(CGContext(consumer: try XCTUnwrap(CGDataConsumer(data: pdf)), mediaBox: &box, nil))
+        ctx.beginPDFPage(nil)
+        ctx.endPDFPage()
+        ctx.beginPDFPage(nil)
+        ctx.endPDFPage()
+        ctx.closePDF()
+        try (pdf as Data).write(to: pdfFile)
+        try Data("secret".utf8).write(to: fixture.neighbor.appending(path: "secret.pdf"))
+
+        var page = 1
+        for _ in 0..<250 {
+            if let next = ArtifactPDFNavigation.nextPage(from: page, pageCount: 25, delta: 1) {
+                page = next
+            }
+        }
+        XCTAssertEqual(page, 25)
+        for _ in 0..<250 {
+            if let prev = ArtifactPDFNavigation.nextPage(from: page, pageCount: 25, delta: -1) {
+                page = prev
+            }
+        }
+        XCTAssertEqual(page, 1)
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for i in 0..<120 {
+                group.addTask {
+                    if i.isMultiple(of: 3) {
+                        XCTAssertThrowsError(try ArtifactPreviewLoader.read(fixture.request("../workspace-neighbor/secret.pdf")))
+                    } else {
+                        guard case .pdf(let data)? = try await ArtifactPreviewLoader.load(fixture.request("guide.pdf")) else {
+                            return XCTFail("Expected authorized PDF payload")
+                        }
+                        let rendered = await ArtifactPreviewLoader.renderPDFPage((i % 2) + 1, from: data)
+                        XCTAssertEqual(rendered?.count, 2)
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
     private func assertReadFails(
         _ request: ArtifactPreviewLoader.Request, with failure: WorkspaceFileAccess.Failure,
         file: StaticString = #filePath, line: UInt = #line

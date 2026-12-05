@@ -3,11 +3,11 @@
 
 - AppCommands.swift connects native menu commands to the active workspace and opens Mission Control through its configurable shortcut.
 - AppDelegate.swift routes macOS lifecycle events and notification destinations and starts isolated Debug fixtures before interactive services.
-- AppModel.swift owns library and search scope, releases idle runtimes, reconciles startup journals, and delivers fixed-copy thread notifications.
+- AppModel.swift owns library, search scope, and workspace-scoped project thread restoration, releases idle runtimes, reconciles startup journals, and delivers fixed-copy thread notifications.
 - AppModel+Hydra.swift prepares head worktrees, records landing intent, and protects recovery-owned copies.
 - AppModel+HydraMerge.swift gates candidate publication and checks interrupted requests through the forge.
 - AppModel+HydraPairs.swift applies configured provider pairs to chat model selection.
-- AppSettings.swift stores app preferences and project-scoped verification approvals.
+- AppSettings.swift stores app preferences, bounded LRU per-project thread selections, and project-scoped verification approvals.
 - ApplicationRestartBenchmarkFixture.swift seeds and then validates an interrupted conversation, provider identity, approval, and editor draft through local startup in an isolated child.
 - AppUpdater.swift verifies and stages release artifacts before sending them to the installer.
 - EnsembyteApp.swift selects the interactive scene or isolated XCTest host and shows opt-in aggregate status in the menu bar.
@@ -26,9 +26,9 @@
 - Views/RootView.swift hosts the selected chat, prebuilds only eligible existing runtimes, retires evicted columns, and supplies Mission Control with the enclosing scroll view.
 - Views/Chat/HydraMissionControlView.swift routes live and orphan goal controls, moves keyboard and VoiceOver focus to selected dependency headers, respects Reduce Motion, and validates worktree reveal actions.
 - Views/Chat/HydraMissionControlSnapshot.swift indexes checkpoint dependencies, derives task state summaries, scopes task selection and keyboard traversal, and matches orphan recovery checkpoints.
-- Views/Chat/ArtifactFilePreview.swift checks the owning thread's workspace and renders bounded text, raster images, and PDF pages from authorized bytes.
+- Views/Chat/ArtifactFilePreview.swift checks the owning thread's workspace and renders bounded text, raster images, and keyboard/VoiceOver-navigable PDF pages from authorized bytes.
 - Views/Diff/DiffInspector.swift presents thread changes with path-specific review controls, inline comments, and Reduce Motion.
-- Views/ presents workspace features and their actions.
+- Views/ presents workspace features, accessible settings controls, and their actions.
 - Views/Terminal/TerminalStore.swift owns shared in-memory shells and binds reconnect to the ended session and workspace.
 - Views/Terminal/TerminalPanel.swift hosts the shared terminal in chat and resolves the current directory for shell actions.
 - Views/Palette/CommandPalette.swift routes commands by stable identity, binds creation to the displayed project and path, and opens conversation search.
