@@ -1,10 +1,95 @@
 /**
  * [INPUT]: Uses AppModel for workspace navigation and owns keyboard focus for the palette.
- * [OUTPUT]: Presents commands, project navigation, and explicit local conversation search.
- * [POS]: Routes matching commands and conversation results through their existing app actions.
+ * [OUTPUT]: Presents paged commands, project navigation, explicit local conversation search, and pre-palette keyboard focus restoration.
+ * [POS]: Preserves selection by identity, revalidates visible commands before activation, and restores the prior window responder on dismissal.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import AppKit
 import SwiftUI
+
+@MainActor
+final class CommandPaletteFocusRestorer {
+    private weak var window: NSWindow?
+    private(set) weak var target: NSView?
+    private(set) var hasCaptured = false
+    private var isPendingRestore = false
+
+    static func focusTarget(from responder: NSResponder?) -> NSView? {
+        if let textView = responder as? NSTextView, textView.isFieldEditor {
+            return textView.delegate as? NSView
+        }
+        return responder as? NSView
+    }
+
+    func captureIfNeeded(from window: NSWindow?) {
+        guard !hasCaptured, let window else { return }
+        hasCaptured = true
+        self.window = window
+        target = Self.focusTarget(from: window.firstResponder)
+        isPendingRestore = true
+    }
+
+    func discard() {
+        isPendingRestore = false
+        target = nil
+    }
+
+    func restoreIfNeeded(deferReassert: Bool = false) {
+        guard isPendingRestore else { return }
+        isPendingRestore = false
+        guard let window else {
+            target = nil
+            return
+        }
+        let savedTarget = target
+        target = nil
+        if let savedTarget, savedTarget.window === window, !savedTarget.isHiddenOrHasHiddenAncestor {
+            window.makeFirstResponder(savedTarget)
+            if deferReassert {
+                Task { @MainActor [weak window, weak savedTarget] in
+                    await Task.yield()
+                    guard let window, let savedTarget,
+                          savedTarget.window === window,
+                          !savedTarget.isHiddenOrHasHiddenAncestor,
+                          window.firstResponder == nil || window.firstResponder === window else { return }
+                    window.makeFirstResponder(savedTarget)
+                }
+            }
+        } else if let current = Self.focusTarget(from: window.firstResponder), current.window !== window {
+            window.makeFirstResponder(nil)
+        }
+    }
+}
+
+private struct CommandPaletteWindowProbe: NSViewRepresentable {
+    let onWindow: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> ProbeView { ProbeView(onWindow: onWindow) }
+
+    func updateNSView(_ view: ProbeView, context: Context) {
+        view.onWindow = onWindow
+        if let window = view.window { onWindow(window) }
+    }
+
+    final class ProbeView: NSView {
+        var onWindow: (NSWindow) -> Void
+
+        init(onWindow: @escaping (NSWindow) -> Void) {
+            self.onWindow = onWindow
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { onWindow(window) }
+        }
+    }
+}
 
 nonisolated struct CommandPaletteSelection {
     private(set) var id: String?
@@ -26,6 +111,36 @@ nonisolated struct CommandPaletteSelection {
     }
 }
 
+nonisolated struct CommandPalettePage {
+    static let size = 12
+    private(set) var index = 0
+
+    func count(for resultCount: Int) -> Int {
+        max(0, resultCount - 1) / Self.size + 1
+    }
+
+    func visible<Item>(in items: [Item]) -> ArraySlice<Item> {
+        items.dropFirst(index * Self.size).prefix(Self.size)
+    }
+
+    mutating func refresh(resultCount: Int, selectedIndex: Int?, reset: Bool) {
+        if reset {
+            index = 0
+        } else if let selectedIndex {
+            index = selectedIndex / Self.size
+        } else {
+            index = min(index, count(for: resultCount) - 1)
+        }
+    }
+
+    mutating func move(_ offset: Int, resultCount: Int) -> Bool {
+        let destination = index + offset
+        guard destination != index, (0..<count(for: resultCount)).contains(destination) else { return false }
+        index = destination
+        return true
+    }
+}
+
 struct CommandPalette: View {
     @Environment(AppModel.self) private var model
 
@@ -33,11 +148,13 @@ struct CommandPalette: View {
 
     @State private var query = ""
     @State private var selection = CommandPaletteSelection()
+    @State private var page = CommandPalettePage()
     @State private var searchConversations = false
     /// The rows for the query as the library stands: built when either changes, not on
     /// every arrow key or selection change.
     @State private var items: [Item] = []
-    @State private var resultsQuery = ""
+    @State private var resultsQuery: String?
+    @State private var focusRestorer = CommandPaletteFocusRestorer()
     @FocusState private var isFocused: Bool
 
     private struct ResultsKey: Equatable {
@@ -60,6 +177,7 @@ struct CommandPalette: View {
         let symbol: String
         var shortcut: String?
         var disabledReason: String?
+        var restoresFocusOnRun = true
         var isCurrent: () -> Bool = { true }
         let perform: () -> Void
     }
@@ -75,7 +193,12 @@ struct CommandPalette: View {
                 .accessibilityHidden(true)
             Group {
                 if searchConversations {
-                    ConversationSearchView(query: $query, showCommands: { searchConversations = false }, close: close)
+                    ConversationSearchView(
+                        query: $query,
+                        showCommands: { searchConversations = false },
+                        close: close,
+                        willOpenResult: { focusRestorer.discard() }
+                    )
                 } else {
                     commandResults
                 }
@@ -83,6 +206,19 @@ struct CommandPalette: View {
             .frame(width: 600)
             .glassEffect(.regular, in: .rect(cornerRadius: 24, style: .continuous))
             .padding(.top, 72)
+        }
+        .background {
+            CommandPaletteWindowProbe { window in
+                Task { @MainActor in
+                    focusRestorer.captureIfNeeded(from: window)
+                }
+            }
+        }
+        .onAppear {
+            focusRestorer.captureIfNeeded(from: NSApp.keyWindow)
+        }
+        .onDisappear {
+            focusRestorer.restoreIfNeeded(deferReassert: true)
         }
     }
 
@@ -95,6 +231,7 @@ struct CommandPalette: View {
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($isFocused)
+                    .accessibilityIdentifier("commandPalette.query")
                     .onSubmit { if let id = selection.id { run(id) } }
                     .onKeyPress(.upArrow) {
                         selection.move(-1, through: enabledIDs)
@@ -104,11 +241,22 @@ struct CommandPalette: View {
                         selection.move(1, through: enabledIDs)
                         return .handled
                     }
+                    .onKeyPress(.pageUp) {
+                        movePage(-1)
+                        return .handled
+                    }
+                    .onKeyPress(.pageDown) {
+                        movePage(1)
+                        return .handled
+                    }
                     .onKeyPress(.escape) {
                         close()
                         return .handled
                     }
-                Button("Search Content") { searchConversations = true }
+                Button("Search Content") {
+                    isFocused = false
+                    searchConversations = true
+                }
                     .help("Search locally stored conversations and artifacts")
                 Button(action: close) {
                     Image(systemName: "xmark")
@@ -119,7 +267,7 @@ struct CommandPalette: View {
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 15)
-            if items.isEmpty {
+            if visibleItems.isEmpty {
                 // Never a blank box: a query that matches nothing says so rather
                 // than leaving the field alone above an empty panel.
                 Text("Nothing matches “\(query)”")
@@ -134,12 +282,13 @@ struct CommandPalette: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(spacing: 2) {
-                            ForEach(items) { item in
+                            ForEach(visibleItems) { item in
                                 Button { run(item.id) } label: {
                                     row(item, isSelected: item.id == selection.id)
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(item.disabledReason != nil)
+                                .accessibilityIdentifier("commandPalette.result.\(item.id)")
                                 .accessibilityAddTraits(item.id == selection.id ? .isSelected : [])
                                 .id(item.id)
                                 .onHover { if $0, item.disabledReason == nil { selection.select(item.id) } }
@@ -148,26 +297,65 @@ struct CommandPalette: View {
                         .padding(.horizontal, 6)
                         .padding(.bottom, 6)
                     }
-                    .frame(maxHeight: min(420, CGFloat(items.count * 44 + 6)))
+                    .frame(maxHeight: min(420, CGFloat(visibleItems.count * 44 + 6)))
                     .onChange(of: selection.id) { _, id in
                         if let id { proxy.scrollTo(id) }
                     }
+                    .onChange(of: visibleItems.map(\.id)) {
+                        if let id = selection.id ?? visibleItems.first?.id { proxy.scrollTo(id) }
+                    }
                 }
             }
+            if page.count(for: items.count) > 1 {
+                pageControls
+            }
         }
-        .onAppear { isFocused = true }
+        .onAppear {
+            focusRestorer.captureIfNeeded(from: NSApp.keyWindow)
+            focusSearchField()
+        }
+        .onDisappear { isFocused = false }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
+            guard !searchConversations, let window = notification.object as? NSWindow, window.isKeyWindow,
+                  !(window.firstResponder is NSTextView) else { return }
+            focusSearchField()
+        }
         .onChange(of: ResultsKey(
             query: query, threads: model.threads, projects: model.projects,
             currentProjectID: model.currentProject?.id,
             selectedThreadID: model.selectedThreadID, finishActionTitle: model.finishActionTitle,
             libraryReady: libraryReady, reviewThreadIDs: reviewThreadIDs,
             hasInterruptedGoals: !model.orphanHydraRecoveries.isEmpty
-        ), initial: true) { previous, current in
-            let initial = items.isEmpty && selection.id == nil && previous == current
-            items = results
+        ), initial: true) { _, current in
+            let reset = resultsQuery != current.query
+            let refreshed = results
+            let selectedIndex = reset ? nil : selection.id.flatMap { id in
+                refreshed.firstIndex { $0.id == id && $0.disabledReason == nil }
+            }
+            page.refresh(resultCount: refreshed.count, selectedIndex: selectedIndex, reset: reset)
+            items = refreshed
             resultsQuery = current.query
-            selection.update(enabledIDs, reset: initial || previous.query != current.query)
+            selection.update(enabledIDs, reset: reset)
         }
+    }
+
+    private var pageControls: some View {
+        let count = page.count(for: items.count)
+        return HStack(spacing: 12) {
+            Button("Previous Page") { movePage(-1) }
+                .accessibilityIdentifier("commandPalette.previousPage")
+                .help("Page Up")
+                .disabled(page.index == 0)
+            Text("Page \(page.index + 1) of \(count)")
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("commandPalette.page")
+            Button("Next Page") { movePage(1) }
+                .accessibilityIdentifier("commandPalette.nextPage")
+                .help("Page Down")
+                .disabled(page.index + 1 == count)
+        }
+        .font(.caption)
+        .padding(.bottom, 12)
     }
 
     private var libraryReady: Bool { model.isLibraryLoaded && !model.isTransferringWorkspace }
@@ -180,7 +368,15 @@ struct CommandPalette: View {
         }.sorted { $0.uuidString < $1.uuidString }
     }
 
-    private var enabledIDs: [String] { items.filter { $0.disabledReason == nil }.map(\.id) }
+    private var visibleItems: ArraySlice<Item> { page.visible(in: items) }
+
+    private var enabledIDs: [String] { visibleItems.filter { $0.disabledReason == nil }.map(\.id) }
+
+    private func movePage(_ offset: Int) {
+        guard resultsQuery == query, page.move(offset, resultCount: items.count) else { return }
+        selection.update(enabledIDs, reset: true)
+        isFocused = true
+    }
 
     private func row(_ item: Item, isSelected: Bool) -> some View {
         HStack(spacing: 12) {
@@ -238,12 +434,12 @@ struct CommandPalette: View {
         }
         var actions = [
             Item(id: "new-thread-\(projectContext)", title: "New thread", symbol: "square.and.pencil", shortcut: ShortcutStore.label(for: .newThread),
-                 disabledReason: newThreadReason, isCurrent: { currentCreationProject() != nil }) {
+                 disabledReason: newThreadReason, restoresFocusOnRun: false, isCurrent: { currentCreationProject() != nil }) {
                 if let project = currentCreationProject() { model.newThread(in: project) }
             },
             Item(id: "new-worktree-\(projectContext)", title: "New thread in worktree", symbol: "arrow.triangle.branch",
                  shortcut: ShortcutStore.label(for: .newWorktreeThread), disabledReason: newThreadReason,
-                 isCurrent: { currentCreationProject() != nil }) {
+                 restoresFocusOnRun: false, isCurrent: { currentCreationProject() != nil }) {
                 if let project = currentCreationProject() { model.newThread(in: project, workspace: .worktree) }
             },
             Item(id: "add-project", title: "Add project", symbol: "folder.badge.plus", shortcut: ShortcutStore.label(for: .addProject)) {
@@ -306,7 +502,8 @@ struct CommandPalette: View {
         let queuedReviews = reviewThreadIDs.compactMap { id -> Item? in
             guard let thread = model.workspaceNavigationThread(id) else { return nil }
             return Item(id: "approval-review-\(id)", title: "Review approval in \(thread.title)",
-                        subtitle: model.project(thread.projectID)?.name, symbol: "checkmark.shield", isCurrent: {
+                        subtitle: model.project(thread.projectID)?.name, symbol: "checkmark.shield",
+                        restoresFocusOnRun: false, isCurrent: {
                 guard model.isLibraryLoaded, !model.isTransferringWorkspace,
                       model.workspaceNavigationThread(id, in: thread.projectID) != nil,
                       let runtime = model.existingRuntime(for: id) else { return false }
@@ -324,13 +521,14 @@ struct CommandPalette: View {
         actions.insert(contentsOf: queuedReviews, at: 0)
 
         let matchingActions = needle.isEmpty ? actions : actions.filter { $0.title.lowercased().contains(needle) }
-        let threads = model.threads
+        let matchingThreads = model.threads
             .filter { !$0.isArchived && !$0.isInPanel && (needle.isEmpty || $0.title.lowercased().contains(needle)) }
             .sorted { $0.updatedAt > $1.updatedAt }
-            .prefix(needle.isEmpty ? 6 : 10)
+        let suggestedThreads = needle.isEmpty ? matchingThreads.prefix(6) : matchingThreads[...]
+        let threads = suggestedThreads
             .map { thread in
                 Item(id: "thread-\(thread.id)", title: thread.title, subtitle: model.project(thread.projectID)?.name,
-                     symbol: "bubble.left", isCurrent: {
+                     symbol: "bubble.left", restoresFocusOnRun: false, isCurrent: {
                     guard model.isLibraryLoaded, !model.isTransferringWorkspace,
                           let live = model.workspaceNavigationThread(thread.id, in: thread.projectID) else { return false }
                     return !live.isInPanel
@@ -347,31 +545,61 @@ struct CommandPalette: View {
                 let available = { model.workspaceNavigationProject(matching: project) != nil }
                 return [
                     Item(id: "project-\(project.id)", title: "Open \(project.name)", icon: project.icon,
-                         symbol: "folder", isCurrent: available) {
+                         symbol: "folder", restoresFocusOnRun: false, isCurrent: available) {
                         model.navigateToWorkspaceProject(project.id)
                         WindowManager.shared.hideSettings()
                     },
                     Item(id: "new-project-thread-\(project.id)", title: "New thread in \(project.name)", icon: project.icon,
-                         symbol: "square.and.pencil", isCurrent: available) {
+                         symbol: "square.and.pencil", restoresFocusOnRun: false, isCurrent: available) {
                         if let current = model.workspaceNavigationProject(matching: project) { model.newThread(in: current) }
                     },
                 ]
             }
-        let ordered = needle.isEmpty ? Array(threads) + matchingActions : matchingActions + projects + Array(threads)
-        return Array(ordered.prefix(12))
+        if needle.isEmpty {
+            return threads + matchingActions
+        }
+        return matchingActions + projects + threads
+    }
+
+    private func focusSearchField() {
+        isFocused = false
+        Task { @MainActor in
+            for delayMs in [0, 20, 60, 120] {
+                if delayMs == 0 {
+                    await Task.yield()
+                } else {
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                }
+                guard !Task.isCancelled, model.isCommandPalettePresented, !searchConversations else { return }
+                if let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
+                   textView.isFieldEditor,
+                   let field = textView.delegate as? NSView,
+                   field !== focusRestorer.target {
+                    return
+                }
+                isFocused = false
+                await Task.yield()
+                guard !Task.isCancelled, model.isCommandPalettePresented, !searchConversations else { return }
+                isFocused = true
+            }
+        }
     }
 
     private func run(_ id: String) {
-        guard resultsQuery == query, let item = items.first(where: { $0.id == id }), item.disabledReason == nil else { return }
+        guard resultsQuery == query, let item = visibleItems.first(where: { $0.id == id }), item.disabledReason == nil else { return }
         guard item.isCurrent() else {
             model.showToast("This command is no longer available.")
             return
+        }
+        if !item.restoresFocusOnRun {
+            focusRestorer.discard()
         }
         close()
         item.perform()
     }
 
     private func close() {
+        focusRestorer.restoreIfNeeded()
         model.isCommandPalettePresented = false
     }
 }

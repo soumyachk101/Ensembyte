@@ -4,6 +4,7 @@
  * [POS]: Revalidates scope before presenting excerpts or activating a matching conversation.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import AppKit
 import SwiftUI
 
 nonisolated enum ConversationSearchNavigation {
@@ -26,6 +27,7 @@ struct ConversationSearchView: View {
     @Binding var query: String
     let showCommands: () -> Void
     let close: () -> Void
+    var willOpenResult: () -> Void = {}
 
     @State private var projectID: UUID?
     @State private var page = 0
@@ -99,7 +101,10 @@ struct ConversationSearchView: View {
                         close()
                         return .handled
                     }
-                Button("Commands", action: showCommands)
+                Button("Commands") {
+                    queryFocused = false
+                    showCommands()
+                }
                     .accessibilityHint("Switches back to workspace commands")
                 Button(action: close) {
                     Image(systemName: "xmark")
@@ -200,7 +205,13 @@ struct ConversationSearchView: View {
             }
         }
         .padding(16)
-        .onAppear { queryFocused = true }
+        .onAppear { focusQuery() }
+        .onDisappear { queryFocused = false }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
+            guard let window = notification.object as? NSWindow, window.isKeyWindow,
+                  !(window.firstResponder is NSTextView) else { return }
+            focusQuery()
+        }
         .onChange(of: model.projects.map(\.id)) {
             if let projectID, model.project(projectID) == nil {
                 clearResults()
@@ -245,6 +256,7 @@ struct ConversationSearchView: View {
     private func open(_ match: LocalSearchService.Match, for current: Request) {
         guard request == current, current.isReady, current.scope[match.threadID] == match.scope else { return }
         guard let target = match.artifact else {
+            willOpenResult()
             model.openSearchResult(match)
             return
         }
@@ -260,7 +272,15 @@ struct ConversationSearchView: View {
                 revision &+= 1
                 return
             }
+            willOpenResult()
             model.openSearchResult(match)
+        }
+    }
+
+    private func focusQuery() {
+        queryFocused = false
+        Task { @MainActor in
+            queryFocused = true
         }
     }
 
