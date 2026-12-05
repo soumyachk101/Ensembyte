@@ -1,7 +1,7 @@
 # Ensembyte for macOS
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Swift](https://img.shields.io/badge/Swift-6.0-orange.svg?logo=swift)](project.yml)
+[![Swift](https://img.shields.io/badge/Swift-6.0-orange.svg?logo=swift)](Ensembyte.xcodeproj/project.pbxproj)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(macOS%2026%2B)-black.svg?logo=apple)]()
 [![Releases](https://img.shields.io/badge/DMG-Ensembyte-blue)](https://github.com/soumyachk101/Ensembyte/releases)
 
@@ -313,17 +313,21 @@ contains the individual samples and counts.
 
 ## Packaging the macOS DMG
 
-From the Swift worktree, build and package the arm64 macOS app.
+Build the arm64 Release app using [native verification](#native-tests-and-ci).
+Set `release_root` to that build's derived-data directory and `release_version`
+to the candidate's marketing version. Package a copy because the packager
+attempts ad-hoc signing on its input.
 
 ```sh
-xcodebuild -project Ensembyte.xcodeproj -scheme Ensembyte -configuration Release \
-  -destination 'platform=macOS,arch=arm64' -derivedDataPath build.noindex/release \
-  CODE_SIGNING_ALLOWED=NO build
-scripts/package_dmg.sh --app build.noindex/release/Build/Products/Release/Ensembyte.app \
-  --output build.noindex/Ensembyte.dmg
+mkdir "$release_root/stage"
+ditto "$release_root/Build/Products/Release/Ensembyte.app" "$release_root/stage/Ensembyte.app"
+scripts/package_dmg.sh --app "$release_root/stage/Ensembyte.app" \
+  --output "$release_root/Ensembyte-$release_version-arm64.dmg"
 ```
 
-Use the [release workflow](../AGENTS.md#releases) for publication.
+Follow the [exact-SHA release checklist](RELEASE_CHECKLIST.md) to verify the
+local DMG and its Ed25519 sidecars. See the [release signing policy](SECURITY.md#swift-release-signing)
+for publication prerequisites.
 
 ## Contributing
 
