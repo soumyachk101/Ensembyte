@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses grouped transcript rows, the cached last user marker, and live scroll tracking.
+ * [OUTPUT]: Renders user ticks and previews, and reports tap and scrub navigation.
+ * [POS]: Runs beside the transcript. Reads visible selection separately from tick content.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
@@ -92,6 +98,7 @@ enum TimelineMinimap {
 /// block skips this entirely.
 struct TimelineMinimapColumn: View, Equatable {
     let blocks: [DisplayBlock]
+    let lastUserBlockID: String?
     /// Which blocks are on screen and whether the timeline follows new text. Scrolling
     /// writes here, and only the selection below reads it.
     let tracking: TimelineScrollTracking
@@ -101,7 +108,8 @@ struct TimelineMinimapColumn: View, Equatable {
     var onNavigate: (String, Bool) -> Void
 
     nonisolated static func == (lhs: TimelineMinimapColumn, rhs: TimelineMinimapColumn) -> Bool {
-        lhs.blocks == rhs.blocks && lhs.tracking === rhs.tracking && lhs.centerHeight == rhs.centerHeight
+        lhs.lastUserBlockID == rhs.lastUserBlockID && lhs.blocks == rhs.blocks
+            && lhs.tracking === rhs.tracking && lhs.centerHeight == rhs.centerHeight
     }
 
     @Environment(WindowLiveResize.self) private var liveResize
@@ -112,7 +120,7 @@ struct TimelineMinimapColumn: View, Equatable {
     var body: some View {
         MinimapSelection(
             entries: liveResize.isActive ? lastEntries : TimelineMinimap.entries(for: blocks),
-            outline: blocks.map { MinimapOutlineBlock(id: $0.id, hasUserMessage: $0.hasUserMessage) },
+            lastUserBlockID: lastUserBlockID,
             tracking: tracking,
             centerHeight: centerHeight,
             onNavigate: onNavigate
@@ -130,17 +138,11 @@ struct TimelineMinimapColumn: View, Equatable {
     }
 }
 
-/// A block's place in the outline: its id and whether it earns a tick.
-private struct MinimapOutlineBlock: Equatable {
-    let id: String
-    let hasUserMessage: Bool
-}
-
 /// Lights the tick for the block the reader is on. This is the only view that observes the
 /// scroll tracking, so every visibility change while scrolling re-runs just this small body.
 private struct MinimapSelection: View {
     let entries: [TimelineMinimapEntry]
-    let outline: [MinimapOutlineBlock]
+    let lastUserBlockID: String?
     let tracking: TimelineScrollTracking
     let centerHeight: CGFloat
     let onNavigate: (String, Bool) -> Void
@@ -157,7 +159,7 @@ private struct MinimapSelection: View {
 
     /// The block the reader is on, resolved by the timeline from its scroll geometry.
     private var activeID: String? {
-        tracking.activeBlockID ?? outline.last(where: \.hasUserMessage)?.id
+        tracking.activeBlockID ?? lastUserBlockID
     }
 }
 
