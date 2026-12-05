@@ -19,7 +19,7 @@ Use one clean Swift checkout at one full commit SHA for [issue #79](https://gith
 | Python and OpenSSL versions | |
 | Marketing version, bundle build number, and proposed `vX.Y.Z` tag | |
 
-The committed project baseline is Apple silicon `arm64`, minimum macOS 26.0, Swift 6, and app version `1.1.20` build `4`. Use Xcode 26.6 or later with the macOS SDK 26 or later, Python 3.9 or later, and OpenSSL 3 for signing fixtures. The [security support policy](SECURITY.md#supported-versions) lists `1.1.x` and `1.0.x` as supported. Use the pinned project's marketing version for the new tag.
+The committed project baseline is Apple silicon `arm64`, minimum macOS 26.0, Swift 6, and app version `1.1.20` build `4`. Use Xcode 26.6 or later with the macOS SDK 26 or later, Python 3.9 or later, and OpenSSL 3 for signing fixtures. The [security support policy](SECURITY.md#supported-versions) lists `1.1.x` and `1.0.x` as supported. Use the pinned project's marketing version for the intended tag. Check the destination for an existing tag and release before production qualification. If that version already points to another SHA, select a new version through the release workflow and qualify its new SHA. A fixture-only dry run can use the existing version when the receipt records that it is already published.
 
 ## Native and hosted evidence
 
@@ -124,7 +124,7 @@ cat "$manifest"
 ```
 
 - [ ] Verify the raw 64-byte signature over the original JSON bytes, including its trailing newline. Confirm schema `1`, the tag's version without `v`, platform `macos`, architecture `arm64`, exact DMG filename, byte length, and SHA-256. Record the UTC verification time and the manifest's `issuedAt` and `expiresAt` Unix seconds. Require `issuedAt ≤ now < expiresAt`. The helper defaults to 30 days and accepts 1–90 days. Retain the original bytes and public verification evidence. Evidence ____
-- [ ] Record a local publication receipt for the intended SHA and tag `v<release_version>` with the documented destination `soumyachk101/Ensembyte`. List the exact three files `Ensembyte-<release_version>-arm64.dmg`, `Ensembyte-<release_version>-arm64.dmg.manifest.json`, and `Ensembyte-<release_version>-arm64.dmg.manifest.sig`, with each exact path, size, and SHA-256. Record the release notes path and planned website version and changelog update. Use fixture credentials only. Leave tags and GitHub records untouched and keep the receipt and artifacts local. Receipt ____
+- [ ] Record a local publication receipt for the intended SHA and tag `v<release_version>` with the documented destination `soumyachk101/Ensembyte`. List the exact three files `Ensembyte-<release_version>-arm64.dmg`, `Ensembyte-<release_version>-arm64.dmg.manifest.json`, and `Ensembyte-<release_version>-arm64.dmg.manifest.sig`, with each exact path, size, and SHA-256. Record the release notes path, whether the destination already has the tag, and the planned website version and changelog update. Use fixture credentials only. Leave tags and GitHub records untouched and keep the receipt and artifacts local. Receipt ____
 
 The [README packaging example](README.md#packaging-the-macos-dmg) uses the versioned filename required by the signer. The legacy `scripts/publish_release.sh` creates a tag and uploads an image without the required Ed25519 sidecars. The legacy `scripts/release.sh` uses Apple signing and notarization. Use the local commands above for this qualification and the paired metadata contract in [SECURITY.md](SECURITY.md#swift-release-signing) when planning an authorized publication.
 
