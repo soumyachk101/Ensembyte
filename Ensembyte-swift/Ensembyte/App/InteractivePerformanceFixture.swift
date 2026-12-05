@@ -44,9 +44,22 @@ final class InteractivePerformanceFixture {
         let inactiveMessagesBeforeRelease: Int
         let didReleaseInactiveRuntime: Bool
         let inactiveRuntimeStillAlive: Bool?
+        let registeredRuntimeAfterRelease: Bool?
+        let registeredRuntimeIsOriginal: Bool?
         let residentBytesBeforeRelease: UInt64
         let residentBytesAfterRelease: UInt64?
         let inactiveHost: InactiveHostDiagnostics?
+    }
+
+    @MainActor
+    private final class RuntimeSample {
+        weak var runtime: ThreadRuntime?
+        let entryCount: Int
+
+        init(_ runtime: ThreadRuntime?) {
+            self.runtime = runtime
+            entryCount = runtime?.entries.count ?? 0
+        }
     }
 
     struct InactiveHostDiagnostics: Codable {
@@ -450,23 +463,25 @@ final class InteractivePerformanceFixture {
             throw Failure.invalidFixture
         }
         let selectedMessages = model.existingRuntime(for: selected)?.entries.count ?? 0
-        weak var inactiveRuntime = model.existingRuntime(for: inactive)
-        let inactiveMessages = inactiveRuntime?.entries.count ?? 0
+        let runtimeSample = RuntimeSample(model.existingRuntime(for: inactive))
         let residentBytesBeforeRelease = try AppDelegate.benchmarkResidentBytes()
         let hostProbe = active.flatMap { $0.model === model ? $0.threadHostProbe : nil }
         hostProbe?.begin(thread: inactive)
         hostProbe?.expect(revision: model.runtimeEvictionRevision &+ 1)
         defer { hostProbe?.end() }
-        let released = inactiveMessages > 0 && model.releaseIdleRuntime(inactive)
+        let released = runtimeSample.entryCount > 0 && model.releaseIdleRuntime(inactive)
         var residentBytesAfterRelease: UInt64?
         if released {
             try await Task.sleep(for: settle)
             residentBytesAfterRelease = try AppDelegate.benchmarkResidentBytes()
         }
+        let registeredRuntime = model.existingRuntime(for: inactive)
         return TranscriptMemoryRetention(selectedMessages: selectedMessages,
-                                         inactiveMessagesBeforeRelease: inactiveMessages,
+                                         inactiveMessagesBeforeRelease: runtimeSample.entryCount,
                                          didReleaseInactiveRuntime: released,
-                                         inactiveRuntimeStillAlive: released ? inactiveRuntime != nil : nil,
+                                         inactiveRuntimeStillAlive: released ? runtimeSample.runtime != nil : nil,
+                                         registeredRuntimeAfterRelease: released ? registeredRuntime != nil : nil,
+                                         registeredRuntimeIsOriginal: released && registeredRuntime != nil ? registeredRuntime === runtimeSample.runtime : nil,
                                          residentBytesBeforeRelease: residentBytesBeforeRelease,
                                          residentBytesAfterRelease: residentBytesAfterRelease,
                                          inactiveHost: released ? hostProbe?.diagnostics : nil)

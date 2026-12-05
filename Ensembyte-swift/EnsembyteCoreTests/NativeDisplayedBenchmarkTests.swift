@@ -249,6 +249,8 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
         let sample = try JSONDecoder().decode(InteractivePerformanceFixture.TranscriptMemoryRetention.self, from: legacy)
         XCTAssertEqual(sample.inactiveRuntimeStillAlive, true)
         XCTAssertNil(sample.inactiveHost)
+        XCTAssertNil(sample.registeredRuntimeAfterRelease)
+        XCTAssertNil(sample.registeredRuntimeIsOriginal)
     }
 
     @MainActor
@@ -292,7 +294,9 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
         XCTAssertEqual(decoded.selectedMessages, 100)
         XCTAssertEqual(decoded.inactiveMessagesBeforeRelease, 100)
         XCTAssertTrue(decoded.didReleaseInactiveRuntime)
-        XCTAssertNotNil(decoded.inactiveRuntimeStillAlive)
+        XCTAssertEqual(decoded.inactiveRuntimeStillAlive, false)
+        XCTAssertEqual(decoded.registeredRuntimeAfterRelease, false)
+        XCTAssertNil(decoded.registeredRuntimeIsOriginal)
         XCTAssertNil(decoded.inactiveHost)
         XCTAssertGreaterThan(decoded.residentBytesBeforeRelease, 0)
         XCTAssertGreaterThan(try XCTUnwrap(decoded.residentBytesAfterRelease), 0)
@@ -361,16 +365,26 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
                 if retention.didReleaseInactiveRuntime {
                     XCTAssertGreaterThan(try XCTUnwrap(retention.residentBytesAfterRelease), 0)
                     XCTAssertNotNil(retention.inactiveRuntimeStillAlive)
+                    XCTAssertEqual(retention.registeredRuntimeAfterRelease, false)
+                    XCTAssertNil(retention.registeredRuntimeIsOriginal)
                     let host = try XCTUnwrap(retention.inactiveHost)
-                    XCTAssertEqual(host.enteredRetirement != nil, host.existedAtEviction)
-                    XCTAssertEqual(host.detached != nil, host.existedAtEviction)
-                    XCTAssertEqual(host.stillAliveAtSample != nil, host.existedAtEviction)
-                    XCTAssertEqual(host.stillAttachedAtSample != nil, host.existedAtEviction)
-                    if host.detached == true { XCTAssertEqual(host.enteredRetirement, true) }
-                    if host.stillAttachedAtSample == true { XCTAssertEqual(host.stillAliveAtSample, true) }
+                    XCTAssertEqual(host.newHostCount, 0)
+                    if host.existedAtEviction {
+                        XCTAssertTrue(host.observedEvictionRevision)
+                        XCTAssertEqual(host.enteredRetirement, true)
+                        XCTAssertEqual(host.detached, true)
+                        XCTAssertEqual(host.stillAttachedAtSample, false)
+                    } else {
+                        XCTAssertNil(host.enteredRetirement)
+                        XCTAssertNil(host.detached)
+                        XCTAssertNil(host.stillAliveAtSample)
+                        XCTAssertNil(host.stillAttachedAtSample)
+                    }
                 } else {
                     XCTAssertNil(retention.residentBytesAfterRelease)
                     XCTAssertNil(retention.inactiveRuntimeStillAlive)
+                    XCTAssertNil(retention.registeredRuntimeAfterRelease)
+                    XCTAssertNil(retention.registeredRuntimeIsOriginal)
                     XCTAssertNil(retention.inactiveHost)
                 }
                 for observation in sample.samples {
