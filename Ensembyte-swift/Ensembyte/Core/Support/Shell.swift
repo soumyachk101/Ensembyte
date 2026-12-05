@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses Foundation, Synchronization, and CommitCredit for subprocess execution.
- * [OUTPUT]: Provides process launch checks, command classification, and Git-specific environments.
+ * [INPUT]: Uses Foundation, Synchronization, StdioProcess, and CommitCredit for subprocess execution.
+ * [OUTPUT]: Provides process launch checks, launch-bound descendant shutdown, command classification, and Git-specific environments.
  * [POS]: Core process support shared by the app and its services.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -104,6 +104,7 @@ enum Shell {
         stderr.fileHandleForReading.readabilityHandler = collector.reader(for: .stderr)
 
         let cancelled = Mutex(false)
+        let ownership = Mutex<StdioProcess.OwnershipRecord?>(nil)
         var deadline: Task<Void, Never>?
         defer {
             deadline?.cancel()
@@ -115,23 +116,33 @@ enum Shell {
             return try await withCheckedThrowingContinuation { continuation in
                 let once = OnceContinuation(continuation)
                 process.terminationHandler = { process in
+                    ownership.withLock { $0 }?.markRootExited()
                     once.resume(returning: process.terminationStatus)
                 }
                 do {
                     try cancelled.withLock { isCancelled in
                         if isCancelled { throw CancellationError() }
                         try beforeLaunch()
-                        if let launchGate {
-                            try launchGate.launch(processID: process.processIdentifier) { try process.run() }
-                        } else {
-                            try process.run()
+                        let record = StdioProcess.prepareLaunchedProcess()
+                        ownership.withLock { $0 = record }
+                        do {
+                            if let launchGate {
+                                try launchGate.launch(processID: process.processIdentifier) { try process.run() }
+                            } else {
+                                try process.run()
+                            }
+                        } catch {
+                            ownership.withLock { $0 = nil }
+                            record.abandonBeforeLaunch()
+                            throw error
                         }
+                        record.bindLaunchIdentity(StdioProcess.identity(process.processIdentifier))
                         didLaunch()
                     }
                     deadline = Task {
                         do { try await Task.sleep(for: .seconds(timeout)) }
                         catch { return }
-                        terminate(process)
+                        terminate(ownership.withLock { $0 })
                     }
                 } catch {
                     once.resume(throwing: error)
@@ -147,7 +158,7 @@ enum Shell {
         } onCancel: {
             cancelled.withLock { isCancelled in
                 isCancelled = true
-                terminate(process)
+                terminate(ownership.withLock { $0 })
             }
         }
         deadline?.cancel()
@@ -157,14 +168,8 @@ enum Shell {
         return ShellResult(status: status, stdout: output.stdout, stderr: output.stderr)
     }
 
-    private static func terminate(_ process: Process) {
-        guard process.isRunning else { return }
-        process.terminate()
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
-            guard process.isRunning else { return }
-            let pid = process.processIdentifier
-            kill(getpgid(pid) == pid ? -pid : pid, SIGKILL)
-        }
+    private static func terminate(_ ownership: StdioProcess.OwnershipRecord?) {
+        ownership?.terminateGracefully(gracePeriod: 1)
     }
 
     /// Runs a named tool found on the login PATH.

@@ -54,7 +54,7 @@ The baseline hosted workflows select Xcode 26.6 on the arm64 macOS 26 runner. Co
 
 ## Unsigned Release and local DMG
 
-Use fresh derived data and pinned package resolution. Set `release_version` to the candidate's marketing version. Stage a copy because `package_dmg.sh` attempts to ad-hoc sign its app input.
+Use fresh derived data and pinned package resolution. Set `release_version` to the candidate's marketing version. Stage a copy so packaging leaves the built app untouched while verifying its signature inside the staging folder.
 
 ```sh
 release_root="$(mktemp -d "${TMPDIR:-/tmp}/ensembyte-swift-release.XXXXXX")"
@@ -81,6 +81,7 @@ lipo -archs "$mounted_app/Contents/MacOS/Ensembyte"
 codesign -dv --verbose=4 "$mounted_app"
 codesign --verify --deep --strict --verbose=2 "$mounted_app"
 python3 scripts/check_swift_credentials.py --bundle "$mounted_app"
+python3 scripts/check_swift_release_bundle.py --app "$mounted_app" --root .
 cmp Ensembyte/Resources/ReleaseSigningPublicKey.txt \
   "$mounted_app/Contents/Resources/ReleaseSigningPublicKey.txt"
 otool -L "$mounted_app/Contents/MacOS/Ensembyte"
@@ -92,7 +93,7 @@ shasum -a 256 "$dmg"
 ```
 
 - [ ] Release build log and built bundle scan. Confirm arm64 and `CODE_SIGNING_ALLOWED=NO`. Evidence ____
-- [ ] Verified, read-only DMG inspection. Record volume name `Ensembyte`, `Ensembyte.app`, `Applications` pointing to `/Applications`, `.background.tiff`, `.DS_Store`, `.VolumeIcon.icns`, and mounted bundle scan. Confirm `org.ensembyte.desktop`, the expected short version and build, `LSMinimumSystemVersion` 26.0, arm64 executable, and the pinned public-key resource. Record observed Apple code signature and successful detach. The packager suppresses errors from its ad-hoc signing attempt, so verify the mounted app's signature explicitly. Evidence ____
+- [ ] Verified, read-only DMG inspection. Record volume name `Ensembyte`, `Ensembyte.app`, `Applications` pointing to `/Applications`, `.background.tiff`, `.DS_Store`, `.VolumeIcon.icns`, and mounted bundle scan. Confirm `org.ensembyte.desktop`, the expected short version and build, `LSMinimumSystemVersion` 26.0, arm64 executable, and the pinned public-key resource. Record observed Apple code signature and successful detach. Confirm `package_dmg.sh` and mounted `codesign --verify --deep --strict` pass without suppressed errors. Evidence ____
 - [ ] Dependency and license inventory. Retain the pinned `Package.resolved`, app linkage and bundle inventory. Confirm the app's MIT `LICENSE` and full pinned SwiftTerm MIT notice in `Contents/Resources/THIRD_PARTY_NOTICES.md`. Baseline pins are SwiftTerm `1.20.0` (`5d14406844143538cd8f8851d2d8a67c1fe443e5`, linked into the app) and Swift Argument Parser `1.8.2` (`6a52f3251125d74daf04fcbd5e6f08a75d074382`, Apache-2.0 with Swift runtime exception, resolved for SwiftTerm's separate Termcast executable). Confirm actual shipped contents and record any additional components and notices. Evidence ____ [SwiftTerm license](https://github.com/migueldeicaza/SwiftTerm/blob/5d14406844143538cd8f8851d2d8a67c1fe443e5/LICENSE), [Swift Argument Parser license](https://github.com/apple/swift-argument-parser/blob/6a52f3251125d74daf04fcbd5e6f08a75d074382/LICENSE.txt).
 - [ ] Final DMG exact filename, byte length, SHA-256, and evidence path ____
 

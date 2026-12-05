@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses Foundation, Synchronization, JSONValue, and SSELineBuffer.
+ * [OUTPUT]: Provides shared MCP HTTP/JSON/SSE bounded wire readers and protocol negotiation.
+ * [POS]: Shared transport layer used by MCPHub and MCPProbe.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 import Synchronization
 
@@ -95,22 +101,58 @@ enum MCPWire {
         }
         let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
         guard contentType.contains("text/event-stream") else {
-            var data = Data()
-            for try await byte in bytes { data.append(byte) }
-            guard !data.isEmpty else { return MCPHTTPReply(sessionID: session, body: nil) }
-            return MCPHTTPReply(sessionID: session, body: JSONValue.parse(data))
+            return MCPHTTPReply(
+                sessionID: session,
+                body: try await readBoundedJSONBody(from: bytes, status: http.statusCode)
+            )
         }
         guard let id else { return MCPHTTPReply(sessionID: session, body: nil) }
-        for try await line in bytes.lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.hasPrefix("data:") else { continue }
+        let value = try await readBoundedSSEMessage(from: bytes, id: id)
+        return MCPHTTPReply(sessionID: session, body: value)
+    }
+
+    nonisolated static func readBoundedJSONBody<S: AsyncSequence>(
+        from bytes: S,
+        status: Int,
+        limit: Int = StdioFramer.sizeLimit
+    ) async throws -> JSONValue? where S.Element == UInt8 {
+        var data = Data()
+        for try await byte in bytes {
+            if Task.isCancelled { throw CancellationError() }
+            guard data.count < limit else {
+                throw MCPHTTPError(status: status, body: "The MCP server response exceeded 16 MB.")
+            }
+            data.append(byte)
+        }
+        guard !data.isEmpty else { return nil }
+        return JSONValue.parse(data)
+    }
+
+    nonisolated static func readBoundedSSEMessage<S: AsyncSequence>(
+        from bytes: S,
+        id: Int,
+        limit: Int = StdioFramer.sizeLimit
+    ) async throws -> JSONValue? where S.Element == UInt8 {
+        var lineBuffer = SSELineBuffer(limit: limit)
+        func accept(_ line: String) -> JSONValue? {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("data:") else { return nil }
             let text = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
             guard let value = JSONValue.parse(String(text)),
                   value.object != nil, value["id"]?.int == id
-            else { continue }
-            return MCPHTTPReply(sessionID: session, body: value)
+            else { return nil }
+            return value
         }
-        return MCPHTTPReply(sessionID: session, body: nil)
+        for try await byte in bytes {
+            if Task.isCancelled { throw CancellationError() }
+            if let line = try lineBuffer.consume(byte), let matched = accept(line) {
+                return matched
+            }
+        }
+        if let tail = lineBuffer.finish(), let matched = accept(tail) {
+            return matched
+        }
+        return nil
     }
 }
 
