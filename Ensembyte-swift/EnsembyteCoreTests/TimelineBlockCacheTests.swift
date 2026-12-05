@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Supplies exact entry versions and synthetic timeline rows.
- * [OUTPUT]: Checks grouping and outline reuse, minimap fallback markers, exact invalidation, and idle eviction observation.
+ * [OUTPUT]: Checks grouping and outline reuse, minimap fallback markers, exact invalidation, idle eviction observation, and in-memory cost of a synthetic long transcript.
  * [POS]: Protects the timeline cache and its scroll tracking consumer against stale transcript structure.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -326,6 +326,44 @@ final class TimelineBlockCacheTests: XCTestCase {
         XCTAssertNotEqual(updated.first, original.first)
         let cold = TimelineBlockCache().blocks(for: snapshot, showReasoning: true, isRunning: false, hydraMergeID: nil)
         XCTAssertEqual(updated, cold)
+    }
+
+    /// The displayed 10,000-message RSS is hundreds of mebibytes. The decoded rows, grouped
+    /// blocks, and minimap values are not that cost: this holds them without a SwiftUI host.
+    func testSyntheticTranscriptModelStaysUnderTheRowBudget() {
+        let before = Self.residentBytes()
+        let entries = InteractivePerformanceFixture.messages(count: 10_000, thread: 0).map(TimelineEntry.init)
+        let blocks = DisplayBlock.build(
+            entries, meta: TimelineMeta.build(entries), showReasoning: false, isRunning: false, hydraMergeID: nil
+        )
+        let ticks = TimelineMinimap.entries(for: blocks)
+        let growth = Self.residentBytes() &- before
+        print("synthetic-transcript-model-growth-bytes=\(growth)")
+        let hostBefore = Self.residentBytes()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 40, height: 900),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        let rail = TimelineMinimapRail(
+            entries: ticks, centerHeight: 900, selectedID: ticks.last?.id, onNavigate: { _, _ in }
+        )
+        .environment(WindowLiveResize(window: window))
+        let host = NSHostingView(rootView: rail)
+        host.frame = window.contentRect(forFrameRect: window.frame)
+        window.contentView = host
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        let hostGrowth = Self.residentBytes() &- hostBefore
+        window.orderOut(nil)
+        print("synthetic-minimap-host-growth-bytes=\(hostGrowth) ticks=\(ticks.count)")
+        XCTAssertEqual(entries.count, 10_000)
+        XCTAssertEqual(blocks.count, 10_000)
+        XCTAssertEqual(ticks.count, 5_000)
+        XCTAssertLessThan(
+            growth, 48 * 1_024 * 1_024,
+            "Model retention grew by \(growth) bytes; the displayed RSS gap is outside this object graph."
+        )
+        withExtendedLifetime((entries, blocks, ticks, host)) {}
     }
 
     func testMinimapVisibleRangeAndAccessibilityStep() {

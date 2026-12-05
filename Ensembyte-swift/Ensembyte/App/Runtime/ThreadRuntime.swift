@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider sessions, lifecycle gates, DiskWriter, and workspace services.
- * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, and scopes Mission Control actions to the displayed goal.
+ * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, and scopes Mission Control actions to the displayed goal.
  * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -2928,6 +2928,7 @@ final class ThreadRuntime {
     /// it closes. Its handler is cleared a turn of the loop later, because a session that
     /// is ending usually says so from inside that very handler.
     private func releaseSession(stop: Bool) {
+        flushDeltas(scheduleSave: false)
         backgroundTasks = []
         opensTurnAfterFinish = false
         deferredBackgroundTurnEvents.removeAll()
@@ -4687,17 +4688,32 @@ final class ThreadRuntime {
         InteractivePerformanceFixture.active?.streamTimerArmed(thread: threadID)
         #endif
         flushTask = Task { [weak self] in
-            try? await Task.sleep(for: remaining)
-            guard !Task.isCancelled else { return }
-            #if DEBUG
-            if let self, let fixture = InteractivePerformanceFixture.active {
+            var wait = remaining
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: wait)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
                 let scrolling = ScrollActivity.shared.isScrolling
-                let currentDelay = RuntimeStreamPacing.flushDelay(proseBytes: streamBuffer.peakProseBytes, scrolling: scrolling)
-                let early = ContinuousClock.now - lastFlushAt < .milliseconds(currentDelay)
-                fixture.streamTimerWoke(thread: threadID, scrolling: scrolling, beforeCurrentDeadline: early)
+                let headDelay = self.thread?.hydra != nil ? RuntimeHeadStreamLoad.shared.flushDelay() : 0
+                wait = RuntimeStreamPacing.remainingScrollWait(
+                    elapsed: ContinuousClock.now - self.lastFlushAt,
+                    proseBytes: self.streamBuffer.peakProseBytes,
+                    scrolling: scrolling,
+                    headDelayMilliseconds: headDelay
+                )
+                #if DEBUG
+                InteractivePerformanceFixture.active?.streamTimerWoke(
+                    thread: self.threadID, scrolling: scrolling, beforeCurrentDeadline: wait > .zero
+                )
+                #endif
+                if wait == .zero {
+                    self.flushDeltas()
+                    return
+                }
             }
-            #endif
-            self?.flushDeltas()
         }
     }
 
@@ -4773,6 +4789,7 @@ final class ThreadRuntime {
     }
 
     private func completePlan(_ id: String, markdown: String) {
+        streamBuffer.forgetRow(id)
         let markdown = TextCleanup.withoutEmDashes(markdown)
         if let entry = entryIndex[id], case .plan(var plan) = entry.item.content {
             if !markdown.isEmpty { plan.markdown = markdown }
@@ -5439,6 +5456,7 @@ final class ThreadRuntime {
         saveTask = nil
         // A save before the history is installed would write an empty thread over the file.
         guard persistenceEnabled, !isLoadingHistory, !historyWriteBlocked, saveRetryTask == nil else { return }
+        flushDeltas(scheduleSave: false)
         // The periodic save fires every few seconds while a turn runs, even when the
         // turn's events changed nothing since the last write: skip the snapshot then.
         // `finishTurn` and friends still land on disk, as their mutations bump the
@@ -5484,7 +5502,9 @@ final class ThreadRuntime {
     /// The current document, or nil when the last save already holds it: quit writes
     /// only the threads that changed.
     func unsavedSnapshot() -> ThreadSave? {
-        guard !isLoadingHistory, !historyWriteBlocked, saveRevision != lastSavedRevision else { return nil }
+        guard !isLoadingHistory, !historyWriteBlocked else { return nil }
+        flushDeltas(scheduleSave: false)
+        guard saveRevision != lastSavedRevision else { return nil }
         return snapshotForSave()
     }
 
@@ -5513,6 +5533,7 @@ final class ThreadRuntime {
             && approvals.isEmpty && questions.isEmpty
             && hydraLanding == nil && !isHydraMerging && headBudget == nil
             && !hydraGoalJournal.retainsEffectOwnership
+            && streamBuffer.isEmpty
             && commandTrees.isEmpty && foreignCommandBases.isEmpty && commandSettles.isEmpty
     }
 
@@ -5525,8 +5546,7 @@ final class ThreadRuntime {
         saveRetryTask = nil
         saveTask?.cancel()
         saveTask = nil
-        flushTask?.cancel()
-        flushTask = nil
+        flushDeltas(scheduleSave: false)
     }
 
     private func snapshotForSave() -> ThreadSave {
