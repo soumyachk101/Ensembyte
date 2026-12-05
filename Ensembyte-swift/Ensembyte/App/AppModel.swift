@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host modes.
- * [OUTPUT]: Coordinates projects, threads, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals. Publishes idle runtime evictions and delivers fixed-copy native thread notifications.
+ * [OUTPUT]: Coordinates projects, per-project chat restoration, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals. Publishes idle runtime evictions and delivers fixed-copy native thread notifications.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision. Startup and refresh reconcile the Hydra inventory before maintenance.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -111,28 +111,40 @@ final class AppModel {
     /// that lost it and the row that gained it, not every row in the list.
     @ObservationIgnored private var selectionCells: [UUID: ObservedValue<Bool>] = [:]
     var selectedThreadID: UUID? {
-        didSet {
-            if oldValue != selectedThreadID {
-                if let oldValue { selectionCells[oldValue]?.value = false }
-                if let selectedThreadID { selectionCell(selectedThreadID).value = true }
-                SwitchLatency.noteSwitch(to: selectedThreadID.flatMap(thread)?.title ?? "none")
+        get { activeThreadID }
+        set {
+            if let newValue, let thread = thread(newValue),
+               Self.isMainWorkspaceChat(thread), project(thread.projectID) != nil {
+                settings.rememberProjectThread(newValue, in: thread.projectID)
             }
-            if let selectedThreadID {
+            activeThreadID = newValue
+        }
+    }
+
+    // Automatic selections keep the last explicit choice available for later restoration.
+    private var activeThreadID: UUID? {
+        didSet {
+            if oldValue != activeThreadID {
+                if let oldValue { selectionCells[oldValue]?.value = false }
+                if let activeThreadID { selectionCell(activeThreadID).value = true }
+                SwitchLatency.noteSwitch(to: activeThreadID.flatMap(thread)?.title ?? "none")
+            }
+            if let activeThreadID {
                 // A helper or head under the selected thread is on screen with it, so
                 // reading the thread reads them too; otherwise their unread mark would
                 // stick on the dock after the thread that set it is back in view.
                 // The write waits for the selection to paint, so the click itself
                 // never rewrites the library.
-                let ids = [selectedThreadID] + children(of: selectedThreadID).map(\.id)
+                let ids = [activeThreadID] + children(of: activeThreadID).map(\.id)
                 Task { @MainActor [weak self] in self?.markRead(ids) }
             }
-            if oldValue != selectedThreadID {
+            if oldValue != activeThreadID {
                 scheduleIdleSessionStop(leaving: oldValue)
-                if let id = selectedThreadID {
+                if let id = activeThreadID {
                     Task { @MainActor [weak self] in self?.warmNeighbors(of: id) }
                 }
             }
-            if let selectedThreadID, let thread = thread(selectedThreadID) {
+            if let activeThreadID, let thread = thread(activeThreadID) {
                 rememberLastProject(thread.projectID)
             }
         }
@@ -207,9 +219,10 @@ final class AppModel {
     @ObservationIgnored private var persistenceEnabled = true
     @ObservationIgnored private var didRequestNotifications = false
 
-    init(hydraGoalStore: HydraGoalStore = .init()) {
+    init(hydraGoalStore: HydraGoalStore = .init(), settings: AppSettings? = nil) {
         self.hydraGoalStore = hydraGoalStore
-        settings = AppSettings()
+        let settings = settings ?? AppSettings()
+        self.settings = settings
         providers = ProviderRegistry(settings: settings)
         mcp = MCPStore(startServices: !EnsembyteApp.isUnitTestHost)
         terminals = TerminalStore()
@@ -830,8 +843,31 @@ final class AppModel {
     func navigateToWorkspaceProject(_ id: UUID) {
         guard isLibraryLoaded, !isTransferringWorkspace, let project = project(id) else { return }
         if selectedThread?.projectID == id, selectedThread?.isArchived == false { return }
-        selectedThreadID = threads(in: project).first?.id
+        let savedID = settings.lastThreadID(in: id)
+        activeThreadID = restoredProjectThreadID(savedID, in: project)
+            ?? threads(in: project).first { $0.id != savedID }?.id
         rememberLastProject(id)
+    }
+
+    private static func isMainWorkspaceChat(_ thread: ChatThread) -> Bool {
+        thread.isStandaloneListCandidate && !thread.isHelper
+    }
+
+    private func isWorkspaceAccessible(_ thread: ChatThread, in project: Project) -> Bool {
+        let workspace = WorkspaceFileAccess(root: thread.worktreePath ?? project.path)
+        return (try? workspace.authorize(".", operation: .list)) != nil
+    }
+
+    private func restoredProjectThreadID(_ savedID: UUID?, in project: Project) -> UUID? {
+        guard workspaceNavigationProject(matching: project) != nil,
+              let id = savedID else { return nil }
+        guard let thread = workspaceNavigationThread(id, in: project.id),
+              Self.isMainWorkspaceChat(thread) else {
+            settings.forgetProjectThread(in: project.id)
+            return nil
+        }
+        guard isWorkspaceAccessible(thread, in: project) else { return nil }
+        return id
     }
 
     func navigateFromThreadNotification(_ id: UUID) {
@@ -1172,6 +1208,7 @@ final class AppModel {
         }
         threads.removeAll { $0.projectID == project.id }
         projects.removeAll { $0.id == project.id }
+        settings.forgetProjectThread(in: project.id)
         if settings.lastProjectID == project.id { settings.lastProjectID = nil }
         if selectedThread == nil { selectedThreadID = nil }
         scheduleSave()
@@ -1180,9 +1217,8 @@ final class AppModel {
     // MARK: - Threads
 
     /// Restores the most relevant existing chat in the last project without making launch
-    /// an implicit "New thread" action. A chat interrupted by the previous process wins;
-    /// otherwise the last active user chat does. With no chat, the existing empty state
-    /// remains on screen until the user explicitly starts one.
+    /// an implicit "New thread" action. Accessible interrupted work wins, followed by
+    /// the last explicit selection and then the latest main chat.
     func openThreadOnLaunch() {
         guard isLibraryLoaded else {
             restoreSelectionAfterLoad = true
@@ -1190,17 +1226,28 @@ final class AppModel {
         }
         restoreSelectionAfterLoad = false
         guard let project = currentProject else { return }
-        let restored = threads
+        let savedID = settings.lastThreadID(in: project.id)
+        if let interrupted = threads
+            .filter({
+                $0.projectID == project.id && Self.isMainWorkspaceChat($0) && $0.lastStatus == .interrupted
+                    && restoredProjectThreadID($0.id, in: project) != nil
+            })
+            .max(by: { $0.updatedAt < $1.updatedAt }) {
+            activeThreadID = interrupted.id
+            return
+        }
+        if let restoredID = restoredProjectThreadID(savedID, in: project) {
+            activeThreadID = restoredID
+            return
+        }
+        let latest = threads
             .filter {
-                $0.projectID == project.id && !$0.isArchived && !$0.isInPanel && !$0.isHelper && !$0.isHydraHead
+                $0.projectID == project.id && Self.isMainWorkspaceChat($0)
+                    && $0.id != savedID
+                    && ($0.worktreePath == nil || isWorkspaceAccessible($0, in: project))
             }
-            .max { lhs, rhs in
-                let lhsInterrupted = lhs.lastStatus == .interrupted
-                let rhsInterrupted = rhs.lastStatus == .interrupted
-                if lhsInterrupted != rhsInterrupted { return !lhsInterrupted }
-                return lhs.updatedAt < rhs.updatedAt
-            }
-        selectedThreadID = restored?.id
+            .max { $0.updatedAt < $1.updatedAt }
+        activeThreadID = latest?.id
     }
 
     @discardableResult
@@ -1483,6 +1530,9 @@ final class AppModel {
         guard !hasGraphLanding(in: [id] + helpers(of: id).map(\.id)) else { return }
         // The helpers under a thread go with it, and come back with it.
         for helper in helpers(of: id) { archive(helper.id) }
+        if let thread = thread(id), settings.lastThreadID(in: thread.projectID) == id {
+            settings.forgetProjectThread(in: thread.projectID)
+        }
         if selectedThreadID == id { selectNeighbor(of: id) }
         existingRuntime(for: id)?.stopSession()
         // The thread leaves the list, so its web views stop and its tabs are dropped: the
@@ -1665,6 +1715,9 @@ final class AppModel {
         guard !hasGraphLanding(in: [id] + children(of: id).map(\.id)) else { return }
         // A helper still in its panel goes with the thread it belongs to.
         for helper in children(of: id) { delete(helper.id) }
+        if settings.lastThreadID(in: thread.projectID) == id {
+            settings.forgetProjectThread(in: thread.projectID)
+        }
         if selectedThreadID == id { selectNeighbor(of: id) }
         // A head deleted mid-job reports to its lead as stopped, so the batch it was in
         // settles and the lead's waiting heads and merge go on rather than waiting for it.
@@ -1742,6 +1795,12 @@ final class AppModel {
         // A head deleted mid-job reports to its lead as stopped, as a single delete does.
         for head in removed where head.hydra?.isFinished == false {
             finishHydraHead(head.id, status: .interrupted, summary: nil)
+        }
+        for projectID in Set(removed.map(\.projectID)) {
+            if let savedID = settings.lastThreadID(in: projectID),
+               removed.contains(where: { $0.id == savedID }) {
+                settings.forgetProjectThread(in: projectID)
+            }
         }
         if let selectedThreadID, removed.contains(where: { $0.id == selectedThreadID }) {
             self.selectedThreadID = nil
@@ -1876,11 +1935,11 @@ final class AppModel {
     private func selectNeighbor(of id: UUID) {
         let order = sidebarThreads
         guard let index = order.firstIndex(where: { $0.id == id }) else {
-            selectedThreadID = nil
+            activeThreadID = nil
             return
         }
         let neighbor = order.indices.contains(index + 1) ? order[index + 1] : (index > 0 ? order[index - 1] : nil)
-        selectedThreadID = neighbor?.id
+        activeThreadID = neighbor?.id
     }
 
     var topScript: ProjectScript? {

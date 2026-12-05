@@ -393,10 +393,11 @@ struct SettingsDetail: View {
 }
 
 struct SettingsSwitch: View {
+    var label: String = ""
     @Binding var isOn: Bool
 
     var body: some View {
-        Toggle("", isOn: $isOn)
+        Toggle(label, isOn: $isOn)
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.small)
@@ -433,11 +434,11 @@ private struct GeneralSettingsPage: View {
             ChromeSection(title: "Conversation") {
                 ChromeCard {
                     ChromeRow(title: "Show thinking", detail: "The agent's thinking shows as a step of its work") {
-                        SettingsSwitch(isOn: $settings.showReasoning)
+                        SettingsSwitch(label: "Show thinking", isOn: $settings.showReasoning)
                     }
                     ChromeRowDivider()
                     ChromeRow(title: "Concise AI replies", detail: "Built-in guidance for shorter replies, useful code comments, and focused work, including Hydra heads. Changes apply on the next message.") {
-                        SettingsSwitch(isOn: $settings.antiSlopEnabled)
+                        SettingsSwitch(label: "Concise AI replies", isOn: $settings.antiSlopEnabled)
                     }
                     ChromeRowDivider()
                     ChromeRow(title: "Timeline haptics", detail: "Play haptic feedback when hovering over timeline ticks and progress bars") {
@@ -445,15 +446,15 @@ private struct GeneralSettingsPage: View {
                     }
                     ChromeRowDivider()
                     ChromeRow(title: "Recent downloads", detail: "The attach button offers recent downloads first") {
-                        SettingsSwitch(isOn: $settings.recentDownloadsPicker)
+                        SettingsSwitch(label: "Recent downloads", isOn: $settings.recentDownloadsPicker)
                     }
                     ChromeRowDivider()
                     ChromeRow(title: "Notify when a turn finishes") {
-                    SettingsSwitch(isOn: $settings.notifyWhenFinished)
+                    SettingsSwitch(label: "Notify when a turn finishes", isOn: $settings.notifyWhenFinished)
                 }
                 ChromeRowDivider()
                 ChromeRow(title: "Chime when a turn finishes", detail: "A soft chime, whether or not the thread is in view") {
-                    SettingsSwitch(isOn: $settings.chimeWhenFinished)
+                    SettingsSwitch(label: "Chime when a turn finishes", isOn: $settings.chimeWhenFinished)
                 }
                 // Switching it on plays the chime once, so you hear what you are getting.
                 .onChange(of: settings.chimeWhenFinished) { _, isOn in
@@ -461,30 +462,29 @@ private struct GeneralSettingsPage: View {
                 }
                 ChromeRowDivider()
                 ChromeRow(title: "Show session status in the menu bar", detail: "Shows only session counts and a general status") {
-                    SettingsSwitch(isOn: $settings.showsMenuBarSessionStatus)
-                        .accessibilityLabel("Show session status in the menu bar")
+                    SettingsSwitch(label: "Show session status in the menu bar", isOn: $settings.showsMenuBarSessionStatus)
                 }
                 ChromeRowDivider()
                 ChromeRow(title: "Confirm before deleting threads") {
-                    SettingsSwitch(isOn: $settings.confirmBeforeDeleting)
+                    SettingsSwitch(label: "Confirm before deleting threads", isOn: $settings.confirmBeforeDeleting)
                 }
                 ChromeRowDivider()
                 ChromeRow(title: "Continue after a usage limit", detail: "When the provider's limit is spent, the chat waits for the reset and then tells the agent to carry on") {
-                    SettingsSwitch(isOn: $settings.autoContinueAfterLimit)
+                    SettingsSwitch(label: "Continue after a usage limit", isOn: $settings.autoContinueAfterLimit)
                 }
                 ChromeRowDivider()
                 ChromeRow(
                     title: "Show a usage panel",
                     detail: "The plan's limits and credits in a floating panel beside every chat, for the model in use or a pair's two; the usage popover's pop-out button switches it on as well, and it keeps the corner it was last dragged to"
                 ) {
-                    SettingsSwitch(isOn: $settings.showsUsagePanel)
+                    SettingsSwitch(label: "Show a usage panel", isOn: $settings.showsUsagePanel)
                 }
             }
         }
         ChromeSection(title: "Projects") {
             ChromeCard {
                 ChromeRow(title: "Projects", detail: "Activates every project at once unless explicitly overridden") {
-                    SettingsSwitch(isOn: $settings.projectsEnabled)
+                    SettingsSwitch(label: "Projects", isOn: $settings.projectsEnabled)
                 }
                 ChromeRowDivider()
                 ChromeRow(title: "Marks", detail: "An emoji or symbol for each project, drawn before the thread's name in the activity list and on the project's own row") {
@@ -501,7 +501,7 @@ private struct GeneralSettingsPage: View {
                 }
                 ChromeRowDivider()
                 ChromeRow(title: "Sound when settling", detail: "A small note as the thread settles") {
-                    SettingsSwitch(isOn: $settings.settleSound)
+                    SettingsSwitch(label: "Sound when settling", isOn: $settings.settleSound)
                 }
                 // Switching it on plays the note once, so you hear what you are getting.
                 .onChange(of: settings.settleSound) { _, isOn in
@@ -534,7 +534,7 @@ private struct AppearanceSettingsPage: View {
                 .opacity(settings.performanceMode ? 0.5 : 1)
                 ChromeRowDivider()
                 ChromeRow(title: "Performance Mode", detail: "Disable window transparency, blurs, glows and background effects for lowest GPU usage") {
-                    SettingsSwitch(isOn: $settings.performanceMode)
+                    SettingsSwitch(label: "Performance Mode", isOn: $settings.performanceMode)
                 }
                 ChromeRowDivider()
                 ChromeRow(title: "Sidebar", detail: settings.sidebarMode.detail) {
@@ -551,7 +551,7 @@ private struct AppearanceSettingsPage: View {
                 ChromeRowDivider()
                 // Meaningless without a column: dimmed while only the panel is shown.
                 ChromeRow(title: "Open the sidebar at launch", detail: "Collapsed otherwise; the list button in the toolbar shows and hides it any time") {
-                    SettingsSwitch(isOn: Binding(
+                    SettingsSwitch(label: "Open the sidebar at launch", isOn: Binding(
                         get: { model.sidebar.startsOpen },
                         set: { model.sidebar.startsOpen = $0 }
                     ))
@@ -568,9 +568,11 @@ private struct AppearanceSettingsPage: View {
 /// The app-wide zoom: Zoom out and Zoom in step through the levels, the stock size is a
 /// click away, and the percentage says where it sits.
 private struct AppZoomCard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var percent: Int
 
     private var current: Int { AppZoom.normalized(percent) }
+    private var hidesReset: Bool { SettingsAccessibility.hidesZoomReset(percent: current) }
 
     var body: some View {
         ChromeCard {
@@ -588,10 +590,13 @@ private struct AppZoomCard: View {
                     .buttonStyle(.plain)
                     .disabled(current == AppZoom.levels.first)
                     .help("Zoom out")
+                    .accessibilityLabel("Zoom out")
                     Text("\(current)%")
                         .font(.system(.subheadline, weight: .medium).monospacedDigit())
                         .foregroundStyle(Chrome.primaryText)
                         .frame(minWidth: 46)
+                        .accessibilityLabel("Zoom level")
+                        .accessibilityValue("\(current)%")
                     Button {
                         percent = AppZoom.next(percent, increasing: true)
                     } label: {
@@ -604,6 +609,7 @@ private struct AppZoomCard: View {
                     .buttonStyle(.plain)
                     .disabled(current == AppZoom.levels.last)
                     .help("Zoom in")
+                    .accessibilityLabel("Zoom in")
                     Button {
                         percent = 100
                     } label: {
@@ -614,13 +620,27 @@ private struct AppZoomCard: View {
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .disabled(current == 100)
-                    .opacity(current == 100 ? 0 : 1)
+                    .disabled(hidesReset)
+                    .opacity(hidesReset ? 0 : 1)
+                    .accessibilityHidden(hidesReset)
                     .help("Back to the stock size")
+                    .accessibilityLabel("Reset zoom to 100%")
                 }
-                .animation(.snappy(duration: 0.2), value: current)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: current)
             }
         }
+    }
+}
+
+nonisolated enum SettingsAccessibility {
+    static let backdropOpacityLabel = "Window opacity"
+
+    static func backdropOpacityValue(_ opacity: Double) -> String {
+        "\(Int((max(0, min(1, opacity)) * 100).rounded()))%"
+    }
+
+    static func hidesZoomReset(percent: Int) -> Bool {
+        AppZoom.normalized(percent) == 100
     }
 }
 
@@ -637,13 +657,17 @@ private struct BackdropOpacitySlider: View {
                 .font(.system(.subheadline))
                 .foregroundStyle(Chrome.secondaryText)
                 .help("Clear")
+                .accessibilityHidden(true)
             Slider(value: $value, in: 0...1)
                 .controlSize(.small)
                 .frame(width: 140)
+                .accessibilityLabel(SettingsAccessibility.backdropOpacityLabel)
+                .accessibilityValue(SettingsAccessibility.backdropOpacityValue(value))
             Image(systemName: "circle.fill")
                 .font(.system(.subheadline))
                 .foregroundStyle(Chrome.secondaryText)
                 .help("Solid")
+                .accessibilityHidden(true)
         }
         // The reset takes no room in the row, so the slider ends flush with the card's
         // other controls whether or not it shows; it fades in to the slider's left once
@@ -840,7 +864,7 @@ private struct ProviderSettingsSection: View {
                     .help(isExpanded ? "Hide the \(provider.displayName) settings" : "Show the \(provider.displayName) settings")
                     .accessibilityHidden(true)
                 }
-                SettingsSwitch(isOn: Binding(
+                SettingsSwitch(label: "Enable \(provider.displayName)", isOn: Binding(
                     get: { model.settings.isEnabled(provider) },
                     set: { model.settings.setEnabled($0, for: provider) }
                 ))
