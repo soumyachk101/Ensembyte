@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider sessions, lifecycle gates, DiskWriter, and workspace services.
- * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, and scopes Mission Control actions to the displayed goal.
+ * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, and scopes Mission Control actions to the displayed goal.
  * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -4687,17 +4687,32 @@ final class ThreadRuntime {
         InteractivePerformanceFixture.active?.streamTimerArmed(thread: threadID)
         #endif
         flushTask = Task { [weak self] in
-            try? await Task.sleep(for: remaining)
-            guard !Task.isCancelled else { return }
-            #if DEBUG
-            if let self, let fixture = InteractivePerformanceFixture.active {
+            var wait = remaining
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: wait)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
                 let scrolling = ScrollActivity.shared.isScrolling
-                let currentDelay = RuntimeStreamPacing.flushDelay(proseBytes: streamBuffer.peakProseBytes, scrolling: scrolling)
-                let early = ContinuousClock.now - lastFlushAt < .milliseconds(currentDelay)
-                fixture.streamTimerWoke(thread: threadID, scrolling: scrolling, beforeCurrentDeadline: early)
+                let headDelay = self.thread?.hydra != nil ? RuntimeHeadStreamLoad.shared.flushDelay() : 0
+                wait = RuntimeStreamPacing.remainingScrollWait(
+                    elapsed: ContinuousClock.now - self.lastFlushAt,
+                    proseBytes: self.streamBuffer.peakProseBytes,
+                    scrolling: scrolling,
+                    headDelayMilliseconds: headDelay
+                )
+                #if DEBUG
+                InteractivePerformanceFixture.active?.streamTimerWoke(
+                    thread: self.threadID, scrolling: scrolling, beforeCurrentDeadline: wait > .zero
+                )
+                #endif
+                if wait == .zero {
+                    self.flushDeltas()
+                    return
+                }
             }
-            #endif
-            self?.flushDeltas()
         }
     }
 

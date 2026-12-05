@@ -6,7 +6,7 @@
 - LimitHandoff.swift creates unsent drafts from approved text and source Git metadata.
 - RuntimeConversation.swift binds live approvals to a provider generation and turn and tracks saved approval evidence, continuation delivery, stream batching and transcript positions.
 - RuntimeLifecycle.swift coordinates provider generations, validates interrupted-turn reads, and claims terminal turn ownership.
-- RuntimeStreamPacing.swift sets transcript flush cadence from prose size and scrolling and shares a monotonic activity budget among streaming heads.
+- RuntimeStreamPacing.swift sets transcript flush cadence from prose size and scrolling, finishes the scroll interval when a flush wakes early, and shares a monotonic activity budget among streaming heads.
 - ThreadRuntime.swift verifies continuations and interrupted provider ownership, versions timeline data for warm grouping, and scopes Mission Control actions and verification to the displayed goal. The Debug fixture records stream timing.
 - VoiceController.swift coordinates voice input and audio capture for the thread.
 

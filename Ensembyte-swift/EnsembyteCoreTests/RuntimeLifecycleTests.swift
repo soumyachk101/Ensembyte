@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the turn terminal gate and the session generation coordinator with synthetic events.
- * [OUTPUT]: Exercises ownership, interrupted turn reads, saved approvals, and delivery from retired sessions.
+ * [OUTPUT]: Exercises ownership, interrupted turn reads, saved approvals, delivery from retired sessions, and scroll-wake flush waits.
  * [POS]: Tests app runtime state without instantiating AppModel or a provider subprocess.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -179,6 +179,49 @@ final class RuntimeLifecycleTests: XCTestCase {
         XCTAssertEqual(RuntimeStreamPacing.flushDelay(proseBytes: 65_535, scrolling: false), 45)
         XCTAssertEqual(RuntimeStreamPacing.flushDelay(proseBytes: 65_536, scrolling: false), 90)
         XCTAssertEqual(RuntimeStreamPacing.flushDelay(proseBytes: 65_536, scrolling: true), 160)
+    }
+
+    func testScrollWakeWaitsOutTheIntervalThenFlushes() {
+        XCTAssertEqual(
+            RuntimeStreamPacing.remainingScrollWait(elapsed: .milliseconds(16), proseBytes: 0, scrolling: true),
+            .milliseconds(144)
+        )
+        XCTAssertEqual(
+            RuntimeStreamPacing.remainingScrollWait(elapsed: .milliseconds(16), proseBytes: 65_536, scrolling: true),
+            .milliseconds(144)
+        )
+        XCTAssertEqual(
+            RuntimeStreamPacing.remainingScrollWait(elapsed: .milliseconds(159), proseBytes: 0, scrolling: true),
+            .milliseconds(1)
+        )
+        XCTAssertEqual(
+            RuntimeStreamPacing.remainingScrollWait(elapsed: .milliseconds(160), proseBytes: 0, scrolling: true),
+            .zero
+        )
+        XCTAssertEqual(
+            RuntimeStreamPacing.remainingScrollWait(elapsed: .seconds(1), proseBytes: 0, scrolling: true),
+            .zero
+        )
+        XCTAssertEqual(
+            RuntimeStreamPacing.remainingScrollWait(elapsed: .zero, proseBytes: 0, scrolling: false),
+            .zero
+        )
+        XCTAssertEqual(
+            RuntimeStreamPacing.remainingScrollWait(elapsed: .milliseconds(16), proseBytes: 0, scrolling: false),
+            .zero
+        )
+        XCTAssertEqual(
+            RuntimeStreamPacing.remainingScrollWait(
+                elapsed: .milliseconds(16), proseBytes: 0, scrolling: true, headDelayMilliseconds: 200
+            ),
+            .milliseconds(184)
+        )
+        XCTAssertEqual(
+            RuntimeStreamPacing.remainingScrollWait(
+                elapsed: .milliseconds(16), proseBytes: 0, scrolling: true, headDelayMilliseconds: -40
+            ),
+            .milliseconds(144)
+        )
     }
 
     @MainActor
