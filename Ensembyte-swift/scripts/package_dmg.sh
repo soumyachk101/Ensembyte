@@ -9,7 +9,7 @@
 #
 # Usage: package_dmg.sh --app <path/to/Ensembyte.app> --output <path/to/out.dmg>
 # [INPUT]: Uses a built app, credential scanner, disk-image assets, and macOS packaging tools.
-# [OUTPUT]: Produces a styled DMG after scanning the app for credential material.
+# [OUTPUT]: Produces a styled DMG after the credential scan and release inventory check.
 # [POS]: Packages a built app for the Swift release scripts.
 # [PROTOCOL]: Update this header on change, then check AGENTS.md
 set -euo pipefail
@@ -45,6 +45,7 @@ done
 # that would silently ship a broken-looking window; see release/dmg/README.md.
 [ "$(basename "$APP_PATH")" = "$APP_BUNDLE_NAME" ] || error "App bundle must be named $APP_BUNDLE_NAME (got $(basename "$APP_PATH"))"
 python3 "$SCRIPT_DIR/check_swift_credentials.py" --bundle "$APP_PATH" || error "App bundle credential scan failed"
+python3 "$SCRIPT_DIR/check_swift_release_bundle.py" --app "$APP_PATH" --root "$REPO_ROOT" || error "App bundle release inventory failed"
 [ -f "$BACKGROUND_ASSET" ] || error "Missing installer background asset at $BACKGROUND_ASSET"
 [ -f "$DSSTORE_ASSET" ] || error "Missing installer .DS_Store asset at $DSSTORE_ASSET"
 
