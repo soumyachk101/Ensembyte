@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the app library state, selected workspace, and app-level recovery actions.
- * [OUTPUT]: Presents the workspace, recovery status, and global app feedback.
+ * [OUTPUT]: Presents the workspace, Mission Control, recovery status, and global app feedback.
  * [POS]: Keeps library recovery and orphaned Hydra checkpoints accessible above the workspace.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -15,6 +15,7 @@ struct AgentActivityOverview: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 22) {
+                HydraMissionControlView().frame(maxWidth: 680)
                 if activeThreadGroups.isEmpty {
                     emptyState
                 } else {
@@ -216,6 +217,7 @@ private struct AgentHeadRow: View {
 
 struct WelcomeView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsActivity = false
 
     var body: some View {
@@ -237,7 +239,7 @@ struct WelcomeView: View {
                 if showsActivity {
                     AgentActivityOverview()
                         .transition(
-                            .asymmetric(
+                            reduceMotion ? .identity : .asymmetric(
                                 insertion: .scale(scale: 0.95).combined(with: .opacity),
                                 removal: .scale(scale: 0.96).combined(with: .opacity)
                             )
@@ -245,7 +247,7 @@ struct WelcomeView: View {
                 } else {
                     welcomeContent
                         .transition(
-                            .asymmetric(
+                            reduceMotion ? .identity : .asymmetric(
                                 insertion: .scale(scale: 0.95).combined(with: .opacity),
                                 removal: .scale(scale: 0.96).combined(with: .opacity)
                             )
@@ -348,6 +350,7 @@ struct RootView: View {
     @State private var isShowingOrphanHydraRecovery = false
 
     var body: some View {
+        @Bindable var model = model
         let sidebar = model.sidebar
         // Settings takes the window over: its page list stands in the sidebar's place and
         // the page fills the detail pane. The chats stay laid out underneath, out of sight
@@ -528,6 +531,15 @@ struct RootView: View {
         .coordinateSpace(.named(GenieAnimator.coordinateSpace))
         .overlay { GenieLayer() }
         .overlay { RowGlideLayer() }
+        .sheet(isPresented: $model.isHydraMissionControlPresented) {
+            VStack(alignment: .trailing, spacing: 8) {
+                Button("Done") { model.isHydraMissionControlPresented = false }
+                    .keyboardShortcut(.cancelAction)
+                ScrollView { HydraMissionControlView(focusesOnEntry: true) }
+            }
+            .padding(18)
+            .frame(minWidth: 510, idealWidth: 680, minHeight: 360, idealHeight: 540)
+        }
         .overlay {
             if model.isCommandPalettePresented {
                 CommandPalette()
@@ -1009,6 +1021,7 @@ private struct OpenProvidersSettingsButton: View {
 
 struct NoThreadView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsActivity = false
 
     var body: some View {
@@ -1019,7 +1032,7 @@ struct NoThreadView: View {
                 if showsActivity {
                     AgentActivityOverview()
                         .transition(
-                            .asymmetric(
+                            reduceMotion ? .identity : .asymmetric(
                                 insertion: .scale(scale: 0.95).combined(with: .opacity),
                                 removal: .scale(scale: 0.96).combined(with: .opacity)
                             )
