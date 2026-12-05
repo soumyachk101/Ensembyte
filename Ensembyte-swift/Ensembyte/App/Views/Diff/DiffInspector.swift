@@ -475,8 +475,11 @@ private struct DiffFileCard: View, Equatable {
         }
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         let accessibility = DiffFileAccessibility(path: file.path, isCollapsed: isCollapsed, isReviewed: isAccepted)
+        let motion = DiffInspectorMotion(reduceMotion: reduceMotion)
 
         VStack(alignment: .leading, spacing: 0) {
             // File Card Header
@@ -487,6 +490,7 @@ private struct DiffFileCard: View, Equatable {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.tertiary)
                             .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                            .animation(motion.animation(.snappy(duration: 0.15)), value: isCollapsed)
 
                         Image(systemName: symbol)
                             .foregroundStyle(color)
@@ -1070,11 +1074,13 @@ struct DiffLinesSplitView: View, Equatable {
         .textSelection(.enabled)
     }
 
-    enum Side { case left, right }
+    typealias Side = DiffSplitCellAccessibility.Side
 
     @ViewBuilder
     private func cellView(line: DiffLine?, counterpart: String?, side: Side) -> some View {
         if let line {
+            let isCommentActive = activeComment?.path == file.path && activeComment?.lineNumber == (side == .left ? (line.oldNumber ?? 0) : (line.newNumber ?? 0))
+            let accessibility = DiffSplitCellAccessibility(line: line, side: side, isCommentActive: isCommentActive)
             HStack(alignment: .top, spacing: 0) {
                 Text(String(side == .left ? (line.oldNumber ?? 0) : (line.newNumber ?? 0)))
                     .frame(width: 28, alignment: .trailing)
@@ -1108,6 +1114,12 @@ struct DiffLinesSplitView: View, Equatable {
             .padding(.vertical, 1)
             .padding(.horizontal, 4)
             .background(cellBackground(for: line.kind))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: accessibility.label))
+            .accessibilityAction(named: Text(verbatim: accessibility.commentActionTitle)) {
+                let target = DiffCommentTarget(path: file.path, lineNumber: accessibility.lineNumber, lineText: line.text)
+                activeComment = isCommentActive ? nil : target
+            }
         } else {
             Color.secondary.opacity(0.04)
                 .frame(minHeight: 18)
@@ -1120,6 +1132,35 @@ struct DiffLinesSplitView: View, Equatable {
         case .deletion: Color.red.opacity(0.12)
         default: Color.clear
         }
+    }
+}
+
+nonisolated struct DiffSplitCellAccessibility {
+    enum Side { case left, right }
+
+    let line: DiffLine
+    let side: Side
+    let isCommentActive: Bool
+
+    var lineNumber: Int {
+        switch side {
+        case .left: line.oldNumber ?? 0
+        case .right: line.newNumber ?? 0
+        }
+    }
+
+    var label: String {
+        let prefix: String = switch line.kind {
+        case .addition: "Added line"
+        case .deletion: "Removed line"
+        case .context, .note: "Line"
+        }
+        let body = line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "blank" : line.text
+        return "\(prefix) \(lineNumber): \(body)"
+    }
+
+    var commentActionTitle: String {
+        isCommentActive ? "Close comment on line \(lineNumber)" : "Leave inline comment on line \(lineNumber)"
     }
 }
 

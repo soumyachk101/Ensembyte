@@ -408,8 +408,12 @@ final class AppModel {
         }
         let openedNotification = pendingNotificationThreadID.map { navigateToWorkspaceThread($0) } ?? false
         pendingNotificationThreadID = nil
-        if openedNotification { restoreSelectionAfterLoad = false }
-        else if restoreSelectionAfterLoad { openThreadOnLaunch() }
+        if openedNotification {
+            WindowManager.shared.hideSettings()
+            restoreSelectionAfterLoad = false
+        } else if restoreSelectionAfterLoad {
+            openThreadOnLaunch()
+        }
         // The threads most likely to be opened first decode in the background from the start,
         // so the first click into a conversation never parses its history on the main thread.
         let recent = threads.filter { !$0.isArchived && !$0.isInPanel }.sorted { $0.updatedAt > $1.updatedAt }.prefix(12).map(\.id)
@@ -844,8 +848,10 @@ final class AppModel {
         guard isLibraryLoaded, !isTransferringWorkspace, let project = project(id) else { return }
         if selectedThread?.projectID == id, selectedThread?.isArchived == false { return }
         let savedID = settings.lastThreadID(in: id)
-        activeThreadID = restoredProjectThreadID(savedID, in: project)
-            ?? threads(in: project).first { $0.id != savedID }?.id
+        let restored = restoredProjectThreadID(savedID, in: project)
+        if restored == nil { pruneInvalidSavedThread(savedID, in: project) }
+        activeThreadID = restored
+            ?? threads(in: project).first { $0.id != savedID && isValidMainCandidate($0, in: project) }?.id
         rememberLastProject(id)
     }
 
@@ -858,15 +864,24 @@ final class AppModel {
         return (try? workspace.authorize(".", operation: .list)) != nil
     }
 
-    private func restoredProjectThreadID(_ savedID: UUID?, in project: Project) -> UUID? {
-        guard workspaceNavigationProject(matching: project) != nil,
-              let id = savedID else { return nil }
-        guard let thread = workspaceNavigationThread(id, in: project.id),
+    private func isValidMainCandidate(_ thread: ChatThread, in project: Project) -> Bool {
+        Self.isMainWorkspaceChat(thread) && isWorkspaceAccessible(thread, in: project)
+    }
+
+    private func pruneInvalidSavedThread(_ savedID: UUID?, in project: Project) {
+        guard let savedID else { return }
+        guard let thread = workspaceNavigationThread(savedID, in: project.id),
               Self.isMainWorkspaceChat(thread) else {
             settings.forgetProjectThread(in: project.id)
-            return nil
+            return
         }
-        guard isWorkspaceAccessible(thread, in: project) else { return nil }
+    }
+
+    func restoredProjectThreadID(_ savedID: UUID?, in project: Project) -> UUID? {
+        guard workspaceNavigationProject(matching: project) != nil,
+              let id = savedID,
+              let thread = workspaceNavigationThread(id, in: project.id),
+              isValidMainCandidate(thread, in: project) else { return nil }
         return id
     }
 
@@ -1229,7 +1244,7 @@ final class AppModel {
         let savedID = settings.lastThreadID(in: project.id)
         if let interrupted = threads
             .filter({
-                $0.projectID == project.id && Self.isMainWorkspaceChat($0) && $0.lastStatus == .interrupted
+                $0.projectID == project.id && $0.lastStatus == .interrupted
                     && restoredProjectThreadID($0.id, in: project) != nil
             })
             .max(by: { $0.updatedAt < $1.updatedAt }) {
@@ -1240,11 +1255,10 @@ final class AppModel {
             activeThreadID = restoredID
             return
         }
+        pruneInvalidSavedThread(savedID, in: project)
         let latest = threads
             .filter {
-                $0.projectID == project.id && Self.isMainWorkspaceChat($0)
-                    && $0.id != savedID
-                    && ($0.worktreePath == nil || isWorkspaceAccessible($0, in: project))
+                $0.projectID == project.id && $0.id != savedID && isValidMainCandidate($0, in: project)
             }
             .max { $0.updatedAt < $1.updatedAt }
         activeThreadID = latest?.id
@@ -1938,7 +1952,12 @@ final class AppModel {
             activeThreadID = nil
             return
         }
-        let neighbor = order.indices.contains(index + 1) ? order[index + 1] : (index > 0 ? order[index - 1] : nil)
+        let forward = order.indices.dropFirst(index + 1).map { order[$0] }
+        let backward = order[..<index].reversed()
+        let neighbor = (forward + backward).first { candidate in
+            guard let owner = project(candidate.projectID) else { return false }
+            return isValidMainCandidate(candidate, in: owner)
+        }
         activeThreadID = neighbor?.id
     }
 

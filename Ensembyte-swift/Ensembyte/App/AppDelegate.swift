@@ -11,6 +11,8 @@ import UserNotifications
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     var model: AppModel?
+    var onWakeReconcile: (([UUID], Bool) -> Void)?
+    private var wakeObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if EnsembyteApp.isUnitTestHost {
@@ -39,10 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             Task { await WebsiteCaptures.run(model: windows.model) }
             return
         }
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(reconcileContinuationsAfterWake(_:)),
-            name: NSWorkspace.didWakeNotification, object: nil
-        )
+        wakeObserver = observeWakeNotifications(in: NSWorkspace.shared.notificationCenter)
         MCPProxy.shared.setToolConfirmation { server, tool, preview in
             await Self.confirmMCPTool(server: server, tool: tool, preview: preview)
         }
@@ -119,9 +118,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
     #endif
 
-    @objc private func reconcileContinuationsAfterWake(_ notification: Notification) {
+    @discardableResult
+    func observeWakeNotifications(in center: NotificationCenter = NSWorkspace.shared.notificationCenter) -> NSObjectProtocol {
+        center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reconcileContinuationsAfterWake()
+            }
+        }
+    }
+
+    private func reconcileContinuationsAfterWake() {
         guard let model, model.isLibraryLoaded else { return }
-        Task { await model.autoContinue.reconcile(model.threads.map(\.id), afterWake: true) }
+        let threadIDs = model.threads.map(\.id)
+        if let onWakeReconcile {
+            onWakeReconcile(threadIDs, true)
+            return
+        }
+        Task { await model.autoContinue.reconcile(threadIDs, afterWake: true) }
     }
 
     private static func confirmMCPTool(server: String, tool: String, preview: String?) async -> Bool {

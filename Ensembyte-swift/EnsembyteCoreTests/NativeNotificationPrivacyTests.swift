@@ -53,6 +53,77 @@ final class NativeNotificationPrivacyTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testUpdateNotificationSkipsCaptureRunAndPersistsVersionOnlyOnSuccess() async throws {
+        let suite = "NativeNotificationPrivacyTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let update = AvailableUpdate(
+            version: "2.0.0",
+            tag: "v2.0.0",
+            downloadURL: try XCTUnwrap(URL(string: "https://github.com/soumyachk101/Ensembyte/releases/download/v2.0.0/Ensembyte-2.0.0.dmg")),
+            assetId: 1,
+            size: 1024,
+            notes: "Release notes",
+            releasedAt: nil,
+            pageURL: try XCTUnwrap(URL(string: "https://github.com/soumyachk101/Ensembyte/releases/tag/v2.0.0")),
+            signedManifestAvailable: true
+        )
+
+        var deliveredRequests: [UNNotificationRequest] = []
+        let captureAttempt = await UpdateChecker.deliverUpdateNotification(
+            about: update,
+            defaults: defaults,
+            isCaptureRun: true,
+            deliver: { request in
+                deliveredRequests.append(request)
+                return true
+            }
+        )
+        XCTAssertFalse(captureAttempt)
+        XCTAssertTrue(deliveredRequests.isEmpty)
+        XCTAssertNil(defaults.string(forKey: UpdateChecker.notifiedVersionDefaultsKey))
+
+        let failedAttempt = await UpdateChecker.deliverUpdateNotification(
+            about: update,
+            defaults: defaults,
+            isCaptureRun: false,
+            deliver: { request in
+                deliveredRequests.append(request)
+                return false
+            }
+        )
+        XCTAssertFalse(failedAttempt)
+        XCTAssertEqual(deliveredRequests.count, 1)
+        XCTAssertNil(defaults.string(forKey: UpdateChecker.notifiedVersionDefaultsKey))
+
+        let succeededAttempt = await UpdateChecker.deliverUpdateNotification(
+            about: update,
+            defaults: defaults,
+            isCaptureRun: false,
+            deliver: { request in
+                deliveredRequests.append(request)
+                return true
+            }
+        )
+        XCTAssertTrue(succeededAttempt)
+        XCTAssertEqual(deliveredRequests.count, 2)
+        XCTAssertEqual(defaults.string(forKey: UpdateChecker.notifiedVersionDefaultsKey), "2.0.0")
+
+        let duplicateAttempt = await UpdateChecker.deliverUpdateNotification(
+            about: update,
+            defaults: defaults,
+            isCaptureRun: false,
+            deliver: { request in
+                deliveredRequests.append(request)
+                return true
+            }
+        )
+        XCTAssertFalse(duplicateAttempt)
+        XCTAssertEqual(deliveredRequests.count, 2)
+    }
+
     private func assertPrivateRequest(
         _ request: UNNotificationRequest,
         body: String,

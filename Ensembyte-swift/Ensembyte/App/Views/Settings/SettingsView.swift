@@ -647,6 +647,7 @@ nonisolated enum SettingsAccessibility {
 /// Clear glass on the left, a solid base on the right, the stock look in the middle,
 /// with a reset that shows only once the slider has left the stock look.
 private struct BackdropOpacitySlider: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var value: Double
 
     private var isOffStock: Bool { abs(value - AppSettings.defaultBackdropOpacity) >= 0.005 }
@@ -675,7 +676,7 @@ private struct BackdropOpacitySlider: View {
         .overlay(alignment: .leading) {
             if isOffStock {
                 Button {
-                    withAnimation(.snappy(duration: 0.2)) { value = AppSettings.defaultBackdropOpacity }
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { value = AppSettings.defaultBackdropOpacity }
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(.subheadline, weight: .medium))
@@ -689,9 +690,9 @@ private struct BackdropOpacitySlider: View {
                 .transition(.opacity.combined(with: .offset(x: 6)))
             }
         }
-        .animation(.snappy(duration: 0.2), value: isOffStock)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: isOffStock)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text("Window transparency"))
+        .accessibilityLabel(Text(SettingsAccessibility.backdropOpacityLabel))
     }
 }
 
