@@ -74,5 +74,6 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - WorkspaceFileBoundaryTests.swift tests native and IDE workspace access, redacted denials, and bounded file reads and edits.
 - ZaiResetConfirmTests.swift tests usage reset confirmation from allowance windows.
 - CommandPaletteSelectionTests.swift checks stable command selection, bounded movement, and rejection of changed project scope.
+- ConversationSearchKeyboardTests.swift checks bounded selection movement, Page Up/Down bounds, and visible Escape handling in ConversationSearchView.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md
