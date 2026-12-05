@@ -18,6 +18,7 @@ struct IDETextEditor: View {
     let diagnosticUpdate: LanguageServerSession.DiagnosticUpdate?
     let onCrossFileDefinition: ((LanguageServerSession.Definition) -> Void)?
     let definitionJump: DefinitionJump?
+    let onDefinitionConsumed: ((UUID) -> Void)?
     @State private var languageServerTools = IDELanguageServerTools()
     @State private var outline: IDEEditorSyntax.Outline?
     @State private var navigation: IDEEditorSyntax.Navigation?
@@ -31,6 +32,18 @@ struct IDETextEditor: View {
         let range: LanguageServerSession.TextRange
         let text: String
 
+        init?(target: LanguageServerSession.Definition, diskText: String, bufferText: String) {
+            guard diskText.utf8.elementsEqual(bufferText.utf8),
+                  IDELanguageServerTools.UTF16Ranges(bufferText).range(target.range) != nil else { return nil }
+            range = target.range
+            text = bufferText
+        }
+
+        func selection(in currentText: String) -> NSRange? {
+            guard currentText.utf8.elementsEqual(text.utf8) else { return nil }
+            return IDELanguageServerTools.UTF16Ranges(currentText).range(range)
+        }
+
         static func == (first: Self, second: Self) -> Bool { first.id == second.id }
     }
 
@@ -39,7 +52,7 @@ struct IDETextEditor: View {
         languageServerSession: LanguageServerSession? = nil,
         diagnosticUpdate: LanguageServerSession.DiagnosticUpdate? = nil,
         onCrossFileDefinition: ((LanguageServerSession.Definition) -> Void)? = nil,
-        definitionJump: DefinitionJump? = nil
+        definitionJump: DefinitionJump? = nil, onDefinitionConsumed: ((UUID) -> Void)? = nil
     ) {
         self.store = store
         self.path = path
@@ -49,6 +62,7 @@ struct IDETextEditor: View {
         self.diagnosticUpdate = diagnosticUpdate
         self.onCrossFileDefinition = onCrossFileDefinition
         self.definitionJump = definitionJump
+        self.onDefinitionConsumed = onDefinitionConsumed
     }
 
     private var text: String { store.openFile(at: path, workspace: workspace)?.text ?? "" }
@@ -95,6 +109,7 @@ struct IDETextEditor: View {
                 path: path, workspace: workspace, languageServerTools: languageServerTools,
                 languageServerSession: languageServerSession, diagnosticUpdate: diagnosticUpdate,
                 onCrossFileDefinition: onCrossFileDefinition, definitionJump: definitionJump,
+                onDefinitionConsumed: onDefinitionConsumed,
                 onOutline: { outline = $0 },
                 onTextChange: { store.updateText($0, at: path, workspace: workspace) }
             )
@@ -240,6 +255,7 @@ private struct IDENativeTextView: NSViewRepresentable {
     let diagnosticUpdate: LanguageServerSession.DiagnosticUpdate?
     let onCrossFileDefinition: ((LanguageServerSession.Definition) -> Void)?
     let definitionJump: IDETextEditor.DefinitionJump?
+    let onDefinitionConsumed: ((UUID) -> Void)?
     let onOutline: (IDEEditorSyntax.Outline?) -> Void
     let onTextChange: (String) -> Void
 
@@ -364,9 +380,9 @@ private struct IDENativeTextView: NSViewRepresentable {
             handledDefinition = jump.id
             Task { [weak self, weak textView] in
                 guard let self, let textView, self.textView === textView,
-                      self.editor.definitionJump?.id == jump.id, !textView.hasMarkedText(),
-                      textView.string.utf16.elementsEqual(jump.text.utf16),
-                      let range = IDELanguageServerTools.UTF16Ranges(textView.string).range(jump.range) else { return }
+                      self.editor.definitionJump?.id == jump.id else { return }
+                defer { self.editor.onDefinitionConsumed?(jump.id) }
+                guard !textView.hasMarkedText(), let range = jump.selection(in: textView.string) else { return }
                 textView.window?.makeFirstResponder(textView)
                 textView.setSelectedRange(range)
                 textView.scrollRangeToVisible(range)

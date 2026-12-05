@@ -34,6 +34,14 @@ Open the command palette and select **Search Content** to search saved conversat
 
 Search uses a private, rebuildable SQLite cache. It indexes completed assistant prose and eligible user messages after credential redaction. It checks live workspace membership and artifact revisions before opening results. Known credential patterns, hidden files, and sensitive artifact paths are excluded. Search applies limits to large transcripts, artifacts, and result pages. The **Search Index** menu can delete or rebuild the cache while preserving the source files and transcripts.
 
+## Local language servers
+
+In the IDE, choose **Configure Language Server**. Select a trusted local executable, review its exact arguments, and save approval for the current project and workspace. Choose **Start** each time you want to use it. Ensembyte leaves installation and updates to you and stops the session when you close the IDE or switch workspaces. Stop or revoke the executable from the same pane.
+
+The client uses stdio LSP with UTF-16 positions. Known file extensions map to their LSP language identifiers, including Swift, TypeScript, JavaScript, Python, and JSON. The capabilities advertised by your selected server determine which editor actions appear. Built-in syntax highlighting and line navigation remain available without a server.
+
+The editor accepts diagnostics with a matching document version. Definitions open only authorized workspace files. Completion shows a preview before inserting a single supported edit into the current buffer through normal undo. Additional or workspace edits remain preview-only. Snippets and server-initiated workspace changes are unsupported. The approved executable runs with your macOS user privileges and a restricted environment. Ensembyte limits protocol traffic, document size, and request duration.
+
 ## Installation
 
 The Apple silicon (`arm64`) `.dmg` is available from the releases page. Check the release notes for its signing status.

@@ -45,6 +45,15 @@ final class IDELanguageServerWorkspace {
         return diagnostics[url.path]
     }
 
+    func definitionPath(_ url: URL, in scope: Scope, from session: LanguageServerSession) -> String? {
+        guard self.session(for: scope) === session, url.isFileURL else { return nil }
+        let access = WorkspaceFileAccess(root: scope.path)
+        guard let target = try? access.authorize(url.path, operation: .read),
+              let root = try? access.authorize(".", operation: .list),
+              let relative = TouchedPaths.relative(target.path, root: root.path), !relative.isEmpty else { return nil }
+        return (scope.path as NSString).appendingPathComponent(relative)
+    }
+
     func start(_ executable: LanguageServerSession.ExecutableIdentity, in scope: Scope,
                isCurrent: @escaping @MainActor () -> Bool,
                makeTransport: LanguageServerSession.TransportFactory = LanguageServerSession.stdioTransport) async throws {

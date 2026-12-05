@@ -38,12 +38,33 @@ final class IDELanguageServerWorkspaceTests: XCTestCase {
                 "start": ["line": 0, "character": 0], "end": ["line": 0, "character": 3]
             ]]],
         ])
-        await Task.yield()
+        for _ in 0..<20 {
+            if server.diagnostic(for: file.path, in: scope) != nil { break }
+            await Task.yield()
+        }
         XCTAssertEqual(server.diagnostic(for: file.path, in: scope)?.diagnostics.first?.message, "Fixture diagnostic")
+        XCTAssertEqual(server.definitionPath(document.url, in: scope, from: session), file.path)
+        XCTAssertNil(server.definitionPath(fixture.directory.deletingLastPathComponent(), in: scope, from: session))
+        XCTAssertNil(server.definitionPath(file, in: scope, from: LanguageServerSession()))
         server.keepOnly(.init(projectID: UUID(), path: scope.path))
         XCTAssertNil(server.session(for: scope))
+        XCTAssertNil(server.definitionPath(file, in: scope, from: session))
         XCTAssertNil(server.diagnostic(for: file.path, in: scope))
         XCTAssertEqual(transport.closes, 1)
+    }
+
+    func testDefinitionSelectionRequiresExactUnchangedTextAndScalarBoundaries() throws {
+        let text = "🧪 hello\r\n"
+        let url = URL(fileURLWithPath: "/fixture.swift")
+        let range = LanguageServerSession.TextRange(start: .init(line: 0, character: 3),
+                                                   end: .init(line: 0, character: 8))
+        let target = LanguageServerSession.Definition(url: url, range: range)
+        let jump = try XCTUnwrap(IDETextEditor.DefinitionJump(target: target, diskText: text, bufferText: text))
+        XCTAssertEqual(jump.selection(in: text), NSRange(location: 3, length: 5))
+        XCTAssertNil(jump.selection(in: "🧪 world\r\n"))
+        XCTAssertNil(IDETextEditor.DefinitionJump(target: target, diskText: text, bufferText: "🧪 world\r\n"))
+        let splitScalar = LanguageServerSession.TextRange(start: .init(line: 0, character: 1), end: range.end)
+        XCTAssertNil(IDETextEditor.DefinitionJump(target: .init(url: url, range: splitScalar), diskText: text, bufferText: text))
     }
 
     private final class Transport: LanguageServerTransport {

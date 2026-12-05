@@ -371,13 +371,13 @@ private struct LanguageServerApprovalForm: View {
                         Button("Save Approval") { confirm(review) }
                             .buttonStyle(.borderedProminent)
                     }
-                    .disabled(request != nil)
+                    .disabled(request != nil || isRunning)
                 } else if let selectedURL {
                     argumentEditor(for: selectedURL)
-                        .disabled(request != nil)
+                        .disabled(request != nil || isRunning)
                 } else {
                     Button("Choose Executable…", action: chooseExecutable)
-                        .disabled(request != nil)
+                        .disabled(request != nil || isRunning)
                 }
                 ViewThatFits(in: .horizontal) {
                     HStack { sessionActions }
@@ -513,6 +513,7 @@ private struct LanguageServerApprovalForm: View {
     }
 
     private func confirm(_ approval: Store.Approval) {
+        guard !isRunning else { return }
         do {
             try store.confirm(approval, projectID: projectID, workspacePath: workspacePath)
             clearDraft()

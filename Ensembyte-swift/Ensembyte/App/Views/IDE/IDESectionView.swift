@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses the active workspace, authorized IDE file services, and editor buffer state.
- * [OUTPUT]: Presents the IDE tabs, a scoped path picker, and workspace editor splits.
- * [POS]: Passes the active workspace to file listing, editor operations, and buffer selection.
+ * [OUTPUT]: Presents the IDE tabs, workspace splits, and language server configuration.
+ * [POS]: Routes file opening and language tools through the active authorized workspace.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -24,11 +24,25 @@ struct IDESectionView: View {
         let id = UUID()
         let scope: IDEProjectFileSearch.Scope
         let path: String
+        var definition: LanguageServerSession.Definition?
+        var sessionID: ObjectIdentifier?
     }
 
     @State private var tab: Tab = .files
     @State private var fileRequest: FileRequest?
     @State private var filePickerScope: IDEProjectFileSearch.Scope?
+    @State private var languageServer = IDELanguageServerWorkspace()
+    @State private var configurationScope: IDELanguageServerWorkspace.Scope?
+    @State private var definitionJump: (path: String, jump: IDETextEditor.DefinitionJump)?
+
+    private var languageScope: IDELanguageServerWorkspace.Scope? {
+        Self.languageScope(for: model)
+    }
+
+    private static func languageScope(for model: AppModel) -> IDELanguageServerWorkspace.Scope? {
+        guard let workspace = model.workingDirectory, let thread = model.selectedThread, !thread.isArchived else { return nil }
+        return .init(projectID: thread.projectID, path: workspace)
+    }
 
     private var fileScope: IDEProjectFileSearch.Scope? {
         guard let workspace = model.workingDirectory, let thread = model.selectedThread, !thread.isArchived else { return nil }
@@ -72,14 +86,42 @@ struct IDESectionView: View {
         .task(id: fileRequest) {
             guard let request = fileRequest else { return }
             defer { if fileRequest == request { fileRequest = nil } }
-            await model.ideEditor.open(request.path, workspace: request.scope.workspace) {
-                fileRequest == request && fileScope == request.scope
+            let workspace = request.scope.workspace
+            let store = model.ideEditor
+            let isCurrent: @MainActor () -> Bool = {
+                guard fileRequest == request, fileScope == request.scope else { return false }
+                guard let sessionID = request.sessionID else { return true }
+                return languageScope.flatMap { languageServer.session(for: $0) }.map(ObjectIdentifier.init) == sessionID
+            }
+            guard isCurrent() else { return }
+            await store.open(request.path, workspace: workspace, isCurrent: isCurrent)
+            if let definition = request.definition {
+                let disk = await IDEFileIO.loadTextFile(request.path, workspace: workspace)
+                guard !Task.isCancelled, isCurrent() else { return }
+                guard let disk, store.tabs(in: workspace).selected == request.path,
+                      let buffer = store.openFile(at: request.path, workspace: workspace),
+                      let jump = IDETextEditor.DefinitionJump(target: definition, diskText: disk.text, bufferText: buffer.text)
+                else {
+                    model.showToast("The definition does not match the current file.")
+                    return
+                }
+                definitionJump = (request.path, jump)
             }
         }
         .onChange(of: fileScope) { _, scope in
             if fileRequest?.scope != scope { fileRequest = nil }
             if filePickerScope != scope { filePickerScope = nil }
+            definitionJump = nil
         }
+        .onChange(of: languageScope) { _, scope in
+            languageServer.keepOnly(scope)
+            if configurationScope != scope { configurationScope = nil }
+        }
+        .onChange(of: languageServer.failure) { _, failure in
+            if let failure { model.showToast(failure) }
+        }
+        .onDisappear { languageServer.stop() }
+        .sheet(item: $configurationScope, content: languageServerConfiguration)
         .sheet(item: $filePickerScope) { scope in
             IDEProjectFilePicker(scope: scope) {
                 filePickerScope == scope && fileScope == scope
@@ -94,7 +136,38 @@ struct IDESectionView: View {
 
     private func requestOpen(_ path: String, in scope: IDEProjectFileSearch.Scope) {
         guard fileScope == scope else { return }
+        definitionJump = nil
         fileRequest = FileRequest(scope: scope, path: path)
+    }
+
+    private func openDefinition(
+        _ definition: LanguageServerSession.Definition, in scope: IDEProjectFileSearch.Scope, from session: LanguageServerSession
+    ) {
+        guard fileScope == scope, let languageScope, languageServer.session(for: languageScope) === session,
+              let path = languageServer.definitionPath(definition.url, in: languageScope, from: session) else { return }
+        definitionJump = nil
+        fileRequest = FileRequest(scope: scope, path: path, definition: definition, sessionID: ObjectIdentifier(session))
+    }
+
+    private func languageServerConfiguration(_ scope: IDELanguageServerWorkspace.Scope) -> some View {
+        let activeModel = model
+        let isCurrent: @MainActor () -> Bool = { [weak activeModel] in
+            activeModel.flatMap { Self.languageScope(for: $0) } == scope
+        }
+        return VStack(alignment: .trailing, spacing: 0) {
+            IDELanguageServerConfigurationPane(
+                store: languageServer.approvals, projectID: scope.projectID, workspacePath: scope.path,
+                isRunning: languageServer.session(for: scope) != nil,
+                onStart: { executable in
+                    try await languageServer.start(executable, in: scope, isCurrent: isCurrent)
+                },
+                onStop: { await languageServer.shutdown(in: scope) }
+            )
+            Divider()
+            Button("Done") { configurationScope = nil }
+                .padding(12)
+        }
+        .frame(width: 460, height: 420)
     }
 
     // MARK: - Tab bar
@@ -105,6 +178,15 @@ struct IDESectionView: View {
             segment("Changes", for: .changes)
             segment("Terminal", for: .terminal)
             Spacer()
+            if let languageScope {
+                Button { configurationScope = languageScope } label: {
+                    Image(systemName: "gearshape")
+                        .padding(.horizontal, 9)
+                }
+                .buttonStyle(.plain)
+                .help("Configure Language Server")
+                .accessibilityLabel("Configure Language Server")
+            }
         }
         .frame(height: Chrome.capsuleContentHeight)
         .chromeGlassCapsule()
@@ -191,17 +273,33 @@ struct IDESectionView: View {
     private func editorPane(_ pane: IDEEditorStore.Pane, in scope: IDEProjectFileSearch.Scope, active: Bool) -> some View {
         let directory = scope.workspace
         let store = model.ideEditor
+        let session = languageScope.flatMap { languageServer.session(for: $0) }
+        let selectedPath = store.tabs(in: directory).selection(in: pane)
+        let diagnostic = selectedPath.flatMap { path in
+            languageScope.flatMap { languageServer.diagnostic(for: path, in: $0) }
+        }
+        let jump = active && session != nil && definitionJump?.path == selectedPath ? definitionJump?.jump : nil
         let activate = {
             if fileScope == scope { store.activatePane(pane, workspace: directory) }
         }
-        return EditorColumn(workspace: directory, store: store, isActive: active, selectedFile: Binding(
-            get: { store.tabs(in: directory).selection(in: pane) },
-            set: { path in
-                guard let path else { return }
-                activate()
-                requestOpen(path, in: scope)
-            }
-        ))
+        return EditorColumn(
+            workspace: directory, store: store, isActive: active, languageServerSession: session,
+            diagnostics: diagnostic, definitionJump: jump, onDefinitionConsumed: { id in
+                if definitionJump?.jump.id == id { definitionJump = nil }
+            }, onCrossFileDefinition: { definition in
+                if let session {
+                    activate()
+                    openDefinition(definition, in: scope, from: session)
+                }
+            }, selectedFile: Binding(
+                get: { store.tabs(in: directory).selection(in: pane) },
+                set: { path in
+                    guard let path else { return }
+                    activate()
+                    requestOpen(path, in: scope)
+                }
+            )
+        )
         .frame(minWidth: 150)
         .background { IDEEditorPaneFocus(activate: activate) }
         .simultaneousGesture(TapGesture().onEnded { activate() })
@@ -513,6 +611,11 @@ private struct EditorColumn: View {
     let workspace: String
     let store: IDEEditorStore
     let isActive: Bool
+    let languageServerSession: LanguageServerSession?
+    let diagnostics: LanguageServerSession.DiagnosticUpdate?
+    let definitionJump: IDETextEditor.DefinitionJump?
+    let onDefinitionConsumed: (UUID) -> Void
+    let onCrossFileDefinition: (LanguageServerSession.Definition) -> Void
     @Binding var selectedFile: String?
 
     /// The last failed save's note, shown under the header until it is cleared.
@@ -630,10 +733,15 @@ private struct EditorColumn: View {
             case .available:
                 EmptyView()
             }
-            IDETextEditor(store: store, path: file.path, workspace: workspace, shortcutsEnabled: isActive)
-                .id(file.path)
-                .padding(8)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            IDETextEditor(
+                store: store, path: file.path, workspace: workspace, shortcutsEnabled: isActive,
+                languageServerSession: languageServerSession, diagnosticUpdate: diagnostics,
+                onCrossFileDefinition: onCrossFileDefinition, definitionJump: definitionJump,
+                onDefinitionConsumed: onDefinitionConsumed
+            )
+            .id(file.path)
+            .padding(8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             statusBar(for: file)
         }
     }
