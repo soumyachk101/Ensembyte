@@ -16,7 +16,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
 - GitHubCredentialPolicyTests.swift tests source and bundle packaging policy, credential helper selection, expiry, and redaction.
 - GitSafetyTests.swift checks leased pushes, including remote launch authorization, exact checkout and landing identity, and forge request and merge identity with local fixtures.
-- TimelineBlockCacheTests.swift verifies warm grouping, outline reuse and minimap fallback, and observable transcript release after eligible idle eviction.
+- TimelineBlockCacheTests.swift verifies warm grouping, outline reuse, minimap Canvas memory and geometry, hidden host admission, and observable transcript release after eligible idle eviction.
 - NativeNotificationPrivacyTests.swift verifies fixed banner copy, sound, and UUID-only thread routing across notification events.
 - IDECodeAnalysisTests.swift checks incremental lexer equivalence, outline extraction, exact UTF-16 ranges, and the large-file fallback.
 - IDEEditorSyntaxTests.swift checks revision-bound navigation and temporary syntax attributes against a native text view.
@@ -37,7 +37,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - HydraVerificationSettingsTests.swift checks that project-scoped verification requires approval and supports persistent revocation.
 - HydraGoalEffectsTests.swift checks restart worktree preservation, project-scoped recovery fences, and exact forge publication evidence.
 - HydraGoalInterruptionIntegrationTests.swift checks restart recovery across local effects. Startup fixtures cover orphaned journals, competing ownership, missing worktrees, and preserved edits and drafts.
-- HydraMissionControlTests.swift checks dependency navigation at the task limit, checkpoint refresh, authorized recovery, shortcut precedence, and the opt-in sheet.
+- HydraMissionControlTests.swift checks dependency navigation at the task limit, summary counts, keyboard traversal, worktree validation, checkpoint refresh, authorized recovery, shortcut precedence, and the opt-in sheet.
 - HydraProcessRestartTests.swift forces interruption in isolated Debug app children and checks durable restart reconciliation across dispatch, dirty worktree, and publication boundaries. The opt-in benchmark times each boundary to a validated child receipt and measures integrated library, conversation, provider, and editor recovery.
 - HydraPublicationVerificationIntegrationTests.swift checks that publication denies target movement and concurrent edits to candidate paths.
 - HydraGoalCheckpointTests.swift tests durable task ownership, bounded retries, restart recovery, and publication evidence with a conflicting launch flag.
@@ -75,5 +75,6 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - WorkspaceFileBoundaryTests.swift tests native and IDE workspace access, redacted denials, and bounded file reads and edits.
 - ZaiResetConfirmTests.swift tests usage reset confirmation from allowance windows.
 - CommandPaletteSelectionTests.swift checks stable command selection, bounded movement, and rejection of changed project scope.
+- ConversationSearchKeyboardTests.swift checks bounded selection movement, Page Up/Down bounds, and visible Escape handling in ConversationSearchView.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

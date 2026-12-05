@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Reads Hydra checkpoints from the runtime, journal, and AppModel orphan recovery.
- * [OUTPUT]: Derives DAG row states, indexes dependency links, scopes task selection, and pages the journal picker.
+ * [OUTPUT]: Derives DAG row states and summary counts, indexes dependency links, scopes task selection, validates worktree reveal paths, and supports paged keyboard traversal.
  * [POS]: Adapts stored state for Mission Control without launching or mutating work.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -57,9 +57,65 @@ struct HydraMissionControlSnapshot {
         let status: Status
     }
 
+    struct TaskSummary: Equatable {
+        let total: Int
+        let completed: Int
+        let active: Int
+        let blocked: Int
+        let failed: Int
+        let interrupted: Int
+        let recoveryRequired: Int
+        let pending: Int
+
+        init(tasks: [TaskRow]) {
+            total = tasks.count
+            var completed = 0
+            var active = 0
+            var blocked = 0
+            var failed = 0
+            var interrupted = 0
+            var recoveryRequired = 0
+            var pending = 0
+            for row in tasks {
+                switch row.status {
+                case .pending: pending += 1
+                case .active: active += 1
+                case .blocked: blocked += 1
+                case .finished(.succeeded): completed += 1
+                case .finished(.failed), .finished(.failedBeforeProvider): failed += 1
+                case .finished(.interrupted): interrupted += 1
+                case .recoveryRequired: recoveryRequired += 1
+                }
+            }
+            self.completed = completed
+            self.active = active
+            self.blocked = blocked
+            self.failed = failed
+            self.interrupted = interrupted
+            self.recoveryRequired = recoveryRequired
+            self.pending = pending
+        }
+
+        var summaryLine: String {
+            guard total > 0 else { return "No tasks" }
+            let parts = [
+                completed > 0 ? "\(completed) completed" : nil,
+                active > 0 ? "\(active) active" : nil,
+                blocked > 0 ? "\(blocked) blocked" : nil,
+                failed > 0 ? "\(failed) failed" : nil,
+                recoveryRequired > 0 ? "\(recoveryRequired) needs review" : nil,
+                interrupted > 0 ? "\(interrupted) interrupted" : nil,
+                pending > 0 ? "\(pending) pending" : nil,
+            ].compactMap { $0 }
+            let noun = total == 1 ? "task" : "tasks"
+            return "\(parts.joined(separator: " · ")) of \(total) \(noun)"
+        }
+    }
+
     static let pageSize = 20
     let checkpoint: HydraGoalCheckpoint
     let tasks: [TaskRow]
+    let summary: TaskSummary
     let dependencies: DependencyIndex
     let canPause: Bool
     let canResume: Bool
@@ -69,7 +125,7 @@ struct HydraMissionControlSnapshot {
     init(checkpoint: HydraGoalCheckpoint) {
         self.checkpoint = checkpoint
         dependencies = DependencyIndex(tasks: checkpoint.tasks)
-        tasks = checkpoint.tasks.map { task in
+        let rows: [TaskRow] = checkpoint.tasks.map { task in
             let status: TaskRow.Status
             switch task.state {
             case .pending:
@@ -84,6 +140,8 @@ struct HydraMissionControlSnapshot {
             }
             return TaskRow(task: task, status: status)
         }
+        tasks = rows
+        summary = TaskSummary(tasks: rows)
         let isTerminal = checkpoint.isTerminal
         let requiresRecovery = checkpoint.requiresRecovery
         canPause = !checkpoint.isPaused && !isTerminal
@@ -118,9 +176,33 @@ struct HydraMissionControlSnapshot {
         return [current] + ids.filter { $0 != current }
     }
 
+    static func pageCount(for count: Int) -> Int {
+        guard count > 0 else { return 1 }
+        return ((count - 1) / pageSize) + 1
+    }
+
     static func page(_ ids: [UUID], index: Int) -> ArraySlice<UUID> {
-        guard index >= 0, index <= ids.count / pageSize else { return [] }
+        guard !ids.isEmpty, index >= 0, index < pageCount(for: ids.count) else { return [] }
         let start = index * pageSize
         return ids[start..<min(start + pageSize, ids.count)]
+    }
+
+    static func adjacentTaskID(from focusedID: String?, in tasks: [TaskRow], step: Int) -> String? {
+        guard !tasks.isEmpty, step != 0 else { return nil }
+        guard let focusedID, let index = tasks.firstIndex(where: { $0.id == focusedID }) else {
+            return step > 0 ? tasks.first?.id : tasks.last?.id
+        }
+        let target = min(tasks.count - 1, max(0, index + step))
+        return tasks[target].id
+    }
+
+    static func validatedWorktreeURL(_ path: String?) -> URL? {
+        guard let path, !path.isEmpty else { return nil }
+        let access = WorkspaceFileAccess(root: path)
+        guard let authorized = try? access.authorize(".", operation: .list) else { return nil }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: authorized.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return nil }
+        return authorized
     }
 }

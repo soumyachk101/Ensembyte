@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses grouped transcript rows, the cached last user marker, and live scroll tracking.
- * [OUTPUT]: Renders user ticks and previews, and reports tap and scrub navigation.
+ * [OUTPUT]: Draws visible outline ticks in a single Canvas, shows hover previews, and supports tap, scrub, and adjustable VoiceOver navigation.
  * [POS]: Runs beside the transcript. Reads visible selection separately from tick content.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -90,6 +90,30 @@ enum TimelineMinimap {
     private static func weight(of text: String) -> Double {
         min(1, max(0.15, Double(text.count) / 420))
     }
+
+    static func adjacentEntryID(from selectedID: String?, in entries: [TimelineMinimapEntry], step: Int) -> String? {
+        guard !entries.isEmpty, step != 0 else { return nil }
+        guard let selectedID, let index = entries.firstIndex(where: { $0.id == selectedID }) else {
+            return step > 0 ? entries.first?.id : entries.last?.id
+        }
+        let target = index + step
+        guard entries.indices.contains(target) else { return nil }
+        return entries[target].id
+    }
+}
+
+@MainActor
+private final class MinimapEntriesMemo {
+    private var lastBlocks: [DisplayBlock] = []
+    private var lastEntries: [TimelineMinimapEntry] = []
+
+    func entries(for blocks: [DisplayBlock], liveResize: Bool) -> [TimelineMinimapEntry] {
+        if liveResize && !lastEntries.isEmpty { return lastEntries }
+        if blocks == lastBlocks { return lastEntries }
+        lastBlocks = blocks
+        lastEntries = TimelineMinimap.entries(for: blocks)
+        return lastEntries
+    }
 }
 
 /// Builds the outline in its own body. The titles read message text, so building them in the
@@ -115,26 +139,16 @@ struct TimelineMinimapColumn: View, Equatable {
     @Environment(WindowLiveResize.self) private var liveResize
     /// The outline as last built. Mid-resize the track scales in place and new user
     /// messages wait for the settle, so a height-only pass never rebuilds the ticks.
-    @State private var lastEntries: [TimelineMinimapEntry] = []
+    @State private var memo = MinimapEntriesMemo()
 
     var body: some View {
         MinimapSelection(
-            entries: liveResize.isActive ? lastEntries : TimelineMinimap.entries(for: blocks),
+            entries: memo.entries(for: blocks, liveResize: liveResize.isActive),
             lastUserBlockID: lastUserBlockID,
             tracking: tracking,
             centerHeight: centerHeight,
             onNavigate: onNavigate
         )
-        // Rebuilt once the resize settles, so the ticks land correct after scaling in place.
-        .onChange(of: liveResize.isActive) { _, active in
-            guard !active else { return }
-            lastEntries = TimelineMinimap.entries(for: blocks)
-        }
-        .onAppear { lastEntries = TimelineMinimap.entries(for: blocks) }
-        .onChange(of: blocks) { _, blocks in
-            guard !liveResize.isActive else { return }
-            lastEntries = TimelineMinimap.entries(for: blocks)
-        }
     }
 }
 
@@ -189,6 +203,7 @@ struct TimelineMinimapRail: View, Equatable {
 
     /// Tick under the pointer, nil once the pointer leaves the rail.
     @State private var hoveredID: String?
+    @State private var hoveredIndex: Int?
     /// True while a press is down on the rail (tap or scrub).
     @State private var isPressing = false
     /// Whether this view owns a pushed pointing-hand cursor, so a
@@ -221,11 +236,20 @@ struct TimelineMinimapRail: View, Equatable {
                                 ownsCursorPush = true
                             }
                             // Hovering alone previews the tick under the pointer; only a press jumps.
-                            let id = metrics.entryID(at: location.y, entries: entries)
-                            if hoveredID != id { hoveredID = id }
+                            if let idx = metrics.entryIndex(at: location.y, count: entries.count) {
+                                let id = entries[idx].id
+                                if hoveredID != id || hoveredIndex != idx {
+                                    hoveredID = id
+                                    hoveredIndex = idx
+                                }
+                            } else {
+                                hoveredID = nil
+                                hoveredIndex = nil
+                            }
                         case .ended:
                             releaseCursor()
                             hoveredID = nil
+                            hoveredIndex = nil
                         }
                     }
                     .gesture(scrubGesture(metrics: metrics))
@@ -234,7 +258,7 @@ struct TimelineMinimapRail: View, Equatable {
                     .allowsHitTesting(false)
 
                 if let hovered = hoveredEntry {
-                    previewCard(for: hovered, metrics: metrics, railHeight: proxy.size.height)
+                    previewCard(for: hovered.entry, index: hovered.index, metrics: metrics, railHeight: proxy.size.height)
                         .allowsHitTesting(false)
                         .transition(.opacity.combined(with: .offset(x: reduceMotion ? 0 : -6)))
                 }
@@ -245,8 +269,23 @@ struct TimelineMinimapRail: View, Equatable {
         .animation(hoverAnimation, value: hoveredID)
         .animation(hoverAnimation, value: isPressing)
         .animation(hoverAnimation, value: selectedID)
-        .accessibilityElement(children: .contain)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("Conversation outline")
+        .accessibilityValue(accessibilityValue)
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment:
+                if let id = TimelineMinimap.adjacentEntryID(from: selectedID, in: entries, step: 1) {
+                    onNavigate(id, true)
+                }
+            case .decrement:
+                if let id = TimelineMinimap.adjacentEntryID(from: selectedID, in: entries, step: -1) {
+                    onNavigate(id, true)
+                }
+            @unknown default:
+                break
+            }
+        }
     }
 
     private func releaseCursor() {
@@ -255,38 +294,39 @@ struct TimelineMinimapRail: View, Equatable {
         ownsCursorPush = false
     }
 
-    @ViewBuilder
-    private func ticks(metrics: MinimapRailMetrics) -> some View {
-        VStack(alignment: .leading, spacing: metrics.spacing) {
-            ForEach(entries) { entry in
-                tick(for: entry)
-            }
+    private var accessibilityValue: String {
+        guard !entries.isEmpty else { return "Empty" }
+        if let selectedID, let index = entries.firstIndex(where: { $0.id == selectedID }) {
+            return "\(entries[index].title), \(index + 1) of \(entries.count)"
         }
-        .padding(.top, metrics.topInset)
-        // The ticks re-centre without a slide when the column's height is what changed:
-        // its first measurement (the rail lays out at height 0 first, ticks at the top)
-        // and a window resize. Otherwise the tick that lit up animated the whole stack
-        // down from the top on every thread opened.
-        .animation(nil, value: centerHeight)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        return "\(entries.count) prompts"
     }
 
+    /// Draws only the ticks intersecting the rail viewport in a single Canvas so
+    /// 5,000+ user prompts never allocate thousands of SwiftUI/NSAccessibility views.
     @ViewBuilder
-    private func tick(for entry: TimelineMinimapEntry) -> some View {
-        let isSelected = entry.id == selectedID
-        let isHovered = entry.id == hoveredID
-        RoundedRectangle(cornerRadius: 1, style: .continuous)
-            // The block the reader is on burns in the accent — the same "this is the live one"
-            // the effort track and an active chip use. Hover previews in plain ink.
-            .fill(isSelected && !isHovered
-                ? AnyShapeStyle(Chrome.accent)
-                : AnyShapeStyle(.primary.opacity(isHovered ? 0.95 : baseOpacity)))
-            .frame(width: tickWidth(for: entry, isHovered: isHovered, isSelected: isSelected), height: MinimapRailMetrics.tickHeight)
-            .padding(.leading, 8)
-            .accessibilityElement()
-            .accessibilityLabel(entry.title)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction { onNavigate(entry.id, true) }
+    private func ticks(metrics: MinimapRailMetrics) -> some View {
+        Canvas { context, size in
+            let range = metrics.visibleRange(in: size.height, count: entries.count)
+            guard !range.isEmpty else { return }
+            let accentStyle = AnyShapeStyle(Chrome.accent)
+            let hoveredStyle = AnyShapeStyle(Color.primary.opacity(0.95))
+            let baseStyle = AnyShapeStyle(Color.primary.opacity(baseOpacity))
+            for index in range {
+                let entry = entries[index]
+                let isSelected = entry.id == selectedID
+                let isHovered = entry.id == hoveredID
+                let width = tickWidth(for: entry, isHovered: isHovered, isSelected: isSelected)
+                let y = metrics.topInset + CGFloat(index) * metrics.pitch
+                let rect = CGRect(x: 8, y: y, width: width, height: MinimapRailMetrics.tickHeight)
+                let path = Path(roundedRect: rect, cornerRadius: 1, style: .continuous)
+                let style = isSelected && !isHovered
+                    ? accentStyle
+                    : (isHovered ? hoveredStyle : baseStyle)
+                context.fill(path, with: .style(style))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private func tickWidth(for entry: TimelineMinimapEntry, isHovered: Bool, isSelected: Bool) -> CGFloat {
@@ -297,9 +337,13 @@ struct TimelineMinimapRail: View, Equatable {
         return isExpanded ? min(26, base + 2) : base
     }
 
-    private var hoveredEntry: TimelineMinimapEntry? {
+    private var hoveredEntry: (entry: TimelineMinimapEntry, index: Int)? {
         guard let hoveredID else { return nil }
-        return entries.first { $0.id == hoveredID }
+        if let hoveredIndex, entries.indices.contains(hoveredIndex), entries[hoveredIndex].id == hoveredID {
+            return (entries[hoveredIndex], hoveredIndex)
+        }
+        guard let index = entries.firstIndex(where: { $0.id == hoveredID }) else { return nil }
+        return (entries[index], index)
     }
 
     /// The card that follows the pointer: the same Liquid Glass surface, corner radius and type
@@ -307,10 +351,11 @@ struct TimelineMinimapRail: View, Equatable {
     @ViewBuilder
     private func previewCard(
         for entry: TimelineMinimapEntry,
+        index: Int,
         metrics: MinimapRailMetrics,
         railHeight: CGFloat
     ) -> some View {
-        let tickCenterY = metrics.centerY(for: indexOf(entry))
+        let tickCenterY = metrics.centerY(for: index)
         // Estimated half height keeps the card inside the chat area without a measurement
         // loop (measuring would re-lay-out on every hover change).
         let half = estimatedCardHeight(entry) / 2
@@ -357,24 +402,24 @@ struct TimelineMinimapRail: View, Equatable {
 
     private static let cardWidth: CGFloat = 300
 
-    private func indexOf(_ entry: TimelineMinimapEntry) -> Int {
-        entries.firstIndex(of: entry) ?? 0
-    }
-
     private func scrubGesture(metrics: MinimapRailMetrics) -> some Gesture {
         DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { value in
                 isPressing = true
-                guard let id = metrics.entryID(at: value.location.y, entries: entries) else { return }
+                guard let idx = metrics.entryIndex(at: value.location.y, count: entries.count) else { return }
+                let id = entries[idx].id
                 if hoveredID != id {
                     hoveredID = id
+                    hoveredIndex = idx
                     onNavigate(id, false)
                 }
             }
             .onEnded { value in
                 isPressing = false
-                if let id = metrics.entryID(at: value.location.y, entries: entries) {
+                if let idx = metrics.entryIndex(at: value.location.y, count: entries.count) {
+                    let id = entries[idx].id
                     hoveredID = id
+                    hoveredIndex = idx
                     onNavigate(id, true)
                 }
             }
@@ -386,7 +431,7 @@ struct TimelineMinimapRail: View, Equatable {
 /// composer and queue tab sit outside the rail's own frame, so their growth
 /// never shifts the ticks. Hit testing and the preview card still live in
 /// the rail's frame, so they never reach into the composer.
-private struct MinimapRailMetrics {
+struct MinimapRailMetrics {
     static let tickHeight: CGFloat = 2
     private static let roomySpacing: CGFloat = 8
     private static let tightestSpacing: CGFloat = 2
@@ -412,17 +457,29 @@ private struct MinimapRailMetrics {
         topInset = (height - (ticks + gaps * spacing)) / 2
     }
 
-    private var pitch: CGFloat { Self.tickHeight + spacing }
+    var pitch: CGFloat { Self.tickHeight + spacing }
 
     func centerY(for index: Int) -> CGFloat {
         topInset + CGFloat(index) * pitch + Self.tickHeight / 2
     }
 
-    func entryID(at y: CGFloat, entries: [TimelineMinimapEntry]) -> String? {
-        guard !entries.isEmpty else { return nil }
+    func visibleRange(in railHeight: CGFloat, count: Int) -> Range<Int> {
+        guard count > 0, railHeight > 0, pitch > 0 else { return 0..<0 }
+        let lower = max(0, Int(floor((-topInset - Self.tickHeight) / pitch)))
+        let upper = min(count, Int(floor((railHeight - topInset) / pitch)) + 1)
+        guard lower < upper else { return 0..<0 }
+        return lower..<upper
+    }
+
+    func entryIndex(at y: CGFloat, count: Int) -> Int? {
+        guard count > 0, pitch > 0 else { return nil }
         let raw = (y - topInset - Self.tickHeight / 2 + pitch / 2) / pitch
-        let clamped = min(max(Int(raw.rounded(.down)), 0), entries.count - 1)
-        return entries[clamped].id
+        return min(max(Int(raw.rounded(.down)), 0), count - 1)
+    }
+
+    func entryID(at y: CGFloat, entries: [TimelineMinimapEntry]) -> String? {
+        guard let index = entryIndex(at: y, count: entries.count) else { return nil }
+        return entries[index].id
     }
 
     /// The chrome row floats over the top of the column; ticks under it are veiled and take no pointer.

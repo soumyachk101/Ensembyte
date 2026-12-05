@@ -1,10 +1,25 @@
 /**
  * [INPUT]: Receives the palette query and authorized library scope from AppModel.
- * [OUTPUT]: Presents local conversation and artifact matches, project filters, paging, and cache controls.
+ * [OUTPUT]: Presents local conversation and artifact matches, project filters, keyboard/button paging, accessibility metadata, and cache controls.
  * [POS]: Revalidates scope before presenting excerpts or activating a matching conversation.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import SwiftUI
+
+nonisolated enum ConversationSearchNavigation {
+    static func moveSelection(_ selection: Int, step: Int, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        return min(count - 1, max(0, selection + step))
+    }
+
+    static func nextPage(from page: Int, delta: Int, hasNextPage: Bool) -> Int? {
+        guard delta != 0 else { return nil }
+        if delta < 0 {
+            return page > 0 ? page - 1 : nil
+        }
+        return hasNextPage ? page + 1 : nil
+    }
+}
 
 struct ConversationSearchView: View {
     @Environment(AppModel.self) private var model
@@ -60,15 +75,24 @@ struct ConversationSearchView: View {
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($queryFocused)
+                    .accessibilityIdentifier("conversationSearch.query")
                     .onSubmit {
                         if rows.indices.contains(selection) { open(rows[selection], for: current) }
                     }
                     .onKeyPress(.upArrow) {
-                        selection = max(0, selection - 1)
+                        selection = ConversationSearchNavigation.moveSelection(selection, step: -1, count: rows.count)
                         return .handled
                     }
                     .onKeyPress(.downArrow) {
-                        selection = min(max(0, rows.count - 1), selection + 1)
+                        selection = ConversationSearchNavigation.moveSelection(selection, step: 1, count: rows.count)
+                        return .handled
+                    }
+                    .onKeyPress(.pageUp) {
+                        movePage(-1, hasNextPage: result?.hasNextPage ?? false)
+                        return .handled
+                    }
+                    .onKeyPress(.pageDown) {
+                        movePage(1, hasNextPage: result?.hasNextPage ?? false)
                         return .handled
                     }
                     .onKeyPress(.escape) {
@@ -76,6 +100,7 @@ struct ConversationSearchView: View {
                         return .handled
                     }
                 Button("Commands", action: showCommands)
+                    .accessibilityHint("Switches back to workspace commands")
                 Button(action: close) {
                     Image(systemName: "xmark")
                 }
@@ -112,10 +137,11 @@ struct ConversationSearchView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 2) {
                             ForEach(Array(rows.enumerated()), id: \.element.id) { offset, match in
+                                let title = match.artifact?.displayName ?? model.thread(match.threadID)?.title ?? ChatThread.untitled
                                 Button { open(match, for: current) } label: {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Label(
-                                            match.artifact?.displayName ?? model.thread(match.threadID)?.title ?? ChatThread.untitled,
+                                            title,
                                             systemImage: match.artifact == nil ? "bubble.left" : "doc.text"
                                         )
                                         .lineLimit(1)
@@ -129,6 +155,10 @@ struct ConversationSearchView: View {
                                     )
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityIdentifier("conversationSearch.result.\(match.id)")
+                                .accessibilityLabel("\(match.artifact == nil ? "Conversation" : "Artifact"): \(title)")
+                                .accessibilityValue(match.excerpt)
+                                .accessibilityHint("Opens match in its workspace")
                                 .accessibilityAddTraits(offset == selection ? .isSelected : [])
                                 .id(match.id)
                                 .onHover { if $0 { selection = offset } }
@@ -147,15 +177,19 @@ struct ConversationSearchView: View {
             if let result, page > 0 || result.hasNextPage {
                 HStack {
                     Button("Previous Page") {
-                        clearResults()
-                        page -= 1
+                        movePage(-1, hasNextPage: result.hasNextPage)
                     }
+                    .accessibilityIdentifier("conversationSearch.previousPage")
+                    .help("Page Up")
                     .disabled(page == 0)
-                    Text("Page \(page + 1)").foregroundStyle(.secondary)
+                    Text("Page \(page + 1)")
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("conversationSearch.page")
                     Button("Next Page") {
-                        clearResults()
-                        page += 1
+                        movePage(1, hasNextPage: result.hasNextPage)
                     }
+                    .accessibilityIdentifier("conversationSearch.nextPage")
+                    .help("Page Down")
                     .disabled(!result.hasNextPage)
                 }
             }
@@ -228,6 +262,13 @@ struct ConversationSearchView: View {
             }
             model.openSearchResult(match)
         }
+    }
+
+    private func movePage(_ delta: Int, hasNextPage: Bool) {
+        guard let next = ConversationSearchNavigation.nextPage(from: page, delta: delta, hasNextPage: hasNextPage) else { return }
+        clearResults()
+        page = next
+        queryFocused = true
     }
 
     private func clearResults() {
