@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Darwin child processes, StdioFramer, and provider JSON values.
- * [OUTPUT]: Provides bounded transport, framed protocol errors, and read-only process fingerprint comparison.
+ * [OUTPUT]: Provides bounded transport, framed protocol errors, fingerprinted process-tree shutdown, and read-only fingerprint comparison.
  * [POS]: Owns the subprocess and stream shared by local provider adapters.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -15,6 +15,12 @@ import Synchronization
 /// delivered through `messages`, which finishes once stdout closes or the
 /// process exits.
 final class StdioProcess: @unchecked Sendable {
+    private static let running = Mutex<[ObjectIdentifier: WeakBox]>([:])
+
+    private final class WeakBox {
+        weak var process: StdioProcess?
+        init(_ process: StdioProcess) { self.process = process }
+    }
     typealias Framing = StdioFramer.Framing
 
     final class OutputBudget: Sendable {
@@ -203,6 +209,7 @@ final class StdioProcess: @unchecked Sendable {
             continuation.finish()
             throw error
         }
+        Self.running.withLock { $0[ObjectIdentifier(self)] = WeakBox(self) }
     }
 
     func send(_ message: JSONValue, completion: ((Bool) -> Void)? = nil) {
@@ -272,7 +279,7 @@ final class StdioProcess: @unchecked Sendable {
         return saved == current ? .matches : .different
     }
 
-    private struct ProcessIdentity: Sendable {
+    struct ProcessIdentity: Sendable {
         let fingerprint: Fingerprint
         let parent: pid_t
     }
@@ -286,27 +293,34 @@ final class StdioProcess: @unchecked Sendable {
         return ProcessIdentity(fingerprint: fingerprint, parent: pid_t(info.pbi_ppid))
     }
 
-    private static func processTree(_ root: pid_t) -> [ProcessIdentity] {
+    static func processTree(_ root: pid_t) -> [ProcessIdentity] {
         var collected: [ProcessIdentity] = []
         var visited = Set<pid_t>()
         func collect(_ pid: pid_t, parent: pid_t? = nil) {
             guard visited.insert(pid).inserted, let identity = identity(pid),
                   parent == nil || identity.parent == parent else { return }
             collected.append(identity)
-            let count = proc_listchildpids(pid, nil, 0)
-            guard count > 0 else { return }
-            var children = [pid_t](repeating: 0, count: Int(count) / MemoryLayout<pid_t>.size + 32)
-            let found = children.withUnsafeMutableBytes { bytes in
-                proc_listchildpids(pid, bytes.baseAddress, Int32(bytes.count))
+            var capacity = 32
+            while capacity <= 4_096 {
+                var children = [pid_t](repeating: 0, count: capacity)
+                let found = children.withUnsafeMutableBytes { bytes in
+                    proc_listchildpids(pid, bytes.baseAddress, Int32(bytes.count))
+                }
+                let count = Int(found)
+                guard count > 0 else { return }
+                if count >= capacity {
+                    capacity *= 2
+                    continue
+                }
+                for child in children.prefix(count) where child > 0 { collect(child, parent: pid) }
+                return
             }
-            guard found > 0 else { return }
-            for child in children.prefix(min(Int(found) / MemoryLayout<pid_t>.size, children.count)) where child > 0 { collect(child, parent: pid) }
         }
         collect(root)
         return collected.reversed()
     }
 
-    private static func signal(_ tree: [ProcessIdentity], _ signal: Int32) {
+    static func signal(_ tree: [ProcessIdentity], _ signal: Int32) {
         for member in tree {
             let fingerprint = member.fingerprint
             guard identity(fingerprint.pid)?.fingerprint == fingerprint else { continue }
@@ -329,6 +343,19 @@ final class StdioProcess: @unchecked Sendable {
         DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
             Self.signal(tree, SIGKILL)
         }
+    }
+
+    /// SIGKILLs the tree `terminate()` snapshotted. Quit cannot wait for the delayed kill.
+    func terminateImmediately() {
+        terminate()
+        let tree = state.withLock { $0.terminationTargets }
+        Self.signal(tree, SIGKILL)
+    }
+
+    /// Fingerprinted kill of every process this type still owns. Does not signal a process group.
+    static func terminateRunningImmediately() {
+        let processes = running.withLock { $0.values.compactMap(\.process) }
+        for process in processes { process.terminateImmediately() }
     }
 
     func terminateAndWait(timeout: TimeInterval) async {
@@ -461,6 +488,7 @@ final class StdioProcess: @unchecked Sendable {
     }
 
     private func didExit(_ status: Int32) {
+        Self.running.withLock { $0[ObjectIdentifier(self)] = nil }
         let waiters = state.withLock { state in
             state.exitStatus = status
             let waiters = state.exitWaiters

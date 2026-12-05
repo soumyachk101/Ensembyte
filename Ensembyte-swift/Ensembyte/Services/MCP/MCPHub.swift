@@ -348,11 +348,6 @@ private final class MCPLiveProcesses: Sendable {
 
     func terminateAll() {
         let running = state.withLock { $0.filter(\.isRunning) }
-        for process in running { process.terminate() }
-        // The app is quitting, so the delayed SIGKILL in terminate() never fires.
-        for process in running where process.isRunning {
-            let pid = process.processIdentifier
-            kill(getpgid(pid) == pid ? -pid : pid, SIGKILL)
-        }
+        for process in running { process.terminateImmediately() }
     }
 }

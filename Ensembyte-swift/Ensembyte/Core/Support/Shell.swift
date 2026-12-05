@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation, Synchronization, and CommitCredit for subprocess execution.
- * [OUTPUT]: Provides process launch checks, command classification, and Git-specific environments.
+ * [OUTPUT]: Provides process launch checks, descendant shutdown, command classification, and Git-specific environments.
  * [POS]: Core process support shared by the app and its services.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -159,11 +159,10 @@ enum Shell {
 
     private static func terminate(_ process: Process) {
         guard process.isRunning else { return }
-        process.terminate()
+        let tree = StdioProcess.processTree(process.processIdentifier)
+        StdioProcess.signal(tree, SIGTERM)
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
-            guard process.isRunning else { return }
-            let pid = process.processIdentifier
-            kill(getpgid(pid) == pid ? -pid : pid, SIGKILL)
+            StdioProcess.signal(tree, SIGKILL)
         }
     }
 

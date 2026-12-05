@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses StdioProcess and temporary fixture CLIs.
- * [OUTPUT]: Exercises framing errors, fingerprint classification, and owned child shutdown.
+ * [OUTPUT]: Exercises framing errors, fingerprint classification, owned child shutdown, and descendant reaping.
  * [POS]: Tests the shared provider subprocess boundary using synthetic local processes.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -286,6 +286,67 @@ final class ProviderProcessLifecycleTests: XCTestCase {
         XCTAssertEqual(ready?["ready"]?.bool, true)
         await child.terminateAndWait(timeout: 1)
         XCTAssertFalse(child.isRunning)
+    }
+
+    func testImmediateTeardownStopsAChildThatIgnoresTerminationWithoutWaiting() async throws {
+        let fixture = try TemporaryTestWorkspace()
+        defer { fixture.cleanUp() }
+        let unrelated = Process()
+        unrelated.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        unrelated.arguments = ["30"]
+        try unrelated.run()
+        defer { if unrelated.isRunning { unrelated.terminate() } }
+        let cli = try fixture.writeCLI("""
+            #!/bin/sh
+            trap '' TERM
+            printf '{"ready":true}\\n'
+            exec /bin/sleep 20
+            """)
+        let child = StdioProcess(executable: cli, arguments: [], directory: fixture.directory,
+                                 environment: fixture.environment)
+        try child.start()
+        var messages = child.messages.makeAsyncIterator()
+        let ready = await messages.next()
+        XCTAssertEqual(ready?["ready"]?.bool, true)
+        child.terminateImmediately()
+        let deadline = Date().addingTimeInterval(2)
+        while child.isRunning, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(child.isRunning)
+        XCTAssertTrue(unrelated.isRunning)
+    }
+
+    func testShellTimeoutReapsTheDescendantItStarted() async throws {
+        let fixture = try TemporaryTestWorkspace()
+        defer { fixture.cleanUp() }
+        let unrelated = Process()
+        unrelated.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        unrelated.arguments = ["30"]
+        try unrelated.run()
+        defer { if unrelated.isRunning { unrelated.terminate() } }
+        let pidFile = fixture.directory.appending(path: "child.pid")
+        let cli = try fixture.writeCLI("""
+            #!/bin/sh
+            /bin/sleep 30 &
+            echo $! > '\(pidFile.path)'
+            exec /bin/sleep 30
+            """)
+        let result = try await Shell.run(cli, [], timeout: 1)
+        let recorded = try String(decoding: Data(contentsOf: pidFile), as: UTF8.self)
+        let child = try XCTUnwrap(Int32(recorded.trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertNotEqual(kill(child, 0), 0)
+        XCTAssertTrue(unrelated.isRunning)
+        XCTAssertNotEqual(result.status, 0)
+    }
+
+    func testSSELineBufferStopsAtTheFrameLimitAndKeepsAShortLine() throws {
+        var buffer: [UInt8] = []
+        XCTAssertNil(try SSELineBuffer.consume(UInt8(ascii: "a"), into: &buffer, limit: 2))
+        XCTAssertNil(try SSELineBuffer.consume(UInt8(ascii: "b"), into: &buffer, limit: 2))
+        XCTAssertThrowsError(try SSELineBuffer.consume(UInt8(ascii: "c"), into: &buffer, limit: 2))
+        XCTAssertEqual(try SSELineBuffer.consume(10, into: &buffer, limit: 2), "ab")
+        XCTAssertTrue(buffer.isEmpty)
     }
 
     func testACPHandshakeUsesOnlyAdvertisedCapabilitiesAndRejectsOtherVersions() throws {

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider configuration, permission events, Shell, and NativeFileTools.
- * [OUTPUT]: Streams OpenAI-compatible sessions and dispatches approved native tools.
+ * [OUTPUT]: Streams OpenAI-compatible sessions, bounds each SSE line, and dispatches approved native tools.
  * [POS]: Owns provider tool approval. NativeFileTools enforces filesystem scope and redacts denials.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -691,6 +691,9 @@ class OpenAICompatibleSession: ProviderSession {
                 if !id.isEmpty { acc.id = id }
                 if !name.isEmpty { acc.name = name }
                 acc.arguments += args
+                guard acc.arguments.utf8.count <= StdioFramer.sizeLimit else {
+                    throw ProviderError.failed("The tool arguments exceeded the message limit.")
+                }
                 accumulators[index] = acc
             case .usage(let value):
                 usage = value
@@ -745,16 +748,17 @@ class OpenAICompatibleSession: ProviderSession {
     /// a chunk; CancellationError is rethrown for the stop path.
     private nonisolated static func drainSSE(bytes: URLSession.AsyncBytes, into coalescer: StreamCoalescer, contextWindow: Int) async throws {
         do {
-            for try await line in bytes.lines {
-                if Task.isCancelled { throw CancellationError() }
+            var pending: [UInt8] = []
+            pending.reserveCapacity(256)
+            func accept(_ line: String) async throws -> Bool {
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard trimmed.hasPrefix("data:") else { continue }
+                guard trimmed.hasPrefix("data:") else { return false }
                 let data = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                if data == "[DONE]" { break }
-                guard let json = JSONValue.parse(String(data)) else { continue }
+                if data == "[DONE]" { return true }
+                guard let json = JSONValue.parse(String(data)) else { return false }
                 if let err = json["error"], !err.isNull {
                     await coalescer.emitStreamError(err["message"]?.string ?? err.displayText)
-                    continue
+                    return false
                 }
                 if let u = json["usage"], !u.isNull {
                     let input = u["prompt_tokens"]?.int ?? u["input_tokens"]?.int
@@ -762,15 +766,13 @@ class OpenAICompatibleSession: ProviderSession {
                     let cached = u["prompt_tokens_details"]?["cached_tokens"]?.int
                         ?? u["input_tokens_details"]?["cached_tokens"]?.int
                         ?? u["prompt_cache_hit_tokens"]?.int
-                    // Reported totals only: the cached count is already part of the
-                    // input, and the context window says nothing about consumption.
                     let total = u["total_tokens"]?.int ?? ((input ?? 0) + (output ?? 0))
                     if total > 0 {
                         await coalescer.emitUsage(ContextUsage(usedTokens: total, windowTokens: contextWindow))
                     }
                     await coalescer.emitTokenUsage(ReportedTokenUsage(total: total, input: input, output: output, cachedInput: cached))
                 }
-                guard let choice = json["choices"]?.array?.first else { continue }
+                guard let choice = json["choices"]?.array?.first else { return false }
                 let delta = choice["delta"] ?? .null
                 if let text = delta["content"]?.string, !text.isEmpty {
                     await coalescer.appendText(text)
@@ -785,7 +787,15 @@ class OpenAICompatibleSession: ProviderSession {
                     let args = call["function"]?["arguments"]?.string ?? ""
                     await coalescer.emitToolCall(index: index, id: id, name: name, arguments: args)
                 }
+                return false
             }
+            for try await byte in bytes {
+                if Task.isCancelled { throw CancellationError() }
+                if let line = try SSELineBuffer.consume(byte, into: &pending) {
+                    if try await accept(line) { break }
+                }
+            }
+            if !pending.isEmpty { _ = try await accept(String(decoding: pending, as: UTF8.self)) }
             await coalescer.finish()
         } catch is CancellationError {
             await coalescer.finish()
@@ -1373,5 +1383,20 @@ class OpenAICompatibleSession: ProviderSession {
     private func nextID(_ prefix: String) -> String {
         counter += 1
         return "\(prefix)-\(counter)-\(UUID().uuidString.prefix(8))"
+    }
+}
+
+/// One SSE line, capped at the stdio frame limit so a stream with no newline cannot grow without bound.
+enum SSELineBuffer {
+    struct TooLong: Error {}
+
+    static func consume(_ byte: UInt8, into buffer: inout [UInt8], limit: Int = StdioFramer.sizeLimit) throws -> String? {
+        if byte == 10 {
+            defer { buffer.removeAll(keepingCapacity: true) }
+            return String(decoding: buffer, as: UTF8.self)
+        }
+        guard buffer.count < limit else { throw TooLong() }
+        buffer.append(byte)
+        return nil
     }
 }
