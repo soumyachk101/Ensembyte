@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses AppKit text editing and the workspace buffer in IDEEditorStore.
+ * [INPUT]: Uses AppKit text editing, the workspace buffer, and the active pane's shortcut state.
  * [OUTPUT]: Provides native typing, undo, syntax highlighting, outline, and line navigation.
  * [POS]: Connects the mounted NSTextView and its current buffer to the Files tab.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -12,12 +12,20 @@ struct IDETextEditor: View {
     let store: IDEEditorStore
     let path: String
     let workspace: String
+    let shortcutsEnabled: Bool
     @State private var outline: IDEEditorSyntax.Outline?
     @State private var navigation: IDEEditorSyntax.Navigation?
     @State private var showingLine = false
     @State private var lineInput = ""
     @State private var lineError = false
     @FocusState private var lineFocused: Bool
+
+    init(store: IDEEditorStore, path: String, workspace: String, shortcutsEnabled: Bool = true) {
+        self.store = store
+        self.path = path
+        self.workspace = workspace
+        self.shortcutsEnabled = shortcutsEnabled
+    }
 
     private var text: String { store.openFile(at: path, workspace: workspace)?.text ?? "" }
 
@@ -40,7 +48,7 @@ struct IDETextEditor: View {
                     lineError = false
                     showingLine = true
                 }
-                .keyboardShortcut("l", modifiers: [.command, .option])
+                .keyboardShortcut(shortcutsEnabled ? KeyboardShortcut("l", modifiers: [.command, .option]) : nil)
                 .popover(isPresented: $showingLine) {
                     VStack(alignment: .leading, spacing: 8) {
                         TextField("Line number", text: $lineInput)
