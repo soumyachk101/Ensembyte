@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses AppModel for workspace navigation and owns keyboard focus for the palette.
- * [OUTPUT]: Presents commands, project navigation, and explicit local conversation search.
- * [POS]: Routes matching commands and conversation results through their existing app actions.
+ * [OUTPUT]: Presents paged commands, project navigation, and explicit local conversation search.
+ * [POS]: Preserves selection by identity and revalidates visible commands before activation.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import SwiftUI
@@ -26,6 +26,36 @@ nonisolated struct CommandPaletteSelection {
     }
 }
 
+nonisolated struct CommandPalettePage {
+    static let size = 12
+    private(set) var index = 0
+
+    func count(for resultCount: Int) -> Int {
+        max(0, resultCount - 1) / Self.size + 1
+    }
+
+    func visible<Item>(in items: [Item]) -> ArraySlice<Item> {
+        items.dropFirst(index * Self.size).prefix(Self.size)
+    }
+
+    mutating func refresh(resultCount: Int, selectedIndex: Int?, reset: Bool) {
+        if reset {
+            index = 0
+        } else if let selectedIndex {
+            index = selectedIndex / Self.size
+        } else {
+            index = min(index, count(for: resultCount) - 1)
+        }
+    }
+
+    mutating func move(_ offset: Int, resultCount: Int) -> Bool {
+        let destination = index + offset
+        guard destination != index, (0..<count(for: resultCount)).contains(destination) else { return false }
+        index = destination
+        return true
+    }
+}
+
 struct CommandPalette: View {
     @Environment(AppModel.self) private var model
 
@@ -33,11 +63,12 @@ struct CommandPalette: View {
 
     @State private var query = ""
     @State private var selection = CommandPaletteSelection()
+    @State private var page = CommandPalettePage()
     @State private var searchConversations = false
     /// The rows for the query as the library stands: built when either changes, not on
     /// every arrow key or selection change.
     @State private var items: [Item] = []
-    @State private var resultsQuery = ""
+    @State private var resultsQuery: String?
     @FocusState private var isFocused: Bool
 
     private struct ResultsKey: Equatable {
@@ -95,6 +126,7 @@ struct CommandPalette: View {
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($isFocused)
+                    .accessibilityIdentifier("commandPalette.query")
                     .onSubmit { if let id = selection.id { run(id) } }
                     .onKeyPress(.upArrow) {
                         selection.move(-1, through: enabledIDs)
@@ -102,6 +134,14 @@ struct CommandPalette: View {
                     }
                     .onKeyPress(.downArrow) {
                         selection.move(1, through: enabledIDs)
+                        return .handled
+                    }
+                    .onKeyPress(.pageUp) {
+                        movePage(-1)
+                        return .handled
+                    }
+                    .onKeyPress(.pageDown) {
+                        movePage(1)
                         return .handled
                     }
                     .onKeyPress(.escape) {
@@ -119,7 +159,7 @@ struct CommandPalette: View {
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 15)
-            if items.isEmpty {
+            if visibleItems.isEmpty {
                 // Never a blank box: a query that matches nothing says so rather
                 // than leaving the field alone above an empty panel.
                 Text("Nothing matches “\(query)”")
@@ -134,12 +174,13 @@ struct CommandPalette: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(spacing: 2) {
-                            ForEach(items) { item in
+                            ForEach(visibleItems) { item in
                                 Button { run(item.id) } label: {
                                     row(item, isSelected: item.id == selection.id)
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(item.disabledReason != nil)
+                                .accessibilityIdentifier("commandPalette.result.\(item.id)")
                                 .accessibilityAddTraits(item.id == selection.id ? .isSelected : [])
                                 .id(item.id)
                                 .onHover { if $0, item.disabledReason == nil { selection.select(item.id) } }
@@ -148,11 +189,17 @@ struct CommandPalette: View {
                         .padding(.horizontal, 6)
                         .padding(.bottom, 6)
                     }
-                    .frame(maxHeight: min(420, CGFloat(items.count * 44 + 6)))
+                    .frame(maxHeight: min(420, CGFloat(visibleItems.count * 44 + 6)))
                     .onChange(of: selection.id) { _, id in
                         if let id { proxy.scrollTo(id) }
                     }
+                    .onChange(of: visibleItems.map(\.id)) {
+                        if let id = selection.id ?? visibleItems.first?.id { proxy.scrollTo(id) }
+                    }
                 }
+            }
+            if page.count(for: items.count) > 1 {
+                pageControls
             }
         }
         .onAppear { isFocused = true }
@@ -162,12 +209,36 @@ struct CommandPalette: View {
             selectedThreadID: model.selectedThreadID, finishActionTitle: model.finishActionTitle,
             libraryReady: libraryReady, reviewThreadIDs: reviewThreadIDs,
             hasInterruptedGoals: !model.orphanHydraRecoveries.isEmpty
-        ), initial: true) { previous, current in
-            let initial = items.isEmpty && selection.id == nil && previous == current
-            items = results
+        ), initial: true) { _, current in
+            let reset = resultsQuery != current.query
+            let refreshed = results
+            let selectedIndex = reset ? nil : selection.id.flatMap { id in
+                refreshed.firstIndex { $0.id == id && $0.disabledReason == nil }
+            }
+            page.refresh(resultCount: refreshed.count, selectedIndex: selectedIndex, reset: reset)
+            items = refreshed
             resultsQuery = current.query
-            selection.update(enabledIDs, reset: initial || previous.query != current.query)
+            selection.update(enabledIDs, reset: reset)
         }
+    }
+
+    private var pageControls: some View {
+        let count = page.count(for: items.count)
+        return HStack(spacing: 12) {
+            Button("Previous Page") { movePage(-1) }
+                .accessibilityIdentifier("commandPalette.previousPage")
+                .help("Page Up")
+                .disabled(page.index == 0)
+            Text("Page \(page.index + 1) of \(count)")
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("commandPalette.page")
+            Button("Next Page") { movePage(1) }
+                .accessibilityIdentifier("commandPalette.nextPage")
+                .help("Page Down")
+                .disabled(page.index + 1 == count)
+        }
+        .font(.caption)
+        .padding(.bottom, 12)
     }
 
     private var libraryReady: Bool { model.isLibraryLoaded && !model.isTransferringWorkspace }
@@ -180,7 +251,15 @@ struct CommandPalette: View {
         }.sorted { $0.uuidString < $1.uuidString }
     }
 
-    private var enabledIDs: [String] { items.filter { $0.disabledReason == nil }.map(\.id) }
+    private var visibleItems: ArraySlice<Item> { page.visible(in: items) }
+
+    private var enabledIDs: [String] { visibleItems.filter { $0.disabledReason == nil }.map(\.id) }
+
+    private func movePage(_ offset: Int) {
+        guard resultsQuery == query, page.move(offset, resultCount: items.count) else { return }
+        selection.update(enabledIDs, reset: true)
+        isFocused = true
+    }
 
     private func row(_ item: Item, isSelected: Bool) -> some View {
         HStack(spacing: 12) {
@@ -324,10 +403,11 @@ struct CommandPalette: View {
         actions.insert(contentsOf: queuedReviews, at: 0)
 
         let matchingActions = needle.isEmpty ? actions : actions.filter { $0.title.lowercased().contains(needle) }
-        let threads = model.threads
+        let matchingThreads = model.threads
             .filter { !$0.isArchived && !$0.isInPanel && (needle.isEmpty || $0.title.lowercased().contains(needle)) }
             .sorted { $0.updatedAt > $1.updatedAt }
-            .prefix(needle.isEmpty ? 6 : 10)
+        let suggestedThreads = needle.isEmpty ? matchingThreads.prefix(6) : matchingThreads[...]
+        let threads = suggestedThreads
             .map { thread in
                 Item(id: "thread-\(thread.id)", title: thread.title, subtitle: model.project(thread.projectID)?.name,
                      symbol: "bubble.left", isCurrent: {
@@ -357,12 +437,14 @@ struct CommandPalette: View {
                     },
                 ]
             }
-        let ordered = needle.isEmpty ? Array(threads) + matchingActions : matchingActions + projects + Array(threads)
-        return Array(ordered.prefix(12))
+        if needle.isEmpty {
+            return threads + matchingActions
+        }
+        return matchingActions + projects + threads
     }
 
     private func run(_ id: String) {
-        guard resultsQuery == query, let item = items.first(where: { $0.id == id }), item.disabledReason == nil else { return }
+        guard resultsQuery == query, let item = visibleItems.first(where: { $0.id == id }), item.disabledReason == nil else { return }
         guard item.isCurrent() else {
             model.showToast("This command is no longer available.")
             return

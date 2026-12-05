@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses synthetic command palette result identities and enablement.
- * [OUTPUT]: Checks stable selection, bounded keyboard movement, and stale activation.
- * [POS]: Protects the palette from activating a different command after a result refresh.
+ * [OUTPUT]: Checks paged keyboard navigation, stable selection, and stale activation.
+ * [POS]: Exercises result reachability and workspace scope in the command palette.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -26,6 +26,81 @@ final class CommandPaletteSelectionTests: XCTestCase {
         XCTAssertNil(selection.id)
         selection.move(1, through: ["edit", "delete"])
         XCTAssertEqual(selection.id, "edit")
+    }
+
+    func testPagingReachesEveryMixedResult() {
+        let actions = ["new-thread", "review-thread", "archive-thread"]
+        let projects = (1...10).map { "project-\($0)" }
+        let threads = (1...14).map { "thread-\($0)" }
+        let matches = actions + projects + threads
+        var page = CommandPalettePage()
+
+        XCTAssertEqual(page.count(for: matches.count), 3)
+        XCTAssertFalse(page.move(-1, resultCount: matches.count))
+        var visited = Array(page.visible(in: matches))
+        XCTAssertEqual(visited.count, 12)
+        XCTAssertTrue(page.move(1, resultCount: matches.count))
+        visited += page.visible(in: matches)
+        XCTAssertTrue(page.move(1, resultCount: matches.count))
+        XCTAssertTrue(page.visible(in: matches).contains("thread-14"))
+        visited += page.visible(in: matches)
+        XCTAssertEqual(visited, matches)
+        XCTAssertFalse(page.move(1, resultCount: matches.count))
+        XCTAssertTrue(page.move(-1, resultCount: matches.count))
+        XCTAssertEqual(page.visible(in: matches).first, "project-10")
+    }
+
+    func testRefreshFollowsEnabledSelectionAcrossPagesAndQueryChangeResetsPage() {
+        var matches = (0..<13).map { "thread-\($0)" }
+        var page = CommandPalettePage()
+        var selection = CommandPaletteSelection()
+        selection.select("thread-11")
+        matches.insert("new-thread", at: 0)
+
+        page.refresh(resultCount: matches.count, selectedIndex: matches.firstIndex(of: "thread-11"), reset: false)
+        selection.update(Array(page.visible(in: matches)), reset: false)
+        XCTAssertEqual(page.index, 1)
+        XCTAssertEqual(selection.id, "thread-11")
+
+        page.refresh(resultCount: matches.count, selectedIndex: matches.firstIndex(of: "thread-11"), reset: true)
+        selection.update(Array(page.visible(in: matches)), reset: true)
+        XCTAssertEqual(page.index, 0)
+        XCTAssertEqual(selection.id, "new-thread")
+    }
+
+    func testDeletionClampsLastPageWithoutActivatingAReplacement() {
+        var matches = (0..<13).map { "thread-\($0)" }
+        var page = CommandPalettePage()
+        var selection = CommandPaletteSelection()
+        XCTAssertTrue(page.move(1, resultCount: matches.count))
+        selection.update(Array(page.visible(in: matches)), reset: true)
+        XCTAssertEqual(selection.id, "thread-12")
+
+        matches.removeLast()
+        page.refresh(resultCount: matches.count, selectedIndex: nil, reset: false)
+        let visible = Array(page.visible(in: matches))
+        selection.update(visible, reset: false)
+        XCTAssertEqual(page.index, 0)
+        XCTAssertNil(selection.id)
+        selection.move(1, through: visible)
+        XCTAssertEqual(selection.id, "thread-0")
+
+        page.refresh(resultCount: 0, selectedIndex: nil, reset: false)
+        XCTAssertEqual(page.index, 0)
+        XCTAssertTrue(page.visible(in: [String]()).isEmpty)
+    }
+
+    func testPageWithOnlyDisabledRowsLeavesSelectionEmpty() {
+        let matches = (0..<14).map { "thread-\($0)" }
+        let disabled = Set(["thread-12", "thread-13"])
+        var page = CommandPalettePage()
+        var selection = CommandPaletteSelection()
+        selection.update(Array(page.visible(in: matches)), reset: true)
+        XCTAssertTrue(page.move(1, resultCount: matches.count))
+        let enabled = page.visible(in: matches).filter { !disabled.contains($0) }
+        selection.update(enabled, reset: true)
+        selection.move(1, through: enabled)
+        XCTAssertNil(selection.id)
     }
 
     @MainActor
@@ -127,8 +202,15 @@ final class CommandPaletteSelectionTests: XCTestCase {
         let source = model.addProject(at: first.directory)
         let destination = model.addProject(at: second.directory)
         model.updateProject(destination.id) { $0.name = "Quasar Inventory" }
-        let existing = ChatThread(projectID: destination.id, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        var existing = ChatThread(projectID: destination.id, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        existing.title = "Quasar oldest"
         model.insertThread(existing)
+        for index in 1...12 {
+            var thread = ChatThread(projectID: destination.id, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+            thread.title = "Quasar recent \(index)"
+            thread.updatedAt = existing.updatedAt.addingTimeInterval(Double(index))
+            model.insertThread(thread)
+        }
         model.navigateToWorkspaceProject(source.id)
         XCTAssertNil(model.selectedThreadID)
         let threadCount = model.threads.count
@@ -177,8 +259,18 @@ final class CommandPaletteSelectionTests: XCTestCase {
         }
         try await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(fieldEditor.string, "quasar")
+        try send("\u{f72d}", keyCode: 121)
+        try send("\u{f72c}", keyCode: 116)
+        try send("\u{f72d}", keyCode: 121)
+        let stale = try XCTUnwrap(model.threads.first { $0.projectID == destination.id && $0.title == "Quasar recent 2" })
+        model.updateThread(stale.id) { $0.isArchived = true }
+        try await Task.sleep(for: .milliseconds(120))
+        try send("\r", keyCode: 36)
+        XCTAssertTrue(model.isCommandPalettePresented)
+        XCTAssertNil(model.selectedThreadID)
+
         try send("\u{f701}", keyCode: 125)
-        try send("\u{f700}", keyCode: 126)
+        try send("\u{f701}", keyCode: 125)
         try send("\r", keyCode: 36)
         let deadline = clock.now + .seconds(1)
         while model.isCommandPalettePresented && clock.now < deadline {
