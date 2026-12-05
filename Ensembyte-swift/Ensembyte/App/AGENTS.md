@@ -15,7 +15,7 @@
 - GitHubConnection.swift coordinates GitHub credentials and connection state.
 - HydraCookbook+Resolve.swift resolves recipes against installed providers and model catalogs.
 - HydraProcessRestartFixture.swift writes synthetic checkpoints and reconciles them in fresh Debug children on a marked temporary profile and timestamps the recovery receipt.
-- InteractivePerformanceFixture.swift correlates displayed input with compositor frames and samples outline reuse, runtime removal, and hosting-view retirement.
+- InteractivePerformanceFixture.swift correlates displayed input with compositor frames and samples transcript memory, registered runtimes, and timeline blocks through hydration, switching, and eviction.
 - LegacyMigration.swift copies settings and history from the earlier app name once.
 - PersistenceRestartBenchmark.swift measures a fresh Debug child reopening a marked synthetic library and transcript.
 - Storage+Attachments.swift adds imported attachments to the SwiftUI composer binding.
@@ -23,9 +23,9 @@
 - Browser/ owns the in-app browser state and presentation.
 - Captures/ supplies app capture modes and fixtures.
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
-- Views/RootView.swift hosts the selected chat and retires hidden chat columns after runtime eviction.
-- Views/Chat/HydraMissionControlView.swift routes live goal controls through the lead runtime, scopes orphan recovery to AppModel, and sets the sheet’s first keyboard focus.
-- Views/Chat/HydraMissionControlSnapshot.swift projects dependencies and matches displayed checkpoints against current orphan recovery.
+- Views/RootView.swift hosts the selected chat, retires hidden columns after runtime eviction, and supplies Mission Control with the enclosing scroll view.
+- Views/Chat/HydraMissionControlView.swift routes live and orphan goal controls and moves keyboard and VoiceOver focus to selected dependency headers.
+- Views/Chat/HydraMissionControlSnapshot.swift indexes checkpoint dependencies, scopes task selection to a goal, and matches orphan recovery checkpoints.
 - Views/Chat/ArtifactFilePreview.swift checks the owning thread's workspace and renders bounded text, raster images, and PDF pages from authorized bytes.
 - Views/Diff/DiffInspector.swift presents thread changes with path-specific review controls, inline comments, and Reduce Motion.
 - Views/ presents workspace features and their actions.
