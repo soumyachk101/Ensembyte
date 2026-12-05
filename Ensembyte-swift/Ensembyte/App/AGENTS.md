@@ -15,7 +15,7 @@
 - GitHubConnection.swift coordinates GitHub credentials and connection state.
 - HydraCookbook+Resolve.swift resolves recipes against installed providers and model catalogs.
 - HydraProcessRestartFixture.swift writes synthetic checkpoints and reconciles them in fresh Debug children on a marked temporary profile and timestamps the recovery receipt.
-- InteractivePerformanceFixture.swift correlates compositor frames with synthetic input and measures stream timers and timeline operations during scroll.
+- InteractivePerformanceFixture.swift correlates displayed benchmark input with compositor frames and distinguishes runtime registry removal, runtime lifetime, and hosting-view retirement.
 - LegacyMigration.swift copies settings and history from the earlier app name once.
 - PersistenceRestartBenchmark.swift measures a fresh Debug child reopening a marked synthetic library and transcript.
 - Storage+Attachments.swift adds imported attachments to the SwiftUI composer binding.
@@ -23,6 +23,7 @@
 - Browser/ owns the in-app browser state and presentation.
 - Captures/ supplies app capture modes and fixtures.
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
+- Views/RootView.swift hosts the selected chat and retires hidden chat columns after runtime eviction.
 - Views/Chat/HydraMissionControlView.swift routes live goal controls through the lead runtime, scopes orphan recovery to AppModel, and sets the sheet’s first keyboard focus.
 - Views/Chat/HydraMissionControlSnapshot.swift projects dependencies and matches displayed checkpoints against current orphan recovery.
 - Views/ presents workspace features and their actions.
@@ -32,5 +33,6 @@
 - Views/Palette/ConversationSearchView.swift filters and pages redacted conversation and artifact excerpts, rechecks library scope, and controls the rebuildable search cache.
 - Window/ coordinates native windows and window-owned state.
 - Views/Chat/TimelineBlockPositions.swift resolves scroll anchors against the displayed block snapshot and preserves repeated-ID ordering.
+- Views/Chat/ThreadTimeline.swift mounts paged transcript rows and disconnects their reveal callbacks on disappearance.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

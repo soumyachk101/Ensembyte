@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses runtime transcript entries, window and scroll state, and Debug benchmark hooks.
- * [OUTPUT]: Renders the active transcript and reports scroll geometry and operation timing to the Debug fixture.
+ * [OUTPUT]: Renders the active transcript, scopes row callbacks to its mounted scroll view, and reports scroll timing.
  * [POS]: Owns timeline grouping, row mounting, and viewport behavior.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -603,11 +603,8 @@ struct ThreadTimeline: View, Equatable {
             // the viewport before, with the older rows still on screen above the fold.
             if tracking.isPinnedToBottom, !tracking.isArriving { tracking.armViewportRefresh() }
         }
-        // This evaluation's own state behind the rows' reveal (see `revealEnd`).
+        // The rows keep their presentation when the scroll view is remounted.
         revealBox.presentation = TimelinePresentationStore.entry(for: runtime.threadID)
-        revealBox.disclosure = anchorDisclosure
-        revealBox.action = revealEnd
-        revealBox.follow = followEnd
         let scroll = ScrollView {
             timelineContent(blocks: blocks, positions: positions, visible: visible,
                             hidden: hidden, topSpace: topSpace, bottomSpace: bottomSpace, rewindable: rewindable)
@@ -617,12 +614,19 @@ struct ThreadTimeline: View, Equatable {
         // so the app never goes on hearing this timeline as scrolling.
         .onDisappear {
             capturePresentation(threadID: runtime.threadID)
+            revealBox.disconnect()
             tracking.placementTask?.cancel()
+            tracking.placementTask = nil
             tracking.placementToken = nil
             tracking.endActivity()
         }
         // The thread opens at its end and stays there while its rows measure in.
-        .onAppear { tracking.holdEnd(for: 1.5) }
+        .onAppear {
+            revealBox.disclosure = anchorDisclosure
+            revealBox.action = revealEnd
+            revealBox.follow = followEnd
+            tracking.holdEnd(for: 1.5)
+        }
         .coordinateSpace(name: "timelineViewport")
         .scrollIndicators(.never)
         .scrollPosition($position)
@@ -2800,8 +2804,8 @@ final class TimelineScrollState {
 /// What a row calls as it opens, inside its own animation, so the timeline can follow the
 /// opening down to the end of the conversation (see `ThreadTimeline.revealEnd`). A box
 /// with an identity, like `PopoverCloseBox`: a bare closure in the environment would tell
-/// every row it is out of date on every update of the timeline; the box is made once and
-/// only its action is renewed. Outside a timeline it does nothing.
+/// every row it is out of date on every update of the timeline. The scroll view installs
+/// the actions on appearance and disconnects them when it leaves.
 @MainActor
 final class TimelineRevealBox: Equatable {
     var presentation = TimelinePresentation()
@@ -2814,6 +2818,13 @@ final class TimelineRevealBox: Equatable {
     /// The reveal for an opening that means "follow the stream" (the working line):
     /// reveals even with the jump button up, where `action` holds back (see `followEnd`).
     var follow: () -> Void = {}
+
+    func disconnect() {
+        // The bound view methods capture this box's SwiftUI state and the transcript runtime.
+        disclosure = { _, _ in }
+        action = {}
+        follow = {}
+    }
 
     nonisolated static func == (lhs: TimelineRevealBox, rhs: TimelineRevealBox) -> Bool {
         lhs === rhs

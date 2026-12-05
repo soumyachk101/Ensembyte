@@ -1,10 +1,12 @@
 /**
  * [INPUT]: Supplies exact entry versions and synthetic timeline rows.
- * [OUTPUT]: Checks runtime identity, in-place summary changes, append paths, and view options.
+ * [OUTPUT]: Checks runtime identity, in-place summary changes, append paths, view options, and idle eviction observation.
  * [POS]: Protects the warm grouping cache against stale transcript structure.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
+import Observation
+import Synchronization
 import XCTest
 @testable import Ensembyte
 
@@ -33,6 +35,13 @@ final class TimelineBlockCacheTests: XCTestCase {
             TimelineItem(id: "fixture-\(index)", turnID: nil, content: .assistant(.init(text: "Synthetic reply")))
         }
         try JSONEncoder.storage.encode(document).write(to: Storage.threadURL(thread.id), options: .withoutOverwriting)
+        let revision = model.runtimeEvictionRevision
+        let evictionNotifications = Mutex(0)
+        withObservationTracking {
+            _ = model.runtimeEvictionRevision
+        } onChange: {
+            evictionNotifications.withLock { $0 += 1 }
+        }
         weak var firstEntry: TimelineEntry?
         do {
             let runtime = model.runtime(for: thread.id)
@@ -42,10 +51,29 @@ final class TimelineBlockCacheTests: XCTestCase {
             let cache = TimelineBlockCache.cache(for: thread.id)
             let blocks = render(cache, runtime.entries, version: runtime.timelineEntriesVersion)
             XCTAssertEqual(blocks.count, 1_000)
+            XCTAssertTrue(runtime.holdsOnlyPersistedState)
+
+            model.selectedThreadID = thread.id
+            XCTAssertFalse(model.releaseIdleRuntime(thread.id))
+            XCTAssertTrue(model.existingRuntime(for: thread.id) === runtime)
+            XCTAssertEqual(model.runtimeEvictionRevision, revision)
+            XCTAssertEqual(evictionNotifications.withLock { $0 }, 0)
+
+            model.selectedThreadID = nil
+            runtime.draft.text = "Unsent draft"
+            XCTAssertFalse(model.releaseIdleRuntime(thread.id))
+            XCTAssertTrue(model.existingRuntime(for: thread.id) === runtime)
+            XCTAssertEqual(model.runtimeEvictionRevision, revision)
+            XCTAssertEqual(evictionNotifications.withLock { $0 }, 0)
+            runtime.draft.text = ""
         }
         XCTAssertNotNil(firstEntry)
         XCTAssertTrue(model.releaseIdleRuntime(thread.id))
         XCTAssertNil(model.existingRuntime(for: thread.id))
+        XCTAssertEqual(model.runtimeEvictionRevision, revision &+ 1)
+        XCTAssertEqual(evictionNotifications.withLock { $0 }, 1)
+        XCTAssertFalse(model.releaseIdleRuntime(thread.id))
+        XCTAssertEqual(model.runtimeEvictionRevision, revision &+ 1)
         XCTAssertNil(firstEntry, "The timeline cache retained entries after the runtime was released.")
         await Storage.deleteDocuments([thread.id])
     }
