@@ -1,9 +1,11 @@
 /**
  * [INPUT]: Uses synthetic goal graphs and a disposable Hydra journal.
- * [OUTPUT]: Checks Mission Control status projection, bounded paging, and orphan action selection.
+ * [OUTPUT]: Checks Mission Control status projection, bounded paging, orphan action selection, and the visible accessibility tree.
  * [POS]: Verifies that dashboard labels and recovery controls follow the current durable checkpoint.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import AppKit
+import ApplicationServices
 import Foundation
 import XCTest
 @testable import Ensembyte
@@ -184,6 +186,91 @@ final class HydraMissionControlTests: XCTestCase {
         XCTAssertEqual(HydraMissionControlSnapshot.page(ordered, index: 0).count, 20)
         XCTAssertEqual(HydraMissionControlSnapshot.page(ordered, index: 2).count, 11)
         XCTAssertTrue(HydraMissionControlSnapshot.page(ordered, index: .max).isEmpty)
+    }
+
+    func testVisibleMissionControlOpensAndClosesWithEscape() async throws {
+        try await runVisibleMissionControl(inspectAccessibility: false)
+    }
+
+    func testVisibleMissionControlExposesTaskAccessibility() async throws {
+        try await runVisibleMissionControl(inspectAccessibility: true)
+    }
+
+    private func runVisibleMissionControl(inspectAccessibility: Bool) async throws {
+        try XCTSkipUnless(
+            EnsembyteApp.isUnitTestHost && ProcessInfo.processInfo.environment["ENSEMBYTE_VISIBLE_MISSION_CONTROL"] == "1",
+            "Run only in the opt-in isolated visible test host."
+        )
+        if inspectAccessibility {
+            try XCTSkipUnless(AXIsProcessTrusted(), "macOS has not authorized accessibility inspection from this test host.")
+        }
+        let manager = WindowManager.shared
+        let model = manager.model
+        let original = try makeGoal(taskCount: 2)
+        let saved = try await model.hydraGoalStore.compareAndWrite(original, replacing: nil)
+        XCTAssertTrue(saved)
+
+        NSApp.setActivationPolicy(.regular)
+        let window = manager.makeBenchmarkWindow()
+        manager.presentBenchmarkWindow(window)
+        defer {
+            model.isHydraMissionControlPresented = false
+            window.orderOut(nil)
+        }
+        model.isHydraMissionControlPresented = true
+
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(4)
+        var labels: [String] = []
+        repeat {
+            try await Task.sleep(for: .milliseconds(40))
+            if inspectAccessibility, let sheet = window.attachedSheet {
+                var roots: [NSObject] = [sheet]
+                if let view = sheet.contentView { roots.append(view) }
+                labels = Self.accessibilityLabels(in: roots)
+            }
+        } while (window.attachedSheet == nil || (inspectAccessibility && !labels.contains(where: { $0.contains(original.objective) })))
+            && clock.now < deadline
+
+        let sheet = try XCTUnwrap(window.attachedSheet, "The real RootView did not present its Mission Control sheet.")
+        let diagnostics = "key=\(sheet.isKeyWindow) visible=\(sheet.isVisible) labels=\(labels)"
+        XCTAssertTrue(sheet.isVisible, diagnostics)
+        if inspectAccessibility {
+            XCTAssertTrue(labels.contains(where: { $0.contains("Lead chat") }), diagnostics)
+            XCTAssertTrue(labels.contains(where: { $0.contains(original.objective) }), diagnostics)
+            XCTAssertTrue(labels.contains(where: { $0.contains("Refresh goals") }), diagnostics)
+            XCTAssertTrue(labels.contains(where: { $0.contains("Task 0") }), diagnostics)
+        }
+        let escape = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: sheet.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53
+        ))
+        NSApp.sendEvent(escape)
+        let dismissalDeadline = clock.now + .seconds(1)
+        while model.isHydraMissionControlPresented && clock.now < dismissalDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertFalse(model.isHydraMissionControlPresented, "Escape did not activate the sheet's Done button.")
+    }
+
+    private static func accessibilityLabels(in roots: [NSObject]) -> [String] {
+        let children = NSSelectorFromString("accessibilityChildren")
+        let label = NSSelectorFromString("accessibilityLabel")
+        let value = NSSelectorFromString("accessibilityValue")
+        var pending = roots
+        var visited: Set<ObjectIdentifier> = []
+        var labels: [String] = []
+        while let node = pending.popLast(), visited.count < 512 {
+            guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
+            for selector in [label, value] where node.responds(to: selector) {
+                if let text = node.perform(selector)?.takeUnretainedValue() as? String { labels.append(text) }
+            }
+            if node.responds(to: children), let nodes = node.perform(children)?.takeUnretainedValue() as? [NSObject] {
+                pending.append(contentsOf: nodes.reversed())
+            }
+        }
+        return labels
     }
 
     private func makeGoal(taskCount: Int) throws -> HydraGoalCheckpoint {
