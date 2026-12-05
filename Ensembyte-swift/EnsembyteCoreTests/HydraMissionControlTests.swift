@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses synthetic goal graphs and a disposable Hydra journal.
- * [OUTPUT]: Checks Mission Control status projection, bounded paging, orphan action selection, and the visible accessibility tree.
+ * [OUTPUT]: Checks Mission Control status projection, dependency navigation, bounded paging, orphan action selection, and the visible accessibility tree.
  * [POS]: Verifies that dashboard labels and recovery controls follow the current durable checkpoint.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -52,6 +52,82 @@ final class HydraMissionControlTests: XCTestCase {
         XCTAssertEqual(snapshot.tasks.last?.task.specification.dependencies, ["task-30"])
         XCTAssertNil(snapshot.tasks.first?.task.attempts.last?.measurements?.tokens)
         XCTAssertNil(snapshot.tasks.first?.task.attempts.last?.measurements?.costUSD)
+    }
+
+    func testDependencyNavigationFollowsDirectEdgesThroughBranchingAndFanIn() throws {
+        let goal = try makeGoal(dependencies: [[], ["task-0"], ["task-0"], ["task-2", "task-1"]])
+        let snapshot = HydraMissionControlSnapshot(checkpoint: goal)
+
+        XCTAssertEqual(snapshot.dependencies.successors(of: "task-0").map(\.id), ["task-1", "task-2"])
+        XCTAssertEqual(snapshot.dependencies.predecessors(of: "task-3").map(\.id), ["task-2", "task-1"])
+        XCTAssertEqual(snapshot.dependencies.successors(of: "task-1").map(\.title), ["Task 3"])
+        XCTAssertEqual(snapshot.dependencies.predecessors(of: "task-2").map(\.title), ["Task 0"])
+        XCTAssertTrue(snapshot.dependencies.predecessors(of: "task-0").isEmpty)
+        XCTAssertTrue(snapshot.dependencies.successors(of: "task-3").isEmpty)
+    }
+
+    func testDependencyNavigationRetainsMissingEndpointID() throws {
+        let task = try HydraGoalCheckpoint.Task(
+            delegation: .init(task: "Dependent task", prompt: "Synthetic", id: "task-0", dependsOn: ["missing-task"]),
+            provider: .codex
+        )
+        let dependencies = HydraMissionControlSnapshot.DependencyIndex(tasks: [task])
+
+        let missing = try XCTUnwrap(dependencies.predecessors(of: task.id).first)
+        XCTAssertEqual(missing.id, "missing-task")
+        XCTAssertNil(missing.title)
+        XCTAssertEqual(dependencies.successors(of: missing.id).map(\.title), ["Dependent task"])
+    }
+
+    func testDependencySelectionDoesNotCarryOverToAnotherGoalWithReusedTaskIDs() throws {
+        let original = try makeGoal(taskCount: 2)
+        let replacement = try HydraGoalCheckpoint(
+            id: UUID(), leadThreadID: original.leadThreadID, sourceTurnID: original.sourceTurnID,
+            objective: original.objective, tasks: original.tasks, limits: original.limits, createdAt: date
+        )
+        let originalSnapshot = HydraMissionControlSnapshot(checkpoint: original)
+        let replacementSnapshot = HydraMissionControlSnapshot(checkpoint: replacement)
+        let selection = try XCTUnwrap(originalSnapshot.selection(for: "task-1"))
+
+        XCTAssertEqual(originalSnapshot.selectedTaskID(selection), "task-1")
+        XCTAssertNil(replacementSnapshot.selectedTaskID(selection))
+        XCTAssertNotNil(replacementSnapshot.selection(for: "task-1"))
+        XCTAssertNil(replacementSnapshot.selection(for: "missing-task"))
+    }
+
+    func testDependencySelectionSurvivesARefreshedCheckpoint() async throws {
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let store = HydraGoalStore(root: workspace.directory)
+        let original = try makeGoal(taskCount: 3)
+        let displayed = HydraMissionControlSnapshot(checkpoint: original)
+        let selection = try XCTUnwrap(displayed.selection(for: "task-1"))
+        let saved = try await store.compareAndWrite(original, replacing: nil)
+        XCTAssertTrue(saved)
+
+        var updated = original
+        XCTAssertTrue(updated.pause())
+        let updatedJournal = try await store.compareAndWrite(updated, replacing: original)
+        XCTAssertTrue(updatedJournal)
+        let loaded = try await store.load(leadThreadID: original.leadThreadID)
+        let refreshed = HydraMissionControlSnapshot(checkpoint: try XCTUnwrap(loaded))
+
+        XCTAssertGreaterThan(refreshed.checkpoint.revision, displayed.checkpoint.revision)
+        XCTAssertEqual(refreshed.selectedTaskID(selection), "task-1")
+        XCTAssertEqual(refreshed.dependencies.predecessors(of: "task-1").map(\.id), ["task-0"])
+        XCTAssertEqual(refreshed.dependencies.successors(of: "task-1").map(\.id), ["task-2"])
+    }
+
+    func testDependencyNavigationIndexesTheDensestSupportedGoal() throws {
+        let ids = (0..<32).map { "task-\($0)" }
+        let goal = try makeGoal(dependencies: ids.indices.map { Array(ids.prefix($0)) })
+        let snapshot = HydraMissionControlSnapshot(checkpoint: goal)
+
+        for (index, id) in ids.enumerated() {
+            XCTAssertEqual(snapshot.dependencies.predecessors(of: id).map(\.id), Array(ids.prefix(index)))
+            XCTAssertEqual(snapshot.dependencies.successors(of: id).map(\.id), Array(ids.dropFirst(index + 1)))
+            XCTAssertEqual(snapshot.selectedTaskID(snapshot.selection(for: id)), id)
+        }
     }
 
     func testInterruptedJournalRetainsIdentityAndDisablesDispatchActionsAfterRestart() async throws {
@@ -274,10 +350,14 @@ final class HydraMissionControlTests: XCTestCase {
     }
 
     private func makeGoal(taskCount: Int) throws -> HydraGoalCheckpoint {
-        let tasks = try (0..<taskCount).map { index in
+        try makeGoal(dependencies: (0..<taskCount).map { $0 == 0 ? [] : ["task-\($0 - 1)"] })
+    }
+
+    private func makeGoal(dependencies: [[String]]) throws -> HydraGoalCheckpoint {
+        let tasks = try dependencies.enumerated().map { index, predecessors in
             try HydraGoalCheckpoint.Task(
                 delegation: .init(task: "Task \(index)", prompt: "Synthetic", id: "task-\(index)",
-                                  dependsOn: index == 0 ? [] : ["task-\(index - 1)"]),
+                                  dependsOn: predecessors),
                 provider: .codex
             )
         }

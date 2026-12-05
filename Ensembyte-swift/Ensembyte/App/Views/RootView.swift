@@ -13,9 +13,15 @@ struct AgentActivityOverview: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
+        ScrollViewReader { proxy in
+            activityScrollView(proxy)
+        }
+    }
+
+    private func activityScrollView(_ proxy: ScrollViewProxy) -> some View {
         ScrollView {
             VStack(spacing: 22) {
-                HydraMissionControlView().frame(maxWidth: 680)
+                HydraMissionControlView(scrollProxy: proxy).frame(maxWidth: 680)
                 if activeThreadGroups.isEmpty {
                     emptyState
                 } else {
@@ -535,7 +541,9 @@ struct RootView: View {
             VStack(alignment: .trailing, spacing: 8) {
                 Button("Done") { model.isHydraMissionControlPresented = false }
                     .keyboardShortcut(.cancelAction)
-                ScrollView { HydraMissionControlView(focusesOnEntry: true) }
+                ScrollViewReader { proxy in
+                    ScrollView { HydraMissionControlView(focusesOnEntry: true, scrollProxy: proxy) }
+                }
             }
             .padding(18)
             .frame(minWidth: 510, idealWidth: 680, minHeight: 360, idealHeight: 540)
