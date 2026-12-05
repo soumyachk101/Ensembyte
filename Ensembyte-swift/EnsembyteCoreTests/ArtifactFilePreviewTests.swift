@@ -4,6 +4,7 @@
  * [POS]: Exercises the same bounded loader used by the chat artifact popover.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -194,6 +195,45 @@ final class ArtifactFilePreviewTests: XCTestCase {
         XCTAssertNil(ArtifactPDFNavigation.nextPage(from: 3, pageCount: 3, delta: 1))
         XCTAssertNil(ArtifactPDFNavigation.nextPage(from: 1, pageCount: 1, delta: 1))
         XCTAssertNil(ArtifactPDFNavigation.nextPage(from: 1, pageCount: 0, delta: 1))
+
+        XCTAssertEqual(ArtifactPDFNavigation.pageText(number: 1, count: 1), "Page 1 of 1")
+        XCTAssertEqual(ArtifactPDFNavigation.pageAccessibilityLabel(number: 1, count: 1), "PDF page 1 of 1")
+        XCTAssertEqual(ArtifactPDFNavigation.pageText(number: 2, count: 5), "Page 2 of 5")
+        XCTAssertEqual(ArtifactPDFNavigation.pageAccessibilityLabel(number: 2, count: 5), "PDF page 2 of 5")
+    }
+
+    @MainActor
+    func testBadgePopoverCoordinatorRestoresPreviousResponderOnDismiss() {
+        final class FocusableView: NSView {
+            override var acceptsFirstResponder: Bool { true }
+        }
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+        let badge = FocusableView(frame: NSRect(x: 20, y: 20, width: 80, height: 30))
+        let popoverContent = FocusableView(frame: NSRect(x: 0, y: 0, width: 80, height: 30))
+        window.contentView = root
+        root.addSubview(badge)
+        root.addSubview(popoverContent)
+        XCTAssertTrue(window.makeFirstResponder(badge))
+
+        let coordinator = BadgePopoverCoordinator()
+        coordinator.captureFocus(in: window)
+        // Simulate focus moving elsewhere (e.g. popover took focus) before Escape close.
+        XCTAssertTrue(window.makeFirstResponder(popoverContent))
+        coordinator.restoreFocusIfNeeded(in: window, closedByOutsideClick: false)
+        XCTAssertTrue(window.firstResponder === badge)
+
+        // When dismissed by clicking outside the popover in the same window, keep user's new target.
+        XCTAssertTrue(window.makeFirstResponder(badge))
+        coordinator.captureFocus(in: window)
+        XCTAssertTrue(window.makeFirstResponder(popoverContent))
+        coordinator.restoreFocusIfNeeded(in: window, closedByOutsideClick: true)
+        XCTAssertTrue(window.firstResponder === popoverContent)
     }
 
     func testConcurrentArtifactPreviewAndPDFPageSteppingStaysBounded() async throws {

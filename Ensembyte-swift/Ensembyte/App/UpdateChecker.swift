@@ -292,24 +292,46 @@ final class UpdateChecker {
 
     // MARK: - Notification
 
-    /// One banner per version, the first time a background check finds it. Tapping it opens
-    /// Settings on About, where the update installs.
-    private func notifyOnce(about update: AvailableUpdate) {
-        let defaults = UserDefaults.standard
-        guard defaults.string(forKey: Keys.notifiedVersion) != update.version else { return }
-        defaults.set(update.version, forKey: Keys.notifiedVersion)
+    static let notifiedVersionDefaultsKey = Keys.notifiedVersion
+
+    @discardableResult
+    static func deliverUpdateNotification(
+        about update: AvailableUpdate,
+        defaults: UserDefaults = .standard,
+        isCaptureRun: Bool = CaptureRun.isEnabled,
+        deliver: (UNNotificationRequest) async -> Bool
+    ) async -> Bool {
+        guard !isCaptureRun,
+              defaults.string(forKey: notifiedVersionDefaultsKey) != update.version else { return false }
         let content = UNMutableNotificationContent()
         content.title = "Ensembyte \(update.version) is available"
         content.body = "Open Settings › About to update and restart."
         content.userInfo = ["update": update.version]
         let request = UNNotificationRequest(identifier: "update-\(update.version)", content: content, trigger: nil)
+        guard await deliver(request) else { return false }
+        defaults.set(update.version, forKey: notifiedVersionDefaultsKey)
+        return true
+    }
+
+    /// One banner per version, the first time a background check finds it. Tapping it opens
+    /// Settings on About, where the update installs.
+    private func notifyOnce(about update: AvailableUpdate) {
+        guard !CaptureRun.isEnabled,
+              UserDefaults.standard.string(forKey: Keys.notifiedVersion) != update.version else { return }
         Task {
-            let center = UNUserNotificationCenter.current()
-            let settings = await center.notificationSettings()
-            if settings.authorizationStatus == .notDetermined {
-                _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+            await Self.deliverUpdateNotification(about: update) { request in
+                let center = UNUserNotificationCenter.current()
+                let settings = await center.notificationSettings()
+                if settings.authorizationStatus == .notDetermined {
+                    _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+                }
+                do {
+                    try await center.add(request)
+                    return true
+                } catch {
+                    return false
+                }
             }
-            try? await center.add(request)
         }
     }
 }

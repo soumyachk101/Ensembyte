@@ -45,10 +45,22 @@ struct EnsembyteApp: App {
                 }
             }
 
-        MenuBarExtra("Ensembyte session status", systemImage: "waveform", isInserted: menuBarStatusPreference) {
+        MenuBarExtra(isInserted: menuBarStatusPreference) {
             MenuBarSessionStatusPanel(model: WindowManager.shared.model)
+        } label: {
+            Label("Ensembyte session status", systemImage: "waveform")
+                .accessibilityLabel(menuBarAccessibilityLabel)
         }
         .menuBarExtraStyle(.window)
+    }
+
+    private var menuBarAccessibilityLabel: String {
+        let model = WindowManager.shared.model
+        guard model.isLibraryLoaded else { return MenuBarSessionStatus.accessibilityLabel(for: nil) }
+        let status = MenuBarSessionStatus(sessions: model.liveRuntimes.map {
+            (isActive: $0.isRunning, needsApproval: !$0.approvals.isEmpty)
+        })
+        return MenuBarSessionStatus.accessibilityLabel(for: status)
     }
 
     private var menuBarStatusPreference: Binding<Bool> {
@@ -92,10 +104,27 @@ struct MenuBarSessionStatus {
         activeSessions = active
         sessionsNeedingApproval = awaitingApproval
     }
+
+    nonisolated static func accessibilityLabel(for status: MenuBarSessionStatus?) -> String {
+        guard let status else { return "Ensembyte session status: Unavailable" }
+        switch status.state {
+        case .idle:
+            return "Ensembyte session status: Idle"
+        case .active:
+            return "Ensembyte session status: Active, \(status.activeSessions) active"
+        case .approvalNeeded:
+            return "Ensembyte session status: Approval needed, \(status.sessionsNeedingApproval) awaiting approval"
+        }
+    }
 }
 
-private struct MenuBarSessionStatusPanel: View {
+struct MenuBarSessionStatusPanel: View {
     let model: AppModel
+
+    static func openEnsembyte(hideSettings: () -> Void, showMain: () -> Void) {
+        hideSettings()
+        showMain()
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -110,13 +139,21 @@ private struct MenuBarSessionStatusPanel: View {
                         LabeledContent("Active sessions", value: status.activeSessions.formatted())
                         LabeledContent("Sessions awaiting approval", value: status.sessionsNeedingApproval.formatted())
                     }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel(MenuBarSessionStatus.accessibilityLabel(for: status))
                 } else {
                     Text("Session status unavailable").font(.headline)
+                        .accessibilityLabel(MenuBarSessionStatus.accessibilityLabel(for: nil))
                 }
             }
 
             Divider()
-            Button("Open Ensembyte") { WindowManager.shared.showMain() }
+            Button("Open Ensembyte") {
+                Self.openEnsembyte(
+                    hideSettings: { WindowManager.shared.hideSettings() },
+                    showMain: { WindowManager.shared.showMain() }
+                )
+            }
         }
         .padding(12)
         .frame(minWidth: 240)
