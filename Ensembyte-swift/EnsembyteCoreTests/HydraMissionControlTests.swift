@@ -12,6 +12,31 @@ import XCTest
 final class HydraMissionControlTests: XCTestCase {
     private let date = Date(timeIntervalSinceReferenceDate: 90)
 
+    func testMissionControlDefaultShortcutYieldsToAnExistingCustomBinding() throws {
+        let shortcuts = ShortcutStore.shared
+        let action = AppShortcut.openHydraMissionControl
+        let existing = AppShortcut.newThread
+        let savedAction = shortcuts.chord(for: action)
+        let savedExisting = shortcuts.chord(for: existing)
+        defer {
+            shortcuts.set(savedExisting, for: existing)
+            shortcuts.set(savedAction, for: action)
+        }
+
+        shortcuts.reset(action)
+        shortcuts.reset(existing)
+        let defaultChord = try XCTUnwrap(action.defaultChord)
+        XCTAssertEqual(defaultChord.keyCode, 16)
+        XCTAssertEqual(defaultChord.modifierFlags, [.command, .shift])
+        XCTAssertEqual(shortcuts.chord(for: action), defaultChord)
+        XCTAssertNotNil(shortcuts.refusal(for: defaultChord, replacing: existing))
+
+        // An override stored by an older version predates the new menu command.
+        shortcuts.set(defaultChord, for: existing)
+        XCTAssertEqual(shortcuts.chord(for: existing), defaultChord)
+        XCTAssertNil(shortcuts.chord(for: action))
+    }
+
     func testTerminalFailureBlocksTheLongestSupportedDependencyChain() throws {
         var goal = try makeGoal(taskCount: 32)
         let attempt = UUID()

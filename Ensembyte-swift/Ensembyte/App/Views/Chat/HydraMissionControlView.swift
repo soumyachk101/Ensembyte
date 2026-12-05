@@ -1,32 +1,44 @@
 /**
  * [INPUT]: Reads the live Hydra runtime, committed journals, and AppModel orphan recovery state.
- * [OUTPUT]: Presents a paged goal picker, task dependencies, evidence, and authorized goal actions.
+ * [OUTPUT]: Presents a paged goal picker, task dependencies, evidence, and authorized goal actions with optional initial keyboard focus.
  * [POS]: Routes live controls through the lead runtime and orphan controls through AppModel's scoped recovery actions.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import SwiftUI
 
 struct HydraMissionControlView: View {
+    private enum EntryControl: Hashable {
+        case leadPicker, refreshGoals
+    }
+
     @Environment(AppModel.self) private var model
+    @FocusState private var focusedControl: EntryControl?
     @State private var journalIDs: [UUID] = []
     @State private var selectedLeadID: UUID?
     @State private var page = 0
     @State private var refresh = 0
     @State private var isLoading = true
     @State private var failure: String?
+    private let focusesOnEntry: Bool
+
+    init(focusesOnEntry: Bool = false) {
+        self.focusesOnEntry = focusesOnEntry
+    }
 
     var body: some View {
         ChromeSection(title: "Hydra Mission Control") {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    if isLoading {
-                        ProgressView("Reading goal journals").controlSize(.small)
-                    } else if !journalIDs.isEmpty {
+                    if !journalIDs.isEmpty {
                         Picker("Lead chat", selection: $selectedLeadID) {
                             ForEach(HydraMissionControlSnapshot.page(journalIDs, index: page), id: \.self) { id in
                                 Text(model.thread(id)?.title ?? "Orphaned goal \(id.uuidString.prefix(8))").tag(Optional(id))
                             }
                         }
+                        .focused($focusedControl, equals: .leadPicker)
+                    }
+                    if isLoading {
+                        ProgressView("Reading goal journals").controlSize(.small)
                     }
                     Spacer()
                     Button { refresh += 1 } label: {
@@ -34,6 +46,7 @@ struct HydraMissionControlView: View {
                     }
                     .controlSize(.small)
                     .disabled(isLoading)
+                    .focused($focusedControl, equals: .refreshGoals)
                 }
                 if journalIDs.count > HydraMissionControlSnapshot.pageSize {
                     HStack {
@@ -57,6 +70,10 @@ struct HydraMissionControlView: View {
             .padding(12)
         }
         .task(id: refresh) { await loadInventory() }
+        .onChange(of: isLoading) { _, isLoading in
+            guard focusesOnEntry, !isLoading, refresh == 0 else { return }
+            focusedControl = failure == nil && !journalIDs.isEmpty ? .leadPicker : .refreshGoals
+        }
     }
 
     private func loadInventory() async {
@@ -367,7 +384,11 @@ private struct HydraMissionTaskView: View {
                 if let attempt = task.attempts.last {
                     attemptDetails(attempt)
                 }
-                if task.canRetry { Button("Retry task", action: retry).disabled(!canRetry) }
+                if task.canRetry {
+                    Button("Retry task", action: retry)
+                        .accessibilityLabel("Retry task \(row.id), \(task.delegation.task)")
+                        .disabled(!canRetry)
+                }
             }
             .font(.caption)
             .textSelection(.enabled)
@@ -403,6 +424,7 @@ private struct HydraMissionTaskView: View {
                     WindowManager.shared.hideSettings()
                     model.selectedThreadID = headID
                 }
+                .accessibilityLabel("Open head chat for task \(row.id), \(row.task.delegation.task)")
             }
         }
     }

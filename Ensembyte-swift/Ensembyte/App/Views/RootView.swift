@@ -535,7 +535,7 @@ struct RootView: View {
             VStack(alignment: .trailing, spacing: 8) {
                 Button("Done") { model.isHydraMissionControlPresented = false }
                     .keyboardShortcut(.cancelAction)
-                ScrollView { HydraMissionControlView() }
+                ScrollView { HydraMissionControlView(focusesOnEntry: true) }
             }
             .padding(18)
             .frame(minWidth: 510, idealWidth: 680, minHeight: 360, idealHeight: 540)

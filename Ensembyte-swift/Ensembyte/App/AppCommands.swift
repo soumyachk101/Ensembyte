@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the selected app workspace, keyboard shortcuts, and native menu commands.
- * [OUTPUT]: Exposes the application's file, thread, and explicit archive actions.
+ * [OUTPUT]: Exposes native file, thread, archive, and Mission Control commands.
  * [POS]: Builds the menu bar for the active application model.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -80,6 +80,7 @@ struct AppCommands: Commands {
                 WindowManager.shared.showMain()
                 model.isHydraMissionControlPresented = true
             }
+            .keyboardShortcut(shortcuts.keyboardShortcut(for: .openHydraMissionControl))
             Button("Toggle activity view") {
                 withAnimation(Chrome.panelSlide) { model.settings.sidebarActivityView.toggle() }
             }
