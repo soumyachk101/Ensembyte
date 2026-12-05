@@ -381,6 +381,7 @@ final class ProjectWindowRestorationTests: XCTestCase {
 
     func testSettingsAccessibilityLabelsAndZoomResetHiding() {
         XCTAssertEqual(SettingsAccessibility.backdropOpacityLabel, "Window opacity")
+        XCTAssertEqual(SettingsAccessibility.backdropOpacityResetLabel, "Reset window opacity")
         XCTAssertEqual(SettingsAccessibility.backdropOpacityValue(0.0), "0%")
         XCTAssertEqual(SettingsAccessibility.backdropOpacityValue(0.65), "65%")
         XCTAssertEqual(SettingsAccessibility.backdropOpacityValue(1.5), "100%")

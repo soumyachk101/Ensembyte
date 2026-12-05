@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses badge title, attention state, Reduce Motion, and window anchor coordinates.
+ * [OUTPUT]: Renders conversation badge pills and coordinates anchored popovers with focus restoration.
+ * [POS]: Hosts badge popovers such as artifact previews while preserving keyboard focus on dismiss.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 

@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses the current thread workspace and the shared terminal session store.
- * [OUTPUT]: Hosts the chat terminal and reconnects ended sessions within their current workspace.
- * [POS]: Resolves workspace authorization from AppModel when a terminal action is invoked.
+ * [INPUT]: Uses the current thread workspace, shared terminal session store, and Reduce Motion preferences.
+ * [OUTPUT]: Hosts the chat terminal, restores focus when hidden, and reconnects ended sessions within their workspace.
+ * [POS]: Resolves workspace authorization from AppModel and preserves responder focus across terminal open/hide.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -72,7 +72,11 @@ struct TerminalPanel: View {
                         focusRestorer.captureIfNeeded(from: NSApp.keyWindow, excluding: selected.view)
                     }
                     .onDisappear {
-                        focusRestorer.restoreIfNeeded(in: selected.view.window ?? NSApp.keyWindow, terminalView: selected.view)
+                        focusRestorer.restoreIfNeeded(
+                            in: selected.view.window ?? NSApp.keyWindow,
+                            terminalView: selected.view,
+                            isTerminalVisible: runtime.isTerminalVisible
+                        )
                     }
             } else {
                 // Every tab closed leaves the drawer open with nothing in it; the way
@@ -123,6 +127,13 @@ struct TerminalPanel: View {
             if let currentDirectory {
                 terminals.ensureTerminal(threadID: runtime.threadID, directory: currentDirectory)
             }
+        }
+        .onDisappear {
+            focusRestorer.restoreIfNeeded(
+                in: NSApp.keyWindow,
+                terminalView: nil,
+                isTerminalVisible: runtime.isTerminalVisible
+            )
         }
     }
 
@@ -366,11 +377,13 @@ final class TerminalFocusRestorer {
     func captureIfNeeded(from window: NSWindow?, excluding terminalView: NSView?) {
         guard let window, let candidate = Self.focusTarget(from: window.firstResponder) else { return }
         if let terminalView, candidate === terminalView || candidate.isDescendant(of: terminalView) { return }
+        if let existing = restoredTarget, existing.window === window, !existing.isHiddenOrHasHiddenAncestor { return }
         self.window = window
         restoredTarget = candidate
     }
 
-    func restoreIfNeeded(in window: NSWindow?, terminalView: NSView?) {
+    func restoreIfNeeded(in window: NSWindow?, terminalView: NSView?, isTerminalVisible: Bool = false) {
+        guard !isTerminalVisible else { return }
         let targetWindow = window ?? self.window
         let saved = restoredTarget
         self.window = nil

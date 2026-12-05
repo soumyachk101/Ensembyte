@@ -2,7 +2,7 @@
 > L2 | Parent: ../../../AGENTS.md
 
 - AppCommands.swift connects native menu commands to the active workspace and opens Mission Control through its configurable shortcut.
-- AppDelegate.swift routes macOS lifecycle events and notification destinations and starts isolated Debug fixtures before interactive services.
+- AppDelegate.swift routes macOS lifecycle events, wake continuation reconciliation, and notification destinations, and starts isolated Debug fixtures before interactive services.
 - AppModel.swift owns library, search scope, and workspace-scoped project thread restoration, releases idle runtimes, reconciles startup journals, and delivers fixed-copy thread notifications.
 - AppModel+Hydra.swift prepares head worktrees, records landing intent, authorizes and revalidates Mission Control worktree reveals, and protects recovery-owned copies.
 - AppModel+HydraMerge.swift gates candidate publication and checks interrupted requests through the forge.
@@ -10,7 +10,7 @@
 - AppSettings.swift stores app preferences, bounded LRU per-project thread selections, and project-scoped verification approvals.
 - ApplicationRestartBenchmarkFixture.swift seeds and then validates an interrupted conversation, provider identity, approval, and editor draft through local startup in an isolated child.
 - AppUpdater.swift verifies and stages release artifacts before sending them to the installer.
-- EnsembyteApp.swift selects the interactive scene or isolated XCTest host and shows opt-in aggregate status in the menu bar.
+- EnsembyteApp.swift selects the interactive scene or isolated XCTest host and exposes accessible aggregate session status in the menu bar.
 - DisplayedBenchmarkProviderLoad.swift feeds synthetic Codex subprocess deltas into the isolated displayed timeline while it scrolls.
 - GitHubConnection.swift coordinates GitHub credentials and connection state.
 - HydraCookbook+Resolve.swift resolves recipes against installed providers and model catalogs.
@@ -19,7 +19,7 @@
 - LegacyMigration.swift copies settings and history from the earlier app name once.
 - PersistenceRestartBenchmark.swift measures a fresh Debug child reopening a marked synthetic library and transcript.
 - Storage+Attachments.swift adds imported attachments to the SwiftUI composer binding.
-- UpdateChecker.swift discovers available stable release artifacts.
+- UpdateChecker.swift discovers available stable release artifacts and delivers one update notification per version outside capture runs.
 - Browser/ owns the in-app browser state and presentation.
 - Captures/ supplies app capture modes and fixtures.
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
@@ -27,11 +27,11 @@
 - Views/Chat/HydraMissionControlView.swift routes live and orphan goal controls, moves keyboard and VoiceOver focus to selected dependency headers, respects Reduce Motion, and revalidates worktree reveals through AppModel immediately before opening Finder.
 - Views/Chat/HydraMissionControlSnapshot.swift indexes checkpoint dependencies, derives task state summaries, scopes task selection and keyboard traversal, validates ownership-bound worktree reveal paths, and matches orphan recovery checkpoints.
 - Views/Chat/ArtifactFilePreview.swift checks the owning thread's workspace and renders bounded text, raster images, and keyboard/VoiceOver-navigable PDF pages from authorized bytes.
-- Views/Diff/DiffInspector.swift presents thread changes with path-specific review controls, inline comments, and Reduce Motion.
-- Views/ presents workspace features, accessible settings controls, and their actions.
+- Views/Diff/DiffInspector.swift presents thread changes with path-specific unified and split review controls, inline comments, and Reduce Motion.
+- Views/ presents workspace features, IDE file/change accessibility, composer motion/keyboard focus, accessible settings controls, and their actions.
 - Views/Terminal/TerminalStore.swift owns shared in-memory shells and binds reconnect to the ended session and workspace.
-- Views/Terminal/TerminalPanel.swift hosts the shared terminal in chat and resolves the current directory for shell actions.
-- Views/Palette/CommandPalette.swift pages workspace matches, routes commands by stable identity, binds creation to the displayed project and path, revalidates command identity and scope, and opens conversation search.
+- Views/Terminal/TerminalPanel.swift hosts the shared terminal in chat, restores keyboard focus when hidden, and resolves the current directory for shell actions.
+- Views/Palette/CommandPalette.swift pages workspace matches, routes commands by stable identity, binds creation to the displayed project and path, revalidates command identity and scope, restores keyboard focus, and opens conversation search.
 - Views/Palette/ConversationSearchView.swift filters and pages redacted conversation and artifact excerpts with Page Up/Down keyboard navigation, accessibility metadata, rechecked library scope, and shared Escape dismissal.
 - Window/ coordinates native windows and window-owned state.
 - Views/Chat/TimelineBlockPositions.swift resolves scroll anchors against the displayed block snapshot and preserves repeated-ID ordering.

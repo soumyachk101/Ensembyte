@@ -13,6 +13,7 @@ import Foundation
 /// survive the pane toggling; the pane only writes a file when it is saved.
 struct IDESectionView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Tab: Hashable {
         case files
@@ -191,14 +192,14 @@ struct IDESectionView: View {
         .frame(height: Chrome.capsuleContentHeight)
         .chromeGlassCapsule()
         .background { NoWindowDragArea() }
-        .animation(Chrome.hover, value: tab)
+        .animation(reduceMotion ? nil : Chrome.hover, value: tab)
     }
 
     private func segment(_ title: String, for target: Tab) -> some View {
         let isSelected = tab == target
         return Button {
             guard tab != target else { return }
-            withAnimation(Chrome.hover) { tab = target }
+            withAnimation(reduceMotion ? nil : Chrome.hover) { tab = target }
         } label: {
             Text(verbatim: title)
                 .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
@@ -522,6 +523,17 @@ private struct FileTreeColumn: View {
         }
     }
 
+    private func toggleDirectory(_ node: IDEFileNode) {
+        if expanded.contains(node.id) {
+            expanded.remove(node.id)
+        } else {
+            expanded.insert(node.id)
+            if loadedChildren[node.id] == nil {
+                loadedChildren[node.id] = IDEFileTree.children(of: node.id, workspace: directory) ?? []
+            }
+        }
+    }
+
     private func directoryRow(_ node: IDEFileNode, depth: Int) -> some View {
         let isOpen = expanded.contains(node.id)
         let canExpand = depth < Self.maxDepth
@@ -547,16 +559,16 @@ private struct FileTreeColumn: View {
             guard canExpand else { return }
             // Selecting a directory expands it rather than loading it; the
             // children are listed only the first time it opens.
-            if isOpen {
-                expanded.remove(node.id)
-            } else {
-                expanded.insert(node.id)
-                if loadedChildren[node.id] == nil {
-                    loadedChildren[node.id] = IDEFileTree.children(of: node.id, workspace: directory) ?? []
-                }
-            }
+            toggleDirectory(node)
         }
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(node.name)
+        .accessibilityValue(canExpand ? IDEAccessibility.directoryValue(isExpanded: isOpen) : "")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            guard canExpand else { return }
+            toggleDirectory(node)
+        }
     }
 
     private func fileRow(_ node: IDEFileNode, depth: Int) -> some View {
@@ -591,8 +603,13 @@ private struct FileTreeColumn: View {
             // the parent's `onChange` of the selection is where the open lands.
             selectedFile = node.id
         }
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(node.name)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityValue(IDEAccessibility.fileValue(isDirty: isDirty))
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction {
+            selectedFile = node.id
+        }
     }
 }
 
