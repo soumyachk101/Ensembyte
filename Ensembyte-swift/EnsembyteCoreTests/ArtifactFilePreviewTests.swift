@@ -187,6 +187,15 @@ final class ArtifactFilePreviewTests: XCTestCase {
         XCTAssertEqual(preview.height, 2)
     }
 
+    func testPDFPageNavigationRespectsBoundsAndDisabledStates() {
+        XCTAssertNil(ArtifactPDFNavigation.nextPage(from: 1, pageCount: 3, delta: -1))
+        XCTAssertEqual(ArtifactPDFNavigation.nextPage(from: 1, pageCount: 3, delta: 1), 2)
+        XCTAssertEqual(ArtifactPDFNavigation.nextPage(from: 3, pageCount: 3, delta: -1), 2)
+        XCTAssertNil(ArtifactPDFNavigation.nextPage(from: 3, pageCount: 3, delta: 1))
+        XCTAssertNil(ArtifactPDFNavigation.nextPage(from: 1, pageCount: 1, delta: 1))
+        XCTAssertNil(ArtifactPDFNavigation.nextPage(from: 1, pageCount: 0, delta: 1))
+    }
+
     private func assertReadFails(
         _ request: ArtifactPreviewLoader.Request, with failure: WorkspaceFileAccess.Failure,
         file: StaticString = #filePath, line: UInt = #line
