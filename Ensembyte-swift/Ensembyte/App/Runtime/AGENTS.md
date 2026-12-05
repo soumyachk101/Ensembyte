@@ -1,7 +1,7 @@
 # Runtime/
 > L2 | Parent: ../../../../AGENTS.md
 
-- AutoContinue.swift schedules account-bound waits, verifies claims, and reconciles interrupted continuations.
+- AutoContinue.swift schedules account-bound waits, verifies claims, and keeps detailed usage-limit notices in the transcript.
 - HydraRuntimeGraph.swift binds heads to scheduler attempts and serializes versioned goal transitions before side effects. Orphan actions load the displayed revision under the ownership lock.
 - LimitHandoff.swift creates unsent drafts from approved text and source Git metadata.
 - RuntimeConversation.swift binds live approvals to a provider generation and turn and tracks saved approval evidence, continuation delivery, stream batching and transcript positions.
