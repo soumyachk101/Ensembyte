@@ -70,6 +70,12 @@ final class HydraPublicationLaunchGate: Sendable {
 }
 
 enum Shell {
+    private final class OwnershipSlot: Sendable {
+        private let state = Mutex<StdioProcess.OwnershipRecord?>(nil)
+        func set(_ record: StdioProcess.OwnershipRecord?) { state.withLock { $0 = record } }
+        func get() -> StdioProcess.OwnershipRecord? { state.withLock { $0 } }
+    }
+
     /// Runs a process to completion off the main actor and collects its output. With an
     /// `outputLimit`, only that many bytes of each stream's tail are kept (a command a model
     /// runs can print without end for the whole timeout; the app's own commands keep it all).
@@ -104,7 +110,7 @@ enum Shell {
         stderr.fileHandleForReading.readabilityHandler = collector.reader(for: .stderr)
 
         let cancelled = Mutex(false)
-        let ownership = Mutex<StdioProcess.OwnershipRecord?>(nil)
+        let ownership = OwnershipSlot()
         var deadline: Task<Void, Never>?
         defer {
             deadline?.cancel()
@@ -116,7 +122,7 @@ enum Shell {
             return try await withCheckedThrowingContinuation { continuation in
                 let once = OnceContinuation(continuation)
                 process.terminationHandler = { process in
-                    ownership.withLock { $0 }?.markRootExited()
+                    ownership.get()?.markRootExited()
                     once.resume(returning: process.terminationStatus)
                 }
                 do {
@@ -124,7 +130,7 @@ enum Shell {
                         if isCancelled { throw CancellationError() }
                         try beforeLaunch()
                         let record = StdioProcess.prepareLaunchedProcess()
-                        ownership.withLock { $0 = record }
+                        ownership.set(record)
                         do {
                             if let launchGate {
                                 try launchGate.launch(processID: process.processIdentifier) { try process.run() }
@@ -132,17 +138,17 @@ enum Shell {
                                 try process.run()
                             }
                         } catch {
-                            ownership.withLock { $0 = nil }
+                            ownership.set(nil)
                             record.abandonBeforeLaunch()
                             throw error
                         }
                         record.bindLaunchIdentity(StdioProcess.identity(process.processIdentifier))
                         didLaunch()
                     }
-                    deadline = Task {
+                    deadline = Task { [ownership] in
                         do { try await Task.sleep(for: .seconds(timeout)) }
                         catch { return }
-                        terminate(ownership.withLock { $0 })
+                        terminate(ownership.get())
                     }
                 } catch {
                     once.resume(throwing: error)
@@ -158,7 +164,7 @@ enum Shell {
         } onCancel: {
             cancelled.withLock { isCancelled in
                 isCancelled = true
-                terminate(ownership.withLock { $0 })
+                terminate(ownership.get())
             }
         }
         deadline?.cancel()
