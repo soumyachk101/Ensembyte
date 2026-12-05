@@ -3,21 +3,21 @@
 
 The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte app host. The synchronized EnsembyteCoreTests group registers Swift files with the test target.
 - AccountSessionOwnershipTests.swift checks account selection during session reuse and reset waits, new session ownership, retired startup completion, and account-bound Codex history recovery with local provider fixtures.
-- ArtifactFilePreviewTests.swift verifies workspace boundaries, same-thread attachment evidence, file limits, keyboard PDF page navigation clamping, and PDF page rendering from authorized data.
+- ArtifactFilePreviewTests.swift verifies workspace boundaries, same-thread attachment evidence, file limits, keyboard/VoiceOver PDF page navigation and labels, popover focus restoration, and PDF page rendering from authorized data.
 - BoundProviderSessionTests.swift covers legacy account bindings, exact resume, and unavailable account behavior with synthetic providers.
 - CodexApprovalOwnershipTests.swift checks that Codex requests and responses stay bound to the active upstream thread and turn.
 - CommitCreditTests.swift tests co-author hook composition and commit behavior in temporary Git repositories.
 - ContinuationCheckpointTests.swift checks checkpoint compatibility, claims, cancellation, and restart decisions.
 - ContinuationDiskClaimTests.swift verifies disk claims, stale-write rejection, and recovery of prior turn revisions.
 - ContinuationHandoffRecoveryTests.swift verifies durable approval, safe draft content, and restart decisions.
-- DiffInspectorAccessibilityTests.swift verifies path-specific review controls and Reduce Motion policy.
-- MenuBarSessionStatusTests.swift verifies opt-in persistence and aggregate activity and approval counts.
+- DiffInspectorAccessibilityTests.swift verifies path-specific and split-diff review controls, Reduce Motion policy, terminal focus restoration, and IDE accessibility labels.
+- MenuBarSessionStatusTests.swift verifies opt-in persistence, VoiceOver status labels, Open Ensembyte settings dismissal, and aggregate activity and approval counts.
 - GitHubBotTokenCacheTests.swift tests installation ID isolation, token replacement, removal, and refresh windows.
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
 - GitHubCredentialPolicyTests.swift tests source and bundle packaging policy, credential helper selection, expiry, and redaction.
 - GitSafetyTests.swift checks leased pushes, including remote launch authorization, exact checkout and landing identity, and forge request and merge identity with local fixtures.
 - TimelineBlockCacheTests.swift verifies warm grouping, outline reuse, minimap Canvas memory and geometry, hidden host admission, and observable transcript release after eligible idle eviction.
-- NativeNotificationPrivacyTests.swift verifies fixed banner copy, sound, and UUID-only thread routing across notification events.
+- NativeNotificationPrivacyTests.swift verifies fixed banner copy, sound, UUID-only thread routing across notification events, and capture-safe update notification persistence.
 - IDECodeAnalysisTests.swift checks incremental lexer equivalence, outline extraction, exact UTF-16 ranges, and the large-file fallback.
 - IDEEditorSyntaxTests.swift checks revision-bound navigation and temporary syntax attributes against a native text view.
 - IDEConflictOverwriteTests.swift checks byte-for-byte backups, review revisions, and editor state after an approved overwrite.
@@ -29,7 +29,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - LanguageServerSessionTests.swift verifies LSP admission, UTF-16 synchronization, cancellation, and scoped previews with a synthetic transport.
 - IDEWorkspaceTabsTests.swift verifies workspace-specific tab restoration and draft preservation after closing a tab.
 - IDEWorkspaceNavigationTests.swift verifies split and draft recovery, keyboard selection, and bounded scoped file search.
-- ProjectWindowRestorationTests.swift verifies bounded per-project last-thread persistence, LRU eviction, project deletion cleanup, and workspace-authorized thread restoration on navigation and launch.
+- ProjectWindowRestorationTests.swift verifies bounded per-project last-thread persistence, LRU eviction, project deletion cleanup, read-only candidate evaluation, wake reconciliation, settings dismissal on deferred notification routing, and workspace-authorized thread restoration on navigation, neighbor fallback, and launch.
 - TerminalLifecycleTests.swift verifies reconnect ownership, workspace replacement, and scrollback limits with a recording launcher.
 - Issue66Tests.swift tests draft recovery, workspace scope, rename and encoding handling, and native editor undo and redo around a concurrent disk edit.
 - HydraCandidateVerificationTests.swift verifies exact detached checkouts, evidence identity, validation failures, launch revocation, and timeout with local Git.

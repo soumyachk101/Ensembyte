@@ -125,5 +125,34 @@ final class DiffInspectorAccessibilityTests: XCTestCase {
         terminal.removeFromSuperview()
         restorer.restoreIfNeeded(in: window, terminalView: terminal)
         XCTAssertTrue(window.firstResponder === composer)
+
+        // Switching terminal tabs keeps the panel visible: do not steal focus back to composer.
+        root.addSubview(terminal)
+        XCTAssertTrue(window.makeFirstResponder(composer))
+        restorer.captureIfNeeded(from: window, excluding: terminal)
+        XCTAssertTrue(window.makeFirstResponder(terminal))
+        restorer.restoreIfNeeded(in: window, terminalView: terminal, isTerminalVisible: true)
+        XCTAssertTrue(window.firstResponder === terminal)
+        restorer.restoreIfNeeded(in: window, terminalView: terminal, isTerminalVisible: false)
+        XCTAssertTrue(window.firstResponder === composer)
+    }
+
+    func testIDEAccessibilityValuesAndLabels() {
+        XCTAssertEqual(IDEAccessibility.directoryValue(isExpanded: true), "Expanded")
+        XCTAssertEqual(IDEAccessibility.directoryValue(isExpanded: false), "Collapsed")
+        XCTAssertEqual(IDEAccessibility.fileValue(isDirty: true), "Unsaved changes")
+        XCTAssertEqual(IDEAccessibility.fileValue(isDirty: false), "")
+        XCTAssertEqual(
+            IDEAccessibility.diffLineLabel(DiffLine(id: 1, kind: .addition, text: "let a = 1", oldNumber: nil, newNumber: 1)),
+            "Added: let a = 1"
+        )
+        XCTAssertEqual(
+            IDEAccessibility.diffLineLabel(DiffLine(id: 2, kind: .deletion, text: "let a = 0", oldNumber: 1, newNumber: nil)),
+            "Removed: let a = 0"
+        )
+        XCTAssertEqual(
+            IDEAccessibility.diffLineLabel(DiffLine(id: 3, kind: .context, text: "", oldNumber: 2, newNumber: 2)),
+            "blank"
+        )
     }
 }

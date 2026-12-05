@@ -1123,6 +1123,7 @@ struct DiffLinesSplitView: View, Equatable {
         } else {
             Color.secondary.opacity(0.04)
                 .frame(minHeight: 18)
+                .accessibilityHidden(true)
         }
     }
 
