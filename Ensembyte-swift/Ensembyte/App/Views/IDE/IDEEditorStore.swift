@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses authorized IDE file reads, revision-checked writes, and workspace-scoped recovery.
- * [OUTPUT]: Tracks scoped editor buffers and exports legacy drafts without adopting their paths.
+ * [OUTPUT]: Tracks workspace splits, pane selections, editor buffers, and legacy draft export.
  * [POS]: The application coordinator for IDE editor buffer state.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -14,6 +14,68 @@ import Observation
 @MainActor
 @Observable
 final class IDEEditorStore {
+    enum Pane: String, Codable, Sendable {
+        case primary, secondary
+
+        var other: Self { self == .primary ? .secondary : .primary }
+    }
+
+    struct WorkspaceTabs: Codable, Sendable {
+        var paths: [String] = []
+        var primarySelection: String?
+        var secondarySelection: String?
+        var isSplit = false
+        var activePane: Pane = .primary
+
+        var selected: String? { selection(in: activePane) }
+
+        func selection(in pane: Pane) -> String? {
+            pane == .primary ? primarySelection : secondarySelection
+        }
+
+        mutating func select(_ path: String?, in pane: Pane) {
+            switch pane {
+            case .primary: primarySelection = path
+            case .secondary: secondarySelection = path
+            }
+        }
+
+        func nextSelection(_ direction: Int, in pane: Pane) -> String? {
+            let occupied = selection(in: pane.other)
+            let candidates = paths.filter { $0 != occupied }
+            guard !candidates.isEmpty else { return nil }
+            guard let current = selection(in: pane).flatMap(candidates.firstIndex(of:)) else {
+                return direction < 0 ? candidates.last : candidates.first
+            }
+            return candidates[(current + direction.signum() + candidates.count) % candidates.count]
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case paths, primarySelection = "selected", secondarySelection, isSplit, activePane
+        }
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            paths = try values.decode([String].self, forKey: .paths)
+            primarySelection = try values.decodeIfPresent(String.self, forKey: .primarySelection)
+            secondarySelection = try values.decodeIfPresent(String.self, forKey: .secondarySelection)
+            isSplit = try values.decodeIfPresent(Bool.self, forKey: .isSplit) ?? false
+            activePane = try values.decodeIfPresent(Pane.self, forKey: .activePane) ?? .primary
+            var found: Set<String> = []
+            paths = paths.filter { found.insert($0).inserted }
+            if let primarySelection, !found.contains(primarySelection) { self.primarySelection = nil }
+            if let secondarySelection, !found.contains(secondarySelection) || secondarySelection == primarySelection {
+                self.secondarySelection = nil
+            }
+            if !isSplit {
+                select(nil, in: activePane.other)
+                if selected == nil { select(paths.last, in: activePane) }
+            }
+        }
+    }
+
     enum DiskAvailability: Equatable {
         case available, missing, unavailable
     }
@@ -42,13 +104,13 @@ final class IDEEditorStore {
         /// Dirty means the user typed, or the buffer's text has diverged from
         /// the disk state it was last saved against.
         var isDirty: Bool {
-            hasDiskChange || diskSnapshot != savedSnapshot || text != editedText
+            hasDiskChange || diskSnapshot != savedSnapshot || !text.utf8.elementsEqual(editedText.utf8)
         }
     }
 
     @ObservationIgnored let stateDirectory: URL?
     @ObservationIgnored private var conflictWrites: Set<String> = []
-    @ObservationIgnored var recoveryLoaded = false
+    var recoveryLoaded = false
     @ObservationIgnored var recoveryBlocked = false
     @ObservationIgnored var recoveryNeedsWrite = false
     @ObservationIgnored var recoveryLoadTask: Task<Void, Never>?
@@ -60,6 +122,7 @@ final class IDEEditorStore {
 
     var openFiles: [OpenFile] = []
     var selectedPath: String?
+    var workspaceTabs: [String: WorkspaceTabs] = [:]
     var recoveryError: String?
 
     func isDirty(_ path: String, workspace: String) -> Bool {
@@ -92,6 +155,64 @@ final class IDEEditorStore {
         URL(fileURLWithPath: workspace).standardizedFileURL.path
     }
 
+    func tabs(in workspace: String) -> WorkspaceTabs {
+        workspaceTabs[Self.workspaceScope(workspace)] ?? WorkspaceTabs()
+    }
+
+    func selectRelativeTab(_ direction: Int, workspace: String) {
+        let scope = Self.workspaceScope(workspace)
+        guard var tabs = workspaceTabs[scope], direction != 0,
+              let next = tabs.nextSelection(direction, in: tabs.activePane), next != tabs.selected else { return }
+        tabs.select(next, in: tabs.activePane)
+        setTabs(tabs, workspace: scope)
+    }
+
+    func setSplit(_ enabled: Bool, workspace: String) {
+        let scope = Self.workspaceScope(workspace)
+        var tabs = workspaceTabs[scope] ?? WorkspaceTabs()
+        guard tabs.isSplit != enabled else { return }
+        tabs.isSplit = enabled
+        if enabled, let selected = tabs.selected, let index = tabs.paths.firstIndex(of: selected), tabs.paths.count > 1 {
+            tabs.select(tabs.paths[(index + 1) % tabs.paths.count], in: tabs.activePane.other)
+        } else if !enabled {
+            if tabs.selected == nil, tabs.selection(in: tabs.activePane.other) != nil {
+                tabs.activePane = tabs.activePane.other
+            }
+            tabs.select(nil, in: tabs.activePane.other)
+        }
+        setTabs(tabs, workspace: scope)
+    }
+
+    func activatePane(_ pane: Pane, workspace: String) {
+        let scope = Self.workspaceScope(workspace)
+        guard var tabs = workspaceTabs[scope], tabs.isSplit, tabs.activePane != pane else { return }
+        tabs.activePane = pane
+        setTabs(tabs, workspace: scope)
+    }
+
+    private func setTabs(_ tabs: WorkspaceTabs, workspace scope: String) {
+        workspaceTabs[scope] = tabs.paths.isEmpty && !tabs.isSplit ? nil : tabs
+        selectedPath = tabs.selected
+        persistState()
+    }
+
+    func closeTab(_ path: String, workspace: String) {
+        let scope = Self.workspaceScope(workspace)
+        guard var tabs = workspaceTabs[scope], let index = tabs.paths.firstIndex(of: path) else { return }
+        tabs.paths.remove(at: index)
+        for pane in [Pane.primary, .secondary] where tabs.selection(in: pane) == path {
+            let occupied = tabs.selection(in: pane.other)
+            let replacement = tabs.paths.dropFirst(index).first { $0 != occupied }
+                ?? tabs.paths.prefix(index).last { $0 != occupied }
+            tabs.select(replacement, in: pane)
+        }
+        if let buffer = bufferIndex(for: path, workspace: scope),
+           !openFiles[buffer].isDirty, !conflictWrites.contains(path) {
+            openFiles.remove(at: buffer)
+        }
+        setTabs(tabs, workspace: scope)
+    }
+
     func recoverableDrafts(workspace: String) -> [OpenFile] {
         let scope = Self.workspaceScope(workspace)
         return openFiles.filter { $0.workspace == scope && $0.isDirty }.sorted { $0.path < $1.path }
@@ -108,25 +229,43 @@ final class IDEEditorStore {
 
     func updateText(_ text: String, at path: String, workspace: String) {
         guard let index = bufferIndex(for: path, workspace: workspace),
-              openFiles[index].text != text else { return }
+              !openFiles[index].text.utf8.elementsEqual(text.utf8) else { return }
         openFiles[index].text = text
         persistState()
     }
 
     /// Loads `path` into a buffer and selects it. An already open file just
     /// re-selects; a file that cannot be read (binary or not text) is not opened.
-    func open(_ path: String, workspace: String) async {
+    func open(_ path: String, workspace: String, isCurrent: @MainActor () -> Bool = { true }) async {
         await loadState()
-        guard !Task.isCancelled else { return }
-        if bufferIndex(for: path, workspace: workspace) != nil {
-            select(path)
-            return
+        guard await loadBuffer(path, workspace: workspace, isCurrent: isCurrent), !Task.isCancelled, isCurrent() else { return }
+        let scope = Self.workspaceScope(workspace)
+        var tabs = workspaceTabs[scope] ?? WorkspaceTabs()
+        if !tabs.paths.contains(path) { tabs.paths.append(path) }
+        if tabs.isSplit, tabs.selection(in: tabs.activePane.other) == path {
+            tabs.activePane = tabs.activePane.other
+        } else {
+            tabs.select(path, in: tabs.activePane)
         }
-        guard let opened = await IDEFileIO.loadTextFile(path, workspace: workspace), !Task.isCancelled else { return }
+        setTabs(tabs, workspace: scope)
+    }
+
+    func loadTabContents(_ path: String, workspace: String) async {
+        guard tabs(in: workspace).paths.contains(path) else { return }
+        _ = await loadBuffer(path, workspace: workspace, requiresOpenTab: true)
+    }
+
+    private func loadBuffer(
+        _ path: String, workspace: String, requiresOpenTab: Bool = false, isCurrent: @MainActor () -> Bool = { true }
+    ) async -> Bool {
+        guard !Task.isCancelled, isCurrent() else { return false }
         if bufferIndex(for: path, workspace: workspace) != nil {
-            select(path)
-            return
+            return displayedFile(at: path, workspace: workspace) != nil
         }
+        guard let opened = await IDEFileIO.loadTextFile(path, workspace: workspace),
+              !Task.isCancelled, isCurrent() else { return false }
+        if requiresOpenTab, !tabs(in: workspace).paths.contains(path) { return false }
+        if bufferIndex(for: path, workspace: workspace) != nil { return true }
         let text = opened.text
         let snapshot = opened.snapshot
         openFiles.append(OpenFile(
@@ -137,19 +276,11 @@ final class IDEEditorStore {
             diskSnapshot: snapshot,
             editedText: text
         ))
-        selectedPath = path
-        persistState()
+        return true
     }
 
     func belongsToWorkspace(_ path: String, workspace: String) -> Bool {
         (try? WorkspaceFileAccess(root: workspace).authorize(path, operation: .read)) != nil
-    }
-
-    /// The view's selection, without touching any buffer.
-    func select(_ path: String?) {
-        guard selectedPath != path else { return }
-        selectedPath = path
-        persistState()
     }
 
     /// Writes the buffer's text to disk. Returns nil on success, or a short
@@ -195,7 +326,7 @@ final class IDEEditorStore {
     }
 
     private func recordSave(_ text: String, disk: IDEFileIO.OpenedFile?, index: Int) {
-        let matchesWrittenText = disk?.text == text
+        let matchesWrittenText = disk?.text.utf8.elementsEqual(text.utf8) == true
         openFiles[index].editedText = text
         openFiles[index].savedSnapshot = matchesWrittenText ? disk?.snapshot : nil
         openFiles[index].diskSnapshot = disk?.snapshot
@@ -230,8 +361,8 @@ final class IDEEditorStore {
 
     private func reviewedBufferIndex(_ review: IDEFileIO.ConflictReview) throws -> Int {
         guard let index = bufferIndex(for: review.path, workspace: review.workspace),
-              openFiles[index].text == review.draft,
-              openFiles[index].editedText == review.base else {
+              openFiles[index].text.utf8.elementsEqual(review.draft.utf8),
+              openFiles[index].editedText.utf8.elementsEqual(review.base.utf8) else {
             throw WorkspaceFileAccess.Failure.changed
         }
         return index
