@@ -109,6 +109,8 @@ struct RuntimeStreamBuffer {
     private var proseBytes: [String: Int] = [:]
     private(set) var peakProseBytes = 0
 
+    var isEmpty: Bool { deltas.isEmpty }
+
     mutating func append(id: String, kind: Kind, text: String, existingBytes: @autoclosure () -> Int) {
         let fragment = kind == .toolOutput ? text : TextCleanup.withoutEmDashes(text)
         deltas[id, default: Delta(kind: kind, text: "")].text += fragment
@@ -118,7 +120,10 @@ struct RuntimeStreamBuffer {
         peakProseBytes = max(peakProseBytes, total)
     }
 
-    mutating func forgetRow(_ id: String) { proseBytes[id] = nil }
+    mutating func forgetRow(_ id: String) {
+        deltas[id] = nil
+        proseBytes[id] = nil
+    }
 
     mutating func drain() -> [String: Delta] {
         defer {

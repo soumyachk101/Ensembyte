@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Reads preferences from UserDefaults through the CaptureRun suite when active.
- * [OUTPUT]: Provides observable preferences and project-scoped Hydra verification approvals.
+ * [OUTPUT]: Provides observable preferences, recent project chat selections, and project-scoped Hydra verification approvals.
  * [POS]: Stores app-wide preferences for settings views and runtime consumers.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -174,6 +174,7 @@ final class AppSettings {
         static let modelPreferences = "modelPreferences"
         static let recentDownloadsPicker = "recentDownloadsPicker"
         static let lastProjectID = "lastProjectID"
+        static let projectThreadSelections = "projectThreadSelections"
         static let projectsEnabled = "projectsEnabled"
         static let projectActivationOverrides = "projectActivationOverrides"
         static let deepseekAPIKey = "deepseekAPIKey"
@@ -374,6 +375,36 @@ final class AppSettings {
                 defaults.removeObject(forKey: Key.lastProjectID)
             }
         }
+    }
+
+    private struct ProjectThreadSelection: Codable, Equatable {
+        let projectID: UUID
+        let threadID: UUID
+    }
+
+    private static let projectThreadSelectionLimit = 128
+    private static let projectThreadSelectionBytes = 32 * 1_024
+    @ObservationIgnored private var projectThreadSelections: [ProjectThreadSelection] = []
+
+    func lastThreadID(in projectID: UUID) -> UUID? {
+        projectThreadSelections.first { $0.projectID == projectID }?.threadID
+    }
+
+    func rememberProjectThread(_ threadID: UUID, in projectID: UUID) {
+        let selection = ProjectThreadSelection(projectID: projectID, threadID: threadID)
+        guard projectThreadSelections.first != selection else { return }
+        projectThreadSelections.removeAll { $0.projectID == projectID }
+        projectThreadSelections.insert(selection, at: 0)
+        if projectThreadSelections.count > Self.projectThreadSelectionLimit {
+            projectThreadSelections.removeLast()
+        }
+        store(projectThreadSelections, forKey: Key.projectThreadSelections)
+    }
+
+    func forgetProjectThread(in projectID: UUID) {
+        guard lastThreadID(in: projectID) != nil else { return }
+        projectThreadSelections.removeAll { $0.projectID == projectID }
+        store(projectThreadSelections, forKey: Key.projectThreadSelections)
     }
 
     /// Whether projects are active app-wide. This is the default every project follows:
@@ -902,6 +933,15 @@ final class AppSettings {
             lastProjectID = UUID(uuidString: stored)
         } else {
             lastProjectID = nil
+        }
+        if let data = defaults.data(forKey: Key.projectThreadSelections),
+           data.count <= Self.projectThreadSelectionBytes,
+           let selections = try? JSONDecoder().decode([ProjectThreadSelection].self, from: data) {
+            var seenProjects: Set<UUID> = []
+            projectThreadSelections = Array(
+                selections.filter { seenProjects.insert($0.projectID).inserted }
+                    .prefix(Self.projectThreadSelectionLimit)
+            )
         }
         projectsEnabled = defaults.object(forKey: Key.projectsEnabled) as? Bool ?? true
         projectActivationOverrides = Self.load([String: Bool].self, forKey: Key.projectActivationOverrides, defaults: defaults) ?? [:]

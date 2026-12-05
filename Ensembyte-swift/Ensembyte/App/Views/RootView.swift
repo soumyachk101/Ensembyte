@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses the app library state, selected workspace, runtime eviction revision, recovery actions, and active Debug fixture.
- * [OUTPUT]: Presents the workspace, Mission Control, recovery status, and global app feedback. Reports exact chat host lifecycle events to the displayed Debug fixture.
+ * [INPUT]: Uses the app library state, selected workspace, runtime registry, recovery actions, and active Debug fixture.
+ * [OUTPUT]: Presents the workspace, recovery status, and global feedback. Prebuilds hidden chat hosts only for existing runtimes and reports host lifecycle events to the displayed Debug fixture.
  * [POS]: Keeps library recovery and orphaned Hydra checkpoints accessible above the workspace.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -765,7 +765,7 @@ struct DetailView: View {
 
     var body: some View {
         if let threadID = model.selectedThreadID, model.thread(threadID) != nil {
-            let running = Set(model.threads.compactMap { model.existingRuntime(for: $0.id)?.isRunning == true ? $0.id : nil })
+            let running = Set(model.liveRuntimes.compactMap { $0.isRunning ? $0.threadID : nil })
             ThreadColumns(
                 threadID: threadID, prebuilt: prebuilt, running: running,
                 runtimeEvictionRevision: model.runtimeEvictionRevision,
@@ -788,8 +788,10 @@ struct DetailView: View {
                         while !Task.isCancelled, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: Self.anyInput) < 1 {
                             try? await Task.sleep(for: .milliseconds(300))
                         }
-                        guard !Task.isCancelled, !(model.existingRuntime(for: threadID)?.isRunning ?? false) else { return }
-                        if id != threadID, !prebuilt.contains(id) { prebuilt.append(id) }
+                        guard !Task.isCancelled, model.selectedThreadID == threadID,
+                              model.existingRuntime(for: threadID)?.isRunning != true else { return }
+                        guard !prebuilt.contains(id), ThreadColumns.canPrebuild(id, model: model) else { continue }
+                        prebuilt.append(id)
                         try? await Task.sleep(for: .milliseconds(400))
                     }
                 }
@@ -816,7 +818,7 @@ struct DetailView: View {
 /// it or the pointer moves over it. Hidden rather than detached, because a hosting view
 /// taken out of the window disappears to its views, and every task of the column starts
 /// over when it comes back.
-private struct ThreadColumns: NSViewRepresentable {
+struct ThreadColumns: NSViewRepresentable {
     /// How many of the sidebar's top rows are built behind the first thread shown.
     static let topRowsBuiltAtLaunch = 6
 
@@ -853,7 +855,14 @@ private struct ThreadColumns: NSViewRepresentable {
         probe?.observe(revision: runtimeEvictionRevision, in: pane)
         #endif
         columns.dropHidden(where: { running.contains($0) || model.thread($0) == nil || model.existingRuntime(for: $0) == nil })
-        columns.prebuild(prebuilt.filter { model.thread($0) != nil && !running.contains($0) }, in: pane, model: model, liveResize: liveResize)
+        columns.prebuild(prebuilt, in: pane, model: model, liveResize: liveResize)
+    }
+
+    @MainActor
+    fileprivate static func canPrebuild(_ id: UUID, model: AppModel) -> Bool {
+        guard id != model.selectedThreadID, let thread = model.thread(id), !thread.isArchived, !thread.isInPanel,
+              let runtime = model.existingRuntime(for: id) else { return false }
+        return !runtime.isRunning
     }
 
     func makeCoordinator() -> Coordinator {
@@ -914,7 +923,9 @@ private struct ThreadColumns: NSViewRepresentable {
             if let shown, let previous = columns[shown] {
                 previous.isHidden = true
                 previous.autoresizingMask = []
-                previous.rootView = Self.root(shown, isShown: false, model: model, liveResize: liveResize)
+                if model.existingRuntime(for: shown) != nil {
+                    previous.rootView = Self.root(shown, isShown: false, model: model, liveResize: liveResize)
+                }
             }
             if let kept = columns[id] {
                 kept.rootView = Self.root(id, isShown: true, model: model, liveResize: liveResize)
@@ -940,14 +951,17 @@ private struct ThreadColumns: NSViewRepresentable {
         /// on one of the threads finds its rows made. Each is built once per request: one
         /// dropped to make room for the columns visited since stays dropped.
         func prebuild(_ ids: [UUID], in pane: NSView, model: AppModel, liveResize: WindowLiveResize) {
-            for id in ids where !requested.contains(id) && columns[id] == nil {
+            var eligible: Set<UUID> = []
+            for id in ids {
+                guard ThreadColumns.canPrebuild(id, model: model),
+                      eligible.insert(id).inserted, !requested.contains(id), columns[id] == nil else { continue }
                 let started = ContinuousClock.now
                 make(id, isShown: false, in: pane, model: model, liveResize: liveResize).layoutSubtreeIfNeeded()
                 SwitchLatency.note("prebuilt \(model.thread(id)?.title.prefix(24) ?? "?") in \(started.duration(to: .now))")
                 order.insert(id, at: 0)
                 while order.count > Self.keptLimit + 1 { drop(order[0]) }
             }
-            requested = Set(ids)
+            requested = eligible
         }
 
         @discardableResult

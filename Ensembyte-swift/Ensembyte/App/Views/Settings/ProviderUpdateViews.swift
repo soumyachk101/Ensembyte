@@ -144,7 +144,7 @@ struct ProviderUpdateMonitoringRow: View {
             title: "Check for updates",
             detail: channel.map { "Updates with \($0.command)" } ?? "Compares the installed version with the newest release every six hours."
         ) {
-            SettingsSwitch(isOn: Binding(
+            SettingsSwitch(label: "Check for \(provider.displayName) updates", isOn: Binding(
                 get: { model.settings.monitorsUpdates(provider) },
                 set: { model.settings.setMonitorsUpdates($0, for: provider) }
             ))

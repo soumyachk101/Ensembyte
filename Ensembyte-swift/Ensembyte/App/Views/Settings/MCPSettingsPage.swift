@@ -162,7 +162,7 @@ private struct MCPConnectedRow: View {
                     .foregroundStyle(Chrome.secondaryText)
             }
             Spacer(minLength: 12)
-            SettingsSwitch(isOn: Binding(
+            SettingsSwitch(label: "Enable \(entry.name)", isOn: Binding(
                 get: { model.mcp.connection(for: entry.id)?.isEnabled ?? true },
                 set: { model.mcp.setEnabled($0, for: entry) }
             ))
@@ -514,7 +514,7 @@ private struct MCPCustomRow: View {
                     .fixedSize()
             }
         case .connected:
-            SettingsSwitch(isOn: Binding(
+            SettingsSwitch(label: "Enable \(entry.name)", isOn: Binding(
                 get: { connection?.isEnabled ?? true },
                 set: { model.mcp.setEnabled($0, for: entry) }
             ))

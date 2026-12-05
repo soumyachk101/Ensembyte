@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses the turn terminal gate and the session generation coordinator with synthetic events.
- * [OUTPUT]: Exercises ownership, interrupted turn reads, saved approvals, delivery from retired sessions, and scroll-wake flush waits.
- * [POS]: Tests app runtime state without instantiating AppModel or a provider subprocess.
+ * [INPUT]: Uses the turn terminal gate, session generation coordinator, ThreadRuntime, and scroll activity with synthetic events.
+ * [OUTPUT]: Exercises ownership, interrupted turn reads, saved approvals, delivery from retired sessions, scroll-wake flush waits, and teardown buffer preservation.
+ * [POS]: Tests app runtime lifecycle and stream pacing contracts without spawning a provider subprocess.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -335,6 +335,148 @@ final class RuntimeLifecycleTests: XCTestCase {
             return total
         }
         XCTAssertEqual(mismatches, 0)
+    }
+
+    @MainActor
+    func testBufferedStreamDeltasArePreservedAcrossCancellationAndTeardown() async throws {
+        let model = AppModel()
+        let thread = ChatThread(projectID: UUID(), provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        model.insertThread(thread)
+        let runtime = model.runtime(for: thread.id)
+        await runtime.ensureLoaded()
+        let timelineID = UUID()
+        let reporter = ActiveScrollReporter()
+        ScrollActivity.shared.setScrolling(true, timeline: timelineID, reporter: reporter)
+        defer {
+            ScrollActivity.shared.setScrolling(false, timeline: timelineID)
+            runtime.cancelPersistence()
+            runtime.stopSession()
+            Storage.deleteDocument(thread.id)
+        }
+
+        runtime.rehearseTurn("Prompt")
+        runtime.rehearse(.messageDelta(id: "reply-1", text: "Hello"))
+        XCTAssertEqual(assistantText(in: runtime, id: "reply-1"), "Hello")
+        runtime.saveNow()
+        for _ in 0..<100 where runtime.unsavedSnapshot() != nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(runtime.unsavedSnapshot())
+
+        // Second delta lands within the 160ms scroll pacing window so it stays buffered in streamBuffer.
+        runtime.rehearse(.messageDelta(id: "reply-1", text: " middle"))
+        XCTAssertEqual(assistantText(in: runtime, id: "reply-1"), "Hello")
+        XCTAssertFalse(runtime.holdsOnlyPersistedState)
+
+        // Direct saveNow() must flush buffered stream text even if saveRevision matched lastSavedRevision.
+        runtime.saveNow()
+        XCTAssertEqual(assistantText(in: runtime, id: "reply-1"), "Hello middle")
+        for _ in 0..<100 where runtime.unsavedSnapshot() != nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(runtime.unsavedSnapshot())
+
+        // Third delta stays buffered until teardown cancellation.
+        runtime.rehearse(.messageDelta(id: "reply-1", text: " world"))
+        XCTAssertEqual(assistantText(in: runtime, id: "reply-1"), "Hello middle")
+
+        // Simulate AppModel.saveBeforeQuit() teardown while flushTask is still pending.
+        runtime.cancelPersistence()
+        runtime.stopSession()
+        let snapshot = try XCTUnwrap(
+            runtime.unsavedSnapshot(),
+            "Teardown must preserve buffered stream text even when an earlier flush was already saved."
+        )
+        XCTAssertEqual(assistantText(in: runtime, id: "reply-1"), "Hello middle world")
+        let savedItem = snapshot.head.items.first { $0.id == "reply-1" }
+        guard case .assistant(let savedMessage)? = savedItem?.content else {
+            return XCTFail("Expected saved assistant item for reply-1")
+        }
+        XCTAssertEqual(savedMessage.text, "Hello middle world")
+    }
+
+    @MainActor
+    func testRetiredSessionCannotMutateTranscriptRowsAndPreservesAcceptedBuffer() async throws {
+        let model = AppModel()
+        let thread = ChatThread(projectID: UUID(), provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        model.insertThread(thread)
+        let runtime = model.runtime(for: thread.id)
+        await runtime.ensureLoaded()
+        defer {
+            runtime.cancelPersistence()
+            runtime.stopSession()
+            Storage.deleteDocument(thread.id)
+        }
+
+        let retired = PausedProvider()
+        retired.isRunning = true
+        runtime.observe(retired)
+        runtime.rehearseTurn("Prompt")
+        retired.onEvent?(.messageDelta(id: "reply-1", text: "Accepted"))
+        retired.onEvent?(.messageDelta(id: "reply-1", text: " tail"))
+        XCTAssertEqual(assistantText(in: runtime, id: "reply-1"), "Accepted")
+
+        runtime.stopSession()
+        retired.onEvent?(.messageDelta(id: "reply-1", text: " ROGUE"))
+        retired.onEvent?(.messageDelta(id: "reply-2", text: "STALE ROW"))
+        retired.onEvent?(.turnCompleted(status: .failed, error: "stale error", identity: nil))
+        try await Task.sleep(for: .milliseconds(60))
+
+        XCTAssertEqual(assistantText(in: runtime, id: "reply-1"), "Accepted tail")
+        XCTAssertNil(runtime.entries.first { $0.id == "reply-2" })
+        XCTAssertFalse(runtime.entries.contains {
+            if case .notice(let notice) = $0.item.content { return notice.message.contains("stale error") }
+            return false
+        })
+    }
+
+    @MainActor
+    func testDelayedScrollAwareFlushingDoesNotStarveActiveStream() async throws {
+        let model = AppModel()
+        let thread = ChatThread(projectID: UUID(), provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        model.insertThread(thread)
+        let runtime = model.runtime(for: thread.id)
+        await runtime.ensureLoaded()
+        let timelineID = UUID()
+        let reporter = ActiveScrollReporter()
+        ScrollActivity.shared.setScrolling(true, timeline: timelineID, reporter: reporter)
+        defer {
+            ScrollActivity.shared.setScrolling(false, timeline: timelineID)
+            runtime.cancelPersistence()
+            runtime.stopSession()
+            Storage.deleteDocument(thread.id)
+        }
+
+        runtime.rehearseTurn("Prompt")
+        runtime.rehearse(.messageDelta(id: "reply-1", text: "First"))
+        XCTAssertEqual(assistantText(in: runtime, id: "reply-1"), "First")
+
+        runtime.rehearse(.messageDelta(id: "reply-1", text: " delayed"))
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(
+            assistantText(in: runtime, id: "reply-1"), "First",
+            "Scroll-aware pacing should keep the delta buffered past the 16ms idle interval while scrolling."
+        )
+
+        for _ in 0..<20 where assistantText(in: runtime, id: "reply-1") != "First delayed" {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(
+            assistantText(in: runtime, id: "reply-1"), "First delayed",
+            "Delayed scroll-aware flushing must still drain buffered text without starving the stream."
+        )
+    }
+
+    @MainActor
+    private func assistantText(in runtime: ThreadRuntime, id: String) -> String? {
+        guard let entry = runtime.entries.first(where: { $0.id == id }),
+              case .assistant(let message) = entry.item.content else { return nil }
+        return message.text
+    }
+
+    @MainActor
+    private final class ActiveScrollReporter: ScrollActivityReporter {
+        var isScrollingNow = true
     }
 
     @MainActor
