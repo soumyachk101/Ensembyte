@@ -4,7 +4,7 @@
 - MCPBridgeSource.swift adapts MCP tools for extension-based command-line providers.
 - MCPCatalogEntry+Resolve.swift fills catalog definitions from configured values.
 - MCPExternalSync.swift removes provider config entries managed by earlier versions.
-- MCPHub.swift owns in-app clients and their tool cache for API providers.
+- MCPHub.swift owns in-app clients and their tool cache for API providers. Quit kills those processes by start-time fingerprint rather than by process group.
 - MCPKeychain.swift reads and writes MCP credentials in Keychain.
 - MCPOAuth.swift signs in and refreshes tokens for the registered server identity.
 - MCPPaths.swift specifies persistent settings and obsolete generated config paths.
