@@ -9,7 +9,7 @@
 #
 # Usage: package_dmg.sh --app <path/to/Ensembyte.app> --output <path/to/out.dmg>
 # [INPUT]: Uses a built app, credential scanner, disk-image assets, and macOS packaging tools.
-# [OUTPUT]: Produces a styled DMG after scanning the app for credential material.
+# [OUTPUT]: Produces a styled DMG after the credential scan, release inventory check, and bundle signature verification.
 # [POS]: Packages a built app for the Swift release scripts.
 # [PROTOCOL]: Update this header on change, then check AGENTS.md
 set -euo pipefail
@@ -45,6 +45,7 @@ done
 # that would silently ship a broken-looking window; see release/dmg/README.md.
 [ "$(basename "$APP_PATH")" = "$APP_BUNDLE_NAME" ] || error "App bundle must be named $APP_BUNDLE_NAME (got $(basename "$APP_PATH"))"
 python3 "$SCRIPT_DIR/check_swift_credentials.py" --bundle "$APP_PATH" || error "App bundle credential scan failed"
+python3 "$SCRIPT_DIR/check_swift_release_bundle.py" --app "$APP_PATH" --root "$REPO_ROOT" || error "App bundle release inventory failed"
 [ -f "$BACKGROUND_ASSET" ] || error "Missing installer background asset at $BACKGROUND_ASSET"
 [ -f "$DSSTORE_ASSET" ] || error "Missing installer .DS_Store asset at $DSSTORE_ASSET"
 
@@ -73,12 +74,21 @@ LC_ALL=C grep -a -q -- "/Volumes/$VOLNAME" "$DSSTORE_PATH" \
     || error "The installer .DS_Store does not point its background at /Volumes/$VOLNAME; re-bake it (see release/dmg/README.md)"
 
 mkdir -p "$STAGE_PATH"
-# Ensure the app bundle has the canonical bundle identifier "org.ensembyte.desktop"
-# so macOS Keychain attributes and access control lists match across all versions.
-codesign --force --deep --sign - --identifier org.ensembyte.desktop "$APP_PATH" 2>/dev/null || true
 # ditto, not cp: it keeps the bundle's signature, extended attributes and the
 # stapled notarization ticket intact.
 ditto "$APP_PATH" "$STAGE_PATH/$APP_BUNDLE_NAME"
+STAGED_APP="$STAGE_PATH/$APP_BUNDLE_NAME"
+# Ensure certificate-free builds carry the canonical "org.ensembyte.desktop" ad-hoc
+# signature while preserving an existing Developer ID signature and stapled ticket.
+if codesign --verify --deep --strict "$STAGED_APP" 2>/dev/null \
+    && codesign -dv "$STAGED_APP" 2>&1 | grep -q "Authority=Developer ID Application"; then
+    :
+else
+    codesign --force --deep --sign - --identifier org.ensembyte.desktop "$STAGED_APP" \
+        || error "Failed to ad-hoc sign staged $APP_BUNDLE_NAME"
+fi
+codesign --verify --deep --strict "$STAGED_APP" \
+    || error "Code signature verification failed for staged $APP_BUNDLE_NAME"
 ln -s /Applications "$STAGE_PATH/Applications"
 cp "$BACKGROUND_ASSET" "$STAGE_PATH/.background.tiff"
 cp "$VOLUME_ICON_SOURCE" "$STAGE_PATH/.VolumeIcon.icns"
