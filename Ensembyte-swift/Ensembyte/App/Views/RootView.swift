@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses the app library state, selected workspace, and app-level recovery actions.
+ * [INPUT]: Uses the app library state, selected workspace, runtime eviction revision, and app-level recovery actions.
  * [OUTPUT]: Presents the workspace, recovery status, and global app feedback.
  * [POS]: Keeps library recovery and orphaned Hydra checkpoints accessible above the workspace.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -746,7 +746,11 @@ struct DetailView: View {
     var body: some View {
         if let threadID = model.selectedThreadID, model.thread(threadID) != nil {
             let running = Set(model.threads.compactMap { model.existingRuntime(for: $0.id)?.isRunning == true ? $0.id : nil })
-            ThreadColumns(threadID: threadID, prebuilt: prebuilt, running: running, isCovered: SettingsNavigation.shared.isPresented, model: model, liveResize: liveResize)
+            ThreadColumns(
+                threadID: threadID, prebuilt: prebuilt, running: running,
+                runtimeEvictionRevision: model.runtimeEvictionRevision,
+                isCovered: SettingsNavigation.shared.isPresented, model: model, liveResize: liveResize
+            )
                 .onChange(of: threadID) { _, _ in prebuilt = [] }
                 .task(id: threadID) {
                     // The neighbours, and at launch the sidebar's top rows, one at a time, once
@@ -801,6 +805,8 @@ private struct ThreadColumns: NSViewRepresentable {
     /// Threads with a turn under way. A hidden column of one goes: its rows would stream
     /// unseen, at the same cost as on screen.
     let running: Set<UUID>
+    /// A changed value invalidates the representable so the hidden-column sweep runs without a selection change.
+    let runtimeEvictionRevision: UInt64
     /// Settings is over the pane: the columns go hidden once it has faded in, so none of
     /// their buttons answers a chord meant for a page.
     let isCovered: Bool
