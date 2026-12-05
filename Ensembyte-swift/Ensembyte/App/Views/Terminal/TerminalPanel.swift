@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses the current thread workspace and the shared terminal session store.
+ * [OUTPUT]: Hosts the chat terminal and reconnects ended sessions within their current workspace.
+ * [POS]: Resolves workspace authorization from AppModel when a terminal action is invoked.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
@@ -25,7 +31,7 @@ struct TerminalPanel: View {
                                 session: session,
                                 isSelected: session.id == selected?.id,
                                 select: { terminals.selection[runtime.threadID] = session.id },
-                                restart: { terminals.restart(session) },
+                                restart: { reconnect(session) },
                                 close: { terminals.close(session) }
                             )
                         }
@@ -33,7 +39,7 @@ struct TerminalPanel: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 Button {
-                    terminals.open(threadID: runtime.threadID, directory: directory)
+                    openShell()
                 } label: {
                     Image(systemName: "plus")
                         .font(Chrome.iconFont)
@@ -69,7 +75,7 @@ struct TerminalPanel: View {
                         .font(.system(size: 13))
                         .foregroundStyle(Chrome.secondaryText)
                     Button("New shell") {
-                        terminals.open(threadID: runtime.threadID, directory: directory)
+                        openShell()
                     }
                     .buttonStyle(.glass)
                     .controlSize(.small)
@@ -106,9 +112,32 @@ struct TerminalPanel: View {
             )
             .fill(colorScheme == .dark ? Color(white: 0.08) : Color(white: 0.985))
         )
-        .onAppear { terminals.ensureTerminal(threadID: runtime.threadID, directory: directory) }
+        .onAppear {
+            if let currentDirectory {
+                terminals.ensureTerminal(threadID: runtime.threadID, directory: currentDirectory)
+            }
+        }
     }
 
+    private var currentDirectory: String? {
+        guard let thread = model.thread(runtime.threadID), !thread.isArchived,
+              let project = model.project(thread.projectID) else { return nil }
+        let current = thread.worktreePath ?? project.path
+        return current == directory ? current : nil
+    }
+
+    private func openShell() {
+        guard let currentDirectory else { return }
+        model.terminals.open(threadID: runtime.threadID, directory: currentDirectory)
+    }
+
+    private func reconnect(_ session: TerminalSession) {
+        if model.terminals.reconnect(
+            sessionID: session.id, threadID: runtime.threadID, authorizedDirectory: currentDirectory
+        ) == nil {
+            model.showToast("The terminal’s workspace changed or is unavailable.")
+        }
+    }
 }
 
 /// The drawer's resize grip: a thin strip along its top edge with an up/down cursor and a
@@ -279,7 +308,7 @@ private struct TerminalTab: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
                 .help("Start a new shell in this tab")
-                .accessibilityLabel(Text("Restart \(session.title)"))
+                .accessibilityLabel(Text("Reconnect \(session.title)"))
             }
             Button(action: close) {
                 Image(systemName: "xmark")

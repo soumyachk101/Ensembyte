@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses editor buffers, their workspace scopes, and app-private storage.
- * [OUTPUT]: Loads draft recovery and serializes bounded atomic background writes.
+ * [OUTPUT]: Restores workspace pane selections and drafts and serializes bounded atomic background writes.
  * [POS]: Preserves unreadable recovery and keeps file I/O off the main actor.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -11,6 +11,7 @@ import Foundation
 struct IDEPaneState: Codable, Sendable {
     var files: [FileState]
     var selectedPath: String?
+    var workspaceTabs: [String: IDEEditorStore.WorkspaceTabs]? = nil
 
     /// One `OpenFile`'s fields, mirrored 1:1 for the buffer.
     struct FileState: Codable, Sendable {
@@ -69,6 +70,17 @@ extension IDEEditorStore {
             )
         }
         selectedPath = state.selectedPath
+        if let saved = state.workspaceTabs {
+            workspaceTabs = saved
+        } else {
+            for file in state.files {
+                guard let workspace = file.workspace else { continue }
+                var tabs = workspaceTabs[workspace] ?? WorkspaceTabs()
+                if !tabs.paths.contains(file.path) { tabs.paths.append(file.path) }
+                if tabs.selected == nil || file.path == state.selectedPath { tabs.select(file.path, in: .primary) }
+                workspaceTabs[workspace] = tabs
+            }
+        }
     }
 
     func persistState() {
@@ -104,7 +116,8 @@ extension IDEEditorStore {
                         hasDiskChange: file.hasDiskChange
                     )
                 },
-                selectedPath: selectedPath
+                selectedPath: selectedPath,
+                workspaceTabs: workspaceTabs
             )
             recoveryError = await IDERecoveryFile.write(state, to: stateURL)
         }
@@ -152,6 +165,13 @@ private enum IDERecoveryFile {
             let fields = [file.path, file.text, file.editedText, file.workspace ?? "",
                           file.savedSnapshot ?? "", file.diskSnapshot ?? ""]
             for field in fields {
+                let size = field.utf8.count
+                guard size <= budget else { return tooLarge }
+                budget -= size
+            }
+        }
+        for (workspace, tabs) in state.workspaceTabs ?? [:] {
+            for field in [workspace, tabs.primarySelection ?? "", tabs.secondarySelection ?? ""] + tabs.paths {
                 let size = field.utf8.count
                 guard size <= budget else { return tooLarge }
                 budget -= size

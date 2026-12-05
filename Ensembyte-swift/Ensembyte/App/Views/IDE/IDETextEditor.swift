@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses AppKit text editing, IDEEditorStore, and optional routed language server state.
- * [OUTPUT]: Provides native editing, syntax navigation, and language server controls for the mounted buffer.
- * [POS]: Routes cross-file definitions to the Files tab and keeps same-file actions in the NSTextView.
+ * [INPUT]: Uses AppKit text editing, the workspace buffer, active pane, and optional language server.
+ * [OUTPUT]: Provides editing, undo, syntax navigation, and revision-bound language server controls.
+ * [POS]: Routes cross-file definitions through the Files tab and selects validated ranges in the mounted editor.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -13,9 +13,11 @@ struct IDETextEditor: View {
     let store: IDEEditorStore
     let path: String
     let workspace: String
-    var languageServerSession: LanguageServerSession? = nil
-    var diagnosticUpdate: LanguageServerSession.DiagnosticUpdate? = nil
-    var onCrossFileDefinition: ((LanguageServerSession.Definition) -> Void)? = nil
+    let shortcutsEnabled: Bool
+    let languageServerSession: LanguageServerSession?
+    let diagnosticUpdate: LanguageServerSession.DiagnosticUpdate?
+    let onCrossFileDefinition: ((LanguageServerSession.Definition) -> Void)?
+    let definitionJump: DefinitionJump?
     @State private var languageServerTools = IDELanguageServerTools()
     @State private var outline: IDEEditorSyntax.Outline?
     @State private var navigation: IDEEditorSyntax.Navigation?
@@ -23,6 +25,31 @@ struct IDETextEditor: View {
     @State private var lineInput = ""
     @State private var lineError = false
     @FocusState private var lineFocused: Bool
+
+    struct DefinitionJump: Equatable {
+        let id = UUID()
+        let range: LanguageServerSession.TextRange
+        let text: String
+
+        static func == (first: Self, second: Self) -> Bool { first.id == second.id }
+    }
+
+    init(
+        store: IDEEditorStore, path: String, workspace: String, shortcutsEnabled: Bool = true,
+        languageServerSession: LanguageServerSession? = nil,
+        diagnosticUpdate: LanguageServerSession.DiagnosticUpdate? = nil,
+        onCrossFileDefinition: ((LanguageServerSession.Definition) -> Void)? = nil,
+        definitionJump: DefinitionJump? = nil
+    ) {
+        self.store = store
+        self.path = path
+        self.workspace = workspace
+        self.shortcutsEnabled = shortcutsEnabled
+        self.languageServerSession = languageServerSession
+        self.diagnosticUpdate = diagnosticUpdate
+        self.onCrossFileDefinition = onCrossFileDefinition
+        self.definitionJump = definitionJump
+    }
 
     private var text: String { store.openFile(at: path, workspace: workspace)?.text ?? "" }
 
@@ -49,7 +76,7 @@ struct IDETextEditor: View {
                     lineError = false
                     showingLine = true
                 }
-                .keyboardShortcut("l", modifiers: [.command, .option])
+                .keyboardShortcut(shortcutsEnabled ? KeyboardShortcut("l", modifiers: [.command, .option]) : nil)
                 .popover(isPresented: $showingLine) {
                     VStack(alignment: .leading, spacing: 8) {
                         TextField("Line number", text: $lineInput)
@@ -67,7 +94,7 @@ struct IDETextEditor: View {
                 text: text, language: IDECodeLanguage(path: path), navigation: navigation,
                 path: path, workspace: workspace, languageServerTools: languageServerTools,
                 languageServerSession: languageServerSession, diagnosticUpdate: diagnosticUpdate,
-                onCrossFileDefinition: onCrossFileDefinition,
+                onCrossFileDefinition: onCrossFileDefinition, definitionJump: definitionJump,
                 onOutline: { outline = $0 },
                 onTextChange: { store.updateText($0, at: path, workspace: workspace) }
             )
@@ -78,18 +105,18 @@ struct IDETextEditor: View {
         let result = languageServerTools.presentation
         return Menu("Language Server") {
             Button("Diagnostics") { languageServerTools.showDiagnostics() }
-                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcutsEnabled ? KeyboardShortcut("m", modifiers: [.command, .shift]) : nil)
             if capabilities.hover {
                 Button("Hover") { languageServerTools.request(.hover) }
-                    .keyboardShortcut("i", modifiers: [.command, .option])
+                    .keyboardShortcut(shortcutsEnabled ? KeyboardShortcut("i", modifiers: [.command, .option]) : nil)
             }
             if capabilities.definition {
                 Button("Go to Definition") { languageServerTools.request(.definition) }
-                    .keyboardShortcut("j", modifiers: [.command, .option])
+                    .keyboardShortcut(shortcutsEnabled ? KeyboardShortcut("j", modifiers: [.command, .option]) : nil)
             }
             if capabilities.completion {
                 Button("Completion") { languageServerTools.request(.completion) }
-                    .keyboardShortcut(".", modifiers: [.command, .option])
+                    .keyboardShortcut(shortcutsEnabled ? KeyboardShortcut(".", modifiers: [.command, .option]) : nil)
             }
         }
         .fixedSize()
@@ -212,6 +239,7 @@ private struct IDENativeTextView: NSViewRepresentable {
     let languageServerSession: LanguageServerSession?
     let diagnosticUpdate: LanguageServerSession.DiagnosticUpdate?
     let onCrossFileDefinition: ((LanguageServerSession.Definition) -> Void)?
+    let definitionJump: IDETextEditor.DefinitionJump?
     let onOutline: (IDEEditorSyntax.Outline?) -> Void
     let onTextChange: (String) -> Void
 
@@ -249,6 +277,7 @@ private struct IDENativeTextView: NSViewRepresentable {
         scrollView.documentView = textView
         context.coordinator.updateLanguageServer(textView)
         context.coordinator.refreshSyntax(textView)
+        context.coordinator.navigateToDefinition(textView)
         return scrollView
     }
 
@@ -272,6 +301,7 @@ private struct IDENativeTextView: NSViewRepresentable {
         context.coordinator.updateLanguageServer(textView)
         context.coordinator.refreshSyntax(textView)
         context.coordinator.navigateIfRequested(textView)
+        context.coordinator.navigateToDefinition(textView)
     }
 
     static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
@@ -285,6 +315,7 @@ private struct IDENativeTextView: NSViewRepresentable {
         private weak var textView: IDEUndoTextView?
         private let syntax = IDEEditorSyntax()
         private var handledNavigation: UUID?
+        private var handledDefinition: UUID?
 
         init(editor: IDENativeTextView) {
             self.editor = editor
@@ -325,6 +356,20 @@ private struct IDENativeTextView: NSViewRepresentable {
                 textView.window?.makeFirstResponder(textView)
                 textView.setSelectedRange(target)
                 textView.scrollRangeToVisible(target)
+            }
+        }
+
+        func navigateToDefinition(_ textView: NSTextView) {
+            guard let jump = editor.definitionJump, jump.id != handledDefinition else { return }
+            handledDefinition = jump.id
+            Task { [weak self, weak textView] in
+                guard let self, let textView, self.textView === textView,
+                      self.editor.definitionJump?.id == jump.id, !textView.hasMarkedText(),
+                      textView.string.utf16.elementsEqual(jump.text.utf16),
+                      let range = IDELanguageServerTools.UTF16Ranges(textView.string).range(jump.range) else { return }
+                textView.window?.makeFirstResponder(textView)
+                textView.setSelectedRange(range)
+                textView.scrollRangeToVisible(range)
             }
         }
 

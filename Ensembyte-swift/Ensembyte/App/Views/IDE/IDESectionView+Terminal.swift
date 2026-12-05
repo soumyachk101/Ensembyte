@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses TerminalStore through AppModel and the active thread runtime.
- * [OUTPUT]: Provides IDETerminalView for the active thread's shell.
- * [POS]: Presents the existing terminal session in the IDE pane.
+ * [INPUT]: Uses the current AppModel thread and workspace, the shared TerminalStore, and TerminalHost.
+ * [OUTPUT]: Presents the live shell and explicit reconnect and close controls after exit.
+ * [POS]: Revalidates the IDE selection before sending terminal actions to the shared store.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import SwiftUI
@@ -12,6 +12,7 @@ import Foundation
 struct IDETerminalView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @State private var reconnectFailureID: UUID?
 
     let threadID: UUID
     let directory: String
@@ -19,23 +20,37 @@ struct IDETerminalView: View {
     let onReturnToFiles: () -> Void
 
     var body: some View {
-        // The shell the thread owns: reuse it when one is open so the two hosts
-        // never spawn a second shell for the same thread. Read through the store
-        // on every render, so after a restart the view tracks the fresh session
-        // instead of a stale local reference.
-        let session = model.terminals.selected(for: threadID)
-            ?? model.terminals.open(threadID: threadID, directory: directory)
-        return VStack(spacing: 0) {
-            controlStrip(for: session)
-            if session.isRunning {
-                host(session)
+        VStack(spacing: 0) {
+            if let session = model.terminals.selected(for: threadID) {
+                controlStrip(for: session)
+                if session.isRunning {
+                    host(session)
+                        .id(session.id)
+                } else {
+                    exitedPlaceholder(for: session)
+                }
             } else {
-                exitedPlaceholder(for: session)
+                ChromeTextButton(symbol: "plus", title: "New Shell", help: "Open a shell in this workspace") {
+                    openShellIfNeeded()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .task(id: [threadID.uuidString, directory]) {
+            if !Task.isCancelled { openShellIfNeeded() }
         }
     }
 
-    /// Slim strip above the host: the shell's name on the left, a Restart control on the right.
+    private var isCurrentWorkspace: Bool {
+        model.selectedThreadID == threadID && model.selectedThread?.isArchived == false
+            && model.workingDirectory == directory
+    }
+
+    private func openShellIfNeeded() {
+        guard isCurrentWorkspace else { return }
+        model.terminals.ensureTerminal(threadID: threadID, directory: directory)
+    }
+
     private func controlStrip(for session: TerminalSession) -> some View {
         HStack(spacing: 8) {
             Text(verbatim: session.title)
@@ -43,26 +58,36 @@ struct IDETerminalView: View {
                 .foregroundStyle(Chrome.primaryText)
                 .lineLimit(1)
             Spacer()
-            ChromeTextButton(symbol: "arrow.clockwise", title: "Restart", help: "Restart the terminal") {
-                model.terminals.restart(session)
-            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(Chrome.overlay(0.06))
     }
 
-    /// A centered "has exited" notice for a dead shell, with one click back to a live one.
     private func exitedPlaceholder(for session: TerminalSession) -> some View {
         VStack(spacing: 10) {
-            Text(verbatim: session.title)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Chrome.secondaryText)
             Text("This terminal has exited.")
                 .font(.system(size: 12))
                 .foregroundStyle(Chrome.secondaryText)
-            ChromeTextButton(symbol: "arrow.clockwise", title: "Restart", help: "Restart the terminal") {
-                model.terminals.restart(session)
+            if session.directory != directory || reconnectFailureID == session.id {
+                Text("The terminal’s workspace is unavailable.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Chrome.secondaryText)
+            }
+            HStack(spacing: 8) {
+                ChromeTextButton(symbol: "arrow.clockwise", title: "Reconnect", help: "Start a fresh shell in this workspace") {
+                    guard isCurrentWorkspace, model.terminals.selected(for: threadID)?.id == session.id else { return }
+                    let fresh = model.terminals.reconnect(
+                        sessionID: session.id, threadID: threadID, authorizedDirectory: model.workingDirectory
+                    )
+                    reconnectFailureID = fresh == nil ? session.id : nil
+                }
+                .disabled(session.directory != directory)
+
+                ChromeTextButton(symbol: "xmark", title: "Close", help: "Close this terminal") {
+                    guard isCurrentWorkspace, model.terminals.selected(for: threadID)?.id == session.id else { return }
+                    model.terminals.close(session)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

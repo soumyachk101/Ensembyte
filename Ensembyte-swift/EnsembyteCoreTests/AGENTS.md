@@ -16,8 +16,12 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - IDECodeAnalysisTests.swift checks incremental lexer equivalence, outline extraction, exact UTF-16 ranges, and the large-file fallback.
 - IDEEditorSyntaxTests.swift checks revision-bound navigation and temporary syntax attributes against a native text view.
 - IDEConflictOverwriteTests.swift checks byte-for-byte backups, review revisions, and editor state after an approved overwrite.
+- IDEHunkReviewTests.swift checks exact hunk decisions, stale revisions, workspace boundaries, and unrelated edits.
 - IDESaveAsTests.swift checks exclusive file creation, source preservation, and workspace boundaries.
 - LanguageServerSessionTests.swift verifies LSP admission, UTF-16 synchronization, cancellation, and scoped previews with a synthetic transport.
+- IDEWorkspaceTabsTests.swift verifies workspace-specific tab restoration and draft preservation after closing a tab.
+- IDEWorkspaceNavigationTests.swift verifies split and draft recovery, keyboard selection, and bounded scoped file search.
+- TerminalLifecycleTests.swift verifies reconnect ownership, workspace replacement, and scrollback limits with a recording launcher.
 - Issue66Tests.swift tests draft recovery, workspace scope, rename and encoding handling, and native editor undo and redo around a concurrent disk edit.
 - HydraCandidateVerificationTests.swift verifies exact detached checkouts, evidence identity, validation failures, launch revocation, and timeout with local Git.
 - HydraCookbookTests.swift tests recipe structure, availability, and effort selection.
