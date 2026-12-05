@@ -15,7 +15,7 @@
 - GitHubConnection.swift coordinates GitHub credentials and connection state.
 - HydraCookbook+Resolve.swift resolves recipes against installed providers and model catalogs.
 - HydraProcessRestartFixture.swift writes synthetic checkpoints and reconciles them in fresh Debug children on a marked temporary profile and timestamps the recovery receipt.
-- InteractivePerformanceFixture.swift correlates displayed input with compositor frames and samples outline reuse, runtime removal, and hosting-view retirement.
+- InteractivePerformanceFixture.swift correlates displayed input with compositor frames and samples transcript memory, registered runtimes, and timeline blocks through hydration, switching, and eviction.
 - LegacyMigration.swift copies settings and history from the earlier app name once.
 - PersistenceRestartBenchmark.swift measures a fresh Debug child reopening a marked synthetic library and transcript.
 - Storage+Attachments.swift adds imported attachments to the SwiftUI composer binding.

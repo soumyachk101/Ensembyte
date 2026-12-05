@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses a marked Debug profile, the production window and timeline, ThreadColumns lifecycle events, and ScreenCaptureKit.
- * [OUTPUT]: Emits startup, displayed input, stream timing, timeline operations, and transcript and host retention.
+ * [OUTPUT]: Emits startup, displayed input, stream timing, timeline operations, and phase samples for transcript and host retention.
  * [POS]: Drives only synthetic transcripts and local startup services in a disposable child process.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -50,6 +50,25 @@ final class InteractivePerformanceFixture {
         let residentBytesBeforeRelease: UInt64
         let residentBytesAfterRelease: UInt64?
         let inactiveHost: InactiveHostDiagnostics?
+        let memoryPhases: [MemoryPhaseSample]?
+    }
+
+    enum MemoryPhase: String, Codable {
+        case beforeActiveTimelineHydration, afterActiveTimelineHydration, afterSwitching
+        case beforeInactiveRuntimeRelease, afterInactiveRuntimeRelease, afterSettle
+    }
+
+    struct MemoryPhaseSample: Codable {
+        let phase: MemoryPhase
+        var sampledAt: TimeInterval?
+        var residentBytes: UInt64?
+        // Counts the AppModel registry. The weak runtime sample measures survival after removal.
+        var liveRuntimeCount: Int?
+        var mountedWindowCount: Int?
+        var mountedWindowBlockCount: Int?
+        var cachedBlockCount: Int?
+        var missingReason: String?
+        var missingReasons: [String: String] = [:]
     }
 
     @MainActor
@@ -226,6 +245,7 @@ final class InteractivePerformanceFixture {
     private struct TimelineTarget {
         weak var marker: BenchmarkMarkerView?
         weak var scrollView: NSScrollView?
+        var mountedBlockCount = 0
     }
 
     private struct Input {
@@ -413,6 +433,7 @@ final class InteractivePerformanceFixture {
     }
 
     private func measure(using windows: WindowManager) async throws -> Receipt {
+        var memoryPhases = [Self.sampleMemoryPhase(.beforeActiveTimelineHydration, model: model, fixture: self)]
         let startup = begin(.firstFrame)
         firstFrame = startup
         correlation.candidate(startup, at: Self.now)
@@ -435,9 +456,11 @@ final class InteractivePerformanceFixture {
 
         // Allow the production timeline's initial history expansion and scroll hold to settle.
         try await Task.sleep(for: .seconds(2))
+        memoryPhases.append(Self.sampleMemoryPhase(.afterActiveTimelineHydration, model: model, fixture: self))
         for _ in 0..<12 {
             try await measureSwitch()
         }
+        memoryPhases.append(Self.sampleMemoryPhase(.afterSwitching, model: model, fixture: self))
         try await Task.sleep(for: .seconds(2))
         let streamDeltas = try await measureScrollWorkload()
         try await Task.sleep(for: .milliseconds(400))
@@ -450,7 +473,7 @@ final class InteractivePerformanceFixture {
         let samples = correlation.finished(reason: missingReason)
         let scrollFrames = samples.filter { $0.kind == .scroll }.compactMap(\.presentedAt).sorted()
         let intervals = zip(scrollFrames.dropFirst(), scrollFrames).map { later, earlier in later - earlier }
-        let retention = try await Self.measureTranscriptMemoryRetention(model: model)
+        let retention = try await Self.measureTranscriptMemoryRetention(model: model, precedingPhases: memoryPhases)
         return Receipt(request: profile.request, processID: getpid(), windowNumber: correlation.window, readyAt: readyAt,
                        captureRequestedAt: captureRequestedAt, captureStartedAt: captureStartedAt,
                        captureFailure: captureFailure, deliveredFrames: counters?.delivered ?? 0,
@@ -464,7 +487,7 @@ final class InteractivePerformanceFixture {
     }
 
     static func measureTranscriptMemoryRetention(
-        model: AppModel, settle: Duration = .seconds(2)
+        model: AppModel, settle: Duration = .seconds(2), precedingPhases: [MemoryPhaseSample] = []
     ) async throws -> TranscriptMemoryRetention {
         guard let selected = model.selectedThreadID,
               let inactive = model.sidebarThreads.first(where: { $0.id != selected })?.id else {
@@ -473,16 +496,33 @@ final class InteractivePerformanceFixture {
         let selectedMessages = model.existingRuntime(for: selected)?.entries.count ?? 0
         let runtimeSample = RuntimeSample(model.existingRuntime(for: inactive))
         let residentBytesBeforeRelease = try AppDelegate.benchmarkResidentBytes()
-        let hostProbe = active.flatMap { $0.model === model ? $0.threadHostProbe : nil }
+        let fixture = active.flatMap { $0.model === model ? $0 : nil }
+        var phases = precedingPhases
+        phases.append(sampleMemoryPhase(.beforeInactiveRuntimeRelease, model: model, fixture: fixture,
+                                        residentBytes: residentBytesBeforeRelease))
+        let hostProbe = fixture?.threadHostProbe
         hostProbe?.begin(thread: inactive)
         hostProbe?.expect(revision: model.runtimeEvictionRevision &+ 1)
         defer { hostProbe?.end() }
         let released = runtimeSample.entryCount > 0 && model.releaseIdleRuntime(inactive)
-        var residentBytesAfterRelease: UInt64?
+        let settled: MemoryPhaseSample
         if released {
+            phases.append(sampleMemoryPhase(.afterInactiveRuntimeRelease, model: model, fixture: fixture))
             try await Task.sleep(for: settle)
-            residentBytesAfterRelease = try AppDelegate.benchmarkResidentBytes()
+            settled = sampleMemoryPhase(.afterSettle, model: model, fixture: fixture)
+        } else {
+            let reason: String
+            if runtimeSample.runtime == nil {
+                reason = "inactive-runtime-unavailable"
+            } else if runtimeSample.entryCount == 0 {
+                reason = "inactive-runtime-has-no-messages"
+            } else {
+                reason = "inactive-runtime-release-declined"
+            }
+            phases.append(MemoryPhaseSample(phase: .afterInactiveRuntimeRelease, missingReason: reason))
+            settled = MemoryPhaseSample(phase: .afterSettle, missingReason: reason)
         }
+        phases.append(settled)
         let registeredRuntime = model.existingRuntime(for: inactive)
         return TranscriptMemoryRetention(selectedMessages: selectedMessages,
                                          inactiveMessagesBeforeRelease: runtimeSample.entryCount,
@@ -491,8 +531,39 @@ final class InteractivePerformanceFixture {
                                          registeredRuntimeAfterRelease: released ? registeredRuntime != nil : nil,
                                          registeredRuntimeIsOriginal: released && registeredRuntime != nil ? registeredRuntime === runtimeSample.runtime : nil,
                                          residentBytesBeforeRelease: residentBytesBeforeRelease,
-                                         residentBytesAfterRelease: residentBytesAfterRelease,
-                                         inactiveHost: released ? hostProbe?.diagnostics : nil)
+                                         residentBytesAfterRelease: settled.residentBytes,
+                                         inactiveHost: released ? hostProbe?.diagnostics : nil,
+                                         memoryPhases: phases)
+    }
+
+    private static func sampleMemoryPhase(
+        _ phase: MemoryPhase, model: AppModel, fixture: InteractivePerformanceFixture?, residentBytes: UInt64? = nil
+    ) -> MemoryPhaseSample {
+        var sample = MemoryPhaseSample(phase: phase, sampledAt: now)
+        do {
+            sample.residentBytes = try residentBytes ?? AppDelegate.benchmarkResidentBytes()
+        } catch {
+            sample.missingReasons["residentBytes"] = "resident-memory-query-failed (\(error))"
+        }
+        sample.liveRuntimeCount = model.liveRuntimes.count
+        sample.cachedBlockCount = TimelineBlockCache.benchmarkCachedBlockCount(for: model.threads.map(\.id))
+
+        let unavailable: String
+        if let fixture {
+            // Include hidden columns still attached to the benchmark window during retirement.
+            let mounted = fixture.timelines.filter { $0.value.scrollView?.window === fixture.window }
+            if phase == .beforeActiveTimelineHydration || model.selectedThreadID.flatMap({ mounted[$0] }) != nil {
+                sample.mountedWindowCount = mounted.count
+                sample.mountedWindowBlockCount = mounted.values.reduce(0) { $0 + $1.mountedBlockCount }
+                return sample
+            }
+            unavailable = "active-timeline-window-not-observed"
+        } else {
+            unavailable = "timeline-probe-unavailable"
+        }
+        sample.missingReasons["mountedWindowCount"] = unavailable
+        sample.missingReasons["mountedWindowBlockCount"] = unavailable
+        return sample
     }
 
     private func measureSwitch() async throws {
@@ -584,9 +655,10 @@ final class InteractivePerformanceFixture {
         timelineVisible(thread)
     }
 
-    func register(scrollView: NSScrollView, thread: UUID) {
+    func register(scrollView: NSScrollView, thread: UUID, mountedBlockCount: Int) {
         guard scrollView.window === window else { return }
         timelines[thread, default: TimelineTarget()].scrollView = scrollView
+        timelines[thread, default: TimelineTarget()].mountedBlockCount = mountedBlockCount
     }
 
     func timelineVisible(_ thread: UUID) {
