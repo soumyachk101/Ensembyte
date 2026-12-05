@@ -55,6 +55,46 @@ final class MenuBarSessionStatusTests: XCTestCase {
         XCTAssertEqual(status.sessionsNeedingApproval, 2)
     }
 
+    func testVoiceOverLabelReflectsSessionStateAndUnavailableFallback() {
+        XCTAssertEqual(
+            MenuBarSessionStatus.accessibilityLabel(for: MenuBarSessionStatus(sessions: [])),
+            "Ensembyte session status: Idle"
+        )
+        XCTAssertEqual(
+            MenuBarSessionStatus.accessibilityLabel(for: MenuBarSessionStatus(sessions: [(true, false), (true, false)])),
+            "Ensembyte session status: Active, 2 active"
+        )
+        XCTAssertEqual(
+            MenuBarSessionStatus.accessibilityLabel(for: MenuBarSessionStatus(sessions: [(true, true)])),
+            "Ensembyte session status: Approval needed, 1 awaiting approval"
+        )
+        XCTAssertEqual(
+            MenuBarSessionStatus.accessibilityLabel(for: nil),
+            "Ensembyte session status: Unavailable"
+        )
+    }
+
+    @MainActor
+    func testOpenEnsembyteDismissesSettingsBeforeShowingMainWindow() {
+        SettingsNavigation.shared.present(page: .general)
+        defer { SettingsNavigation.shared.dismiss() }
+        XCTAssertTrue(SettingsNavigation.shared.isPresented)
+
+        var events: [String] = []
+        MenuBarSessionStatusPanel.openEnsembyte(
+            hideSettings: {
+                events.append("hideSettings")
+                SettingsNavigation.shared.dismiss()
+            },
+            showMain: {
+                events.append("showMain")
+            }
+        )
+
+        XCTAssertEqual(events, ["hideSettings", "showMain"])
+        XCTAssertFalse(SettingsNavigation.shared.isPresented)
+    }
+
     @MainActor
     private func withSettingsSuite(_ body: (String, UserDefaults) throws -> Void) throws {
         let suiteName = "Ensembyte.MenuBarSessionStatusTests.\(UUID().uuidString)"

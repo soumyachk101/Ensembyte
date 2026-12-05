@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses Darwin child processes, StdioFramer, and provider JSON values.
- * [OUTPUT]: Provides bounded transport, framed protocol errors, fingerprinted process-tree shutdown, and read-only fingerprint comparison.
- * [POS]: Owns the subprocess and stream shared by local provider adapters.
+ * [OUTPUT]: Provides bounded transport, framed protocol errors, launch-bound ownership records, fingerprinted process-tree shutdown, and read-only fingerprint comparison.
+ * [POS]: Owns subprocess transport and shared process-tree cleanup for Core and Services.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -15,13 +15,214 @@ import Synchronization
 /// delivered through `messages`, which finishes once stdout closes or the
 /// process exits.
 final class StdioProcess: @unchecked Sendable {
-    private static let running = Mutex<[ObjectIdentifier: WeakBox]>([:])
-
-    private final class WeakBox {
-        weak var process: StdioProcess?
-        init(_ process: StdioProcess) { self.process = process }
-    }
     typealias Framing = StdioFramer.Framing
+
+    /// Launch-bound process ownership record kept strongly in the shared registry until
+    /// shutdown cleanup finishes, even if the root exits early or the Swift wrapper deallocates.
+    ///
+    /// macOS `Foundation.Process` (`posix_spawn`) exposes neither kernel process descriptors
+    /// (`pidfd`) nor `PR_SET_CHILD_SUBREAPER`:
+    /// 1. There is an irreducible window between `Process.run()` and capturing `proc_bsdinfo`.
+    ///    If the root exits before capture, `identity(_:)` returns `nil` and no PID is tracked.
+    /// 2. If an unsnapshotted intermediate process forks and exits before tree enumeration,
+    ///    macOS reparents its orphan to PID 1 (`launchd`). By design we never scan PID 1 or
+    ///    signal `-pgid` so unrelated processes are never terminated.
+    final class OwnershipRecord: @unchecked Sendable {
+        let id = UUID()
+
+        private struct RecordState {
+            var launchIdentity: ProcessIdentity?
+            var terminationTargets: [ProcessIdentity] = []
+            var rootExited = false
+            var gracefulRequested = false
+            var gracefulPeriod: TimeInterval = 3
+            var immediateRequested = false
+            var cleanupCompleted = false
+            var delayedKillWorkItem: DispatchWorkItem?
+            var onCloseStdin: (@Sendable () -> Void)?
+        }
+
+        private let state: Mutex<RecordState>
+
+        fileprivate init(onCloseStdin: (@Sendable () -> Void)? = nil) {
+            state = Mutex(RecordState(onCloseStdin: onCloseStdin))
+        }
+
+        func abandonBeforeLaunch() {
+            let item = state.withLock { state -> DispatchWorkItem? in
+                state.cleanupCompleted = true
+                state.onCloseStdin = nil
+                let item = state.delayedKillWorkItem
+                state.delayedKillWorkItem = nil
+                return item
+            }
+            item?.cancel()
+            StdioProcess.running.withLock { $0.removeValue(forKey: id) }
+        }
+
+        func bindLaunchIdentity(_ identity: ProcessIdentity?) {
+            enum PendingAction { case none, remove, graceful(ProcessIdentity, TimeInterval), immediate(ProcessIdentity) }
+            let result = state.withLock { state -> (action: PendingAction, closeStdin: (@Sendable () -> Void)?) in
+                state.launchIdentity = identity
+                guard !state.cleanupCompleted else { return (.none, nil) }
+                if state.immediateRequested {
+                    let close = state.onCloseStdin
+                    state.onCloseStdin = nil
+                    if let identity { return (.immediate(identity), close) }
+                    state.cleanupCompleted = true
+                    return (.remove, close)
+                }
+                if state.gracefulRequested {
+                    let close = state.onCloseStdin
+                    state.onCloseStdin = nil
+                    if let identity { return (.graceful(identity, state.gracefulPeriod), close) }
+                    state.cleanupCompleted = true
+                    return (.remove, close)
+                }
+                if state.rootExited {
+                    state.cleanupCompleted = true
+                    state.onCloseStdin = nil
+                    return (.remove, nil)
+                }
+                return (.none, nil)
+            }
+            result.closeStdin?()
+            switch result.action {
+            case .none:
+                break
+            case .remove:
+                StdioProcess.running.withLock { $0.removeValue(forKey: id) }
+            case .graceful(let root, let gracePeriod):
+                applyGraceful(root: root, gracePeriod: gracePeriod)
+            case .immediate(let root):
+                applyImmediate(extraRoots: [root])
+            }
+        }
+
+        func markRootExited() {
+            let shouldRemove = state.withLock { state -> Bool in
+                state.rootExited = true
+                guard !state.gracefulRequested, !state.immediateRequested,
+                      state.terminationTargets.isEmpty, !state.cleanupCompleted else {
+                    return false
+                }
+                state.cleanupCompleted = true
+                state.onCloseStdin = nil
+                return true
+            }
+            if shouldRemove {
+                StdioProcess.running.withLock { $0.removeValue(forKey: id) }
+            }
+        }
+
+        func terminateGracefully(gracePeriod: TimeInterval = 3) {
+            let outcome = state.withLock { state -> (removeNow: Bool, closeStdin: (@Sendable () -> Void)?) in
+                guard !state.cleanupCompleted, !state.immediateRequested, !state.gracefulRequested else {
+                    return (false, nil)
+                }
+                state.gracefulRequested = true
+                state.gracefulPeriod = gracePeriod
+                let close = state.onCloseStdin
+                state.onCloseStdin = nil
+                guard let root = state.launchIdentity else {
+                    // Launch binding may still be completing if terminate raced immediately with Process.run();
+                    // bindLaunchIdentity will execute the graceful shutdown if needed.
+                    return (false, close)
+                }
+                let tree = StdioProcess.processTree(rootIdentity: root).nodes
+                state.terminationTargets = tree
+                StdioProcess.signal(tree, SIGTERM)
+                if tree.isEmpty {
+                    state.cleanupCompleted = true
+                    return (true, close)
+                }
+                let workItem = DispatchWorkItem { [weak self] in
+                    self?.terminateImmediately()
+                }
+                state.delayedKillWorkItem = workItem
+                DispatchQueue.global(qos: .utility).asyncAfter(
+                    deadline: .now() + max(0, gracePeriod),
+                    execute: workItem
+                )
+                return (false, close)
+            }
+            outcome.closeStdin?()
+            if outcome.removeNow {
+                StdioProcess.running.withLock { $0.removeValue(forKey: id) }
+            }
+        }
+
+        private func applyGraceful(root: ProcessIdentity, gracePeriod: TimeInterval) {
+            let removeNow = state.withLock { state -> Bool in
+                guard !state.cleanupCompleted, !state.immediateRequested else { return false }
+                let tree = StdioProcess.processTree(rootIdentity: root).nodes
+                state.terminationTargets = tree
+                StdioProcess.signal(tree, SIGTERM)
+                if tree.isEmpty {
+                    state.cleanupCompleted = true
+                    return true
+                }
+                let workItem = DispatchWorkItem { [weak self] in
+                    self?.terminateImmediately()
+                }
+                state.delayedKillWorkItem = workItem
+                DispatchQueue.global(qos: .utility).asyncAfter(
+                    deadline: .now() + max(0, gracePeriod),
+                    execute: workItem
+                )
+                return false
+            }
+            if removeNow {
+                StdioProcess.running.withLock { $0.removeValue(forKey: id) }
+            }
+        }
+
+        func terminateImmediately() {
+            let outcome = state.withLock { state -> (shouldRemove: Bool, closeStdin: (@Sendable () -> Void)?) in
+                guard !state.cleanupCompleted else { return (false, nil) }
+                state.immediateRequested = true
+                state.delayedKillWorkItem?.cancel()
+                state.delayedKillWorkItem = nil
+                let close = state.onCloseStdin
+                state.onCloseStdin = nil
+                // Re-walk every live root/target before SIGKILL so descendants spawned or
+                // reparented to surviving targets during the grace period are also reaped.
+                let roots = ([state.launchIdentity].compactMap { $0 } + state.terminationTargets.reversed())
+                if !roots.isEmpty {
+                    let expanded = StdioProcess.processTree(from: roots).nodes
+                    StdioProcess.signal(expanded, SIGKILL)
+                }
+                state.terminationTargets.removeAll()
+                state.cleanupCompleted = true
+                return (true, close)
+            }
+            outcome.closeStdin?()
+            if outcome.shouldRemove {
+                StdioProcess.running.withLock { $0.removeValue(forKey: id) }
+            }
+        }
+
+        private func applyImmediate(extraRoots: [ProcessIdentity]) {
+            let shouldRemove = state.withLock { state -> Bool in
+                guard !state.cleanupCompleted else { return false }
+                state.delayedKillWorkItem?.cancel()
+                state.delayedKillWorkItem = nil
+                let roots = extraRoots + state.terminationTargets.reversed()
+                if !roots.isEmpty {
+                    let expanded = StdioProcess.processTree(from: roots).nodes
+                    StdioProcess.signal(expanded, SIGKILL)
+                }
+                state.terminationTargets.removeAll()
+                state.cleanupCompleted = true
+                return true
+            }
+            if shouldRemove {
+                StdioProcess.running.withLock { $0.removeValue(forKey: id) }
+            }
+        }
+    }
+
+    private static let running = Mutex<[UUID: OwnershipRecord]>([:])
 
     final class OutputBudget: Sendable {
         private struct Usage {
@@ -129,7 +330,6 @@ final class StdioProcess: @unchecked Sendable {
         var framingFinished = false
         var framingBytes = 0
         var terminating = false
-        var terminationTargets: [ProcessIdentity] = []
         var queuedBytes = 0
         var timedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
         var exitStatus: Int32?
@@ -137,6 +337,7 @@ final class StdioProcess: @unchecked Sendable {
     }
 
     private let state: Mutex<State>
+    private let ownership: OwnershipRecord
     private let localOutput = OutputBudget(bytes: 256 * 1024 * 1024, messages: 16_384)
     private let aggregateOutput: OutputBudget
 
@@ -144,6 +345,11 @@ final class StdioProcess: @unchecked Sendable {
          framing: Framing = .lines, aggregateOutput: OutputBudget? = nil) {
         let stream = AsyncStream.makeStream(of: MessageStream.Entry.self)
         state = Mutex(State(framer: StdioFramer(framing: framing)))
+        let stdinPipe = stdin
+        let writeQ = writeQueue
+        ownership = OwnershipRecord(onCloseStdin: {
+            writeQ.async { try? stdinPipe.fileHandleForWriting.close() }
+        })
         self.aggregateOutput = aggregateOutput ?? Self.sharedOutput
         messages = MessageStream(stream: stream.stream)
         continuation = stream.continuation
@@ -198,18 +404,21 @@ final class StdioProcess: @unchecked Sendable {
             }
             self.appendError(data)
         }
-        process.terminationHandler = { [weak self] process in
+        process.terminationHandler = { [weak self, ownership] process in
+            ownership.markRootExited()
             self?.didExit(process.terminationStatus)
         }
+        Self.running.withLock { $0[ownership.id] = ownership }
         do {
             try process.run()
         } catch {
+            ownership.abandonBeforeLaunch()
             stdout.fileHandleForReading.readabilityHandler = nil
             stderr.fileHandleForReading.readabilityHandler = nil
             continuation.finish()
             throw error
         }
-        Self.running.withLock { $0[ObjectIdentifier(self)] = WeakBox(self) }
+        ownership.bindLaunchIdentity(Self.identity(process.processIdentifier))
     }
 
     func send(_ message: JSONValue, completion: ((Bool) -> Void)? = nil) {
@@ -279,12 +488,12 @@ final class StdioProcess: @unchecked Sendable {
         return saved == current ? .matches : .different
     }
 
-    struct ProcessIdentity: Sendable {
+    struct ProcessIdentity: Sendable, Hashable {
         let fingerprint: Fingerprint
         let parent: pid_t
     }
 
-    private static func identity(_ pid: pid_t) -> ProcessIdentity? {
+    static func identity(_ pid: pid_t) -> ProcessIdentity? {
         guard pid > 0 else { return nil }
         var info = proc_bsdinfo()
         let size = MemoryLayout<proc_bsdinfo>.size
@@ -293,31 +502,77 @@ final class StdioProcess: @unchecked Sendable {
         return ProcessIdentity(fingerprint: fingerprint, parent: pid_t(info.pbi_ppid))
     }
 
-    static func processTree(_ root: pid_t) -> [ProcessIdentity] {
+    static func processTree(
+        rootIdentity: ProcessIdentity,
+        maxChildBuffer: Int = 16_384,
+        maxNodes: Int = 4_096,
+        lookup: (pid_t) -> ProcessIdentity? = { StdioProcess.identity($0) },
+        listChildren: (pid_t, UnsafeMutablePointer<pid_t>?, Int32) -> Int32 = { proc_listchildpids($0, $1, $2) }
+    ) -> (nodes: [ProcessIdentity], truncated: Bool) {
+        processTree(from: [rootIdentity], maxChildBuffer: maxChildBuffer, maxNodes: maxNodes, lookup: lookup, listChildren: listChildren)
+    }
+
+    static func processTree(
+        from roots: [ProcessIdentity],
+        maxChildBuffer: Int = 16_384,
+        maxNodes: Int = 4_096,
+        lookup: (pid_t) -> ProcessIdentity? = { StdioProcess.identity($0) },
+        listChildren: (pid_t, UnsafeMutablePointer<pid_t>?, Int32) -> Int32 = { proc_listchildpids($0, $1, $2) }
+    ) -> (nodes: [ProcessIdentity], truncated: Bool) {
         var collected: [ProcessIdentity] = []
         var visited = Set<pid_t>()
-        func collect(_ pid: pid_t, parent: pid_t? = nil) {
-            guard visited.insert(pid).inserted, let identity = identity(pid),
-                  parent == nil || identity.parent == parent else { return }
-            collected.append(identity)
-            var capacity = 32
-            while capacity <= 4_096 {
+        var truncated = false
+        let effectiveMaxBuffer = max(1, maxChildBuffer)
+        let effectiveMaxNodes = max(1, maxNodes)
+
+        func collect(_ expected: ProcessIdentity) {
+            guard collected.count < effectiveMaxNodes else {
+                truncated = true
+                return
+            }
+            let pid = expected.fingerprint.pid
+            guard visited.insert(pid).inserted else { return }
+            guard let initial = lookup(pid), initial.fingerprint == expected.fingerprint else { return }
+
+            var capacity = min(32, effectiveMaxBuffer)
+            while true {
                 var children = [pid_t](repeating: 0, count: capacity)
-                let found = children.withUnsafeMutableBytes { bytes in
-                    proc_listchildpids(pid, bytes.baseAddress, Int32(bytes.count))
+                let found = children.withUnsafeMutableBufferPointer { buffer in
+                    listChildren(pid, buffer.baseAddress, Int32(buffer.count * MemoryLayout<pid_t>.stride))
                 }
+                // Re-verify parent identity after proc_listchildpids so a recycled PID's
+                // new children cannot be swept into our tree.
+                guard let after = lookup(pid), after.fingerprint == expected.fingerprint else { return }
                 let count = Int(found)
-                guard count > 0 else { return }
-                if count >= capacity {
-                    capacity *= 2
+                if count <= 0 {
+                    collected.append(expected)
+                    return
+                }
+                if count >= capacity && capacity < effectiveMaxBuffer {
+                    capacity = min(capacity * 2, effectiveMaxBuffer)
                     continue
                 }
-                for child in children.prefix(count) where child > 0 { collect(child, parent: pid) }
+                collected.append(expected)
+                if count > capacity || (count >= capacity && capacity >= effectiveMaxBuffer) {
+                    truncated = true
+                }
+                let usable = min(count, children.count)
+                for child in children.prefix(usable) where child > 0 {
+                    guard collected.count < effectiveMaxNodes else {
+                        truncated = true
+                        return
+                    }
+                    guard let childIdentity = lookup(child), childIdentity.parent == pid else { continue }
+                    collect(childIdentity)
+                }
                 return
             }
         }
-        collect(root)
-        return collected.reversed()
+
+        for root in roots {
+            collect(root)
+        }
+        return (collected.reversed(), truncated)
     }
 
     static func signal(_ tree: [ProcessIdentity], _ signal: Int32) {
@@ -328,43 +583,42 @@ final class StdioProcess: @unchecked Sendable {
         }
     }
 
+    /// Prepares an ownership record before `Process.run()` so fast exits cannot race with
+    /// registration. Call `bindLaunchIdentity` on launch success or `abandonBeforeLaunch` on failure.
+    static func prepareLaunchedProcess() -> OwnershipRecord {
+        let record = OwnershipRecord()
+        running.withLock { $0[record.id] = record }
+        return record
+    }
+
+    static var trackedOwnershipCount: Int {
+        running.withLock { $0.count }
+    }
+
     func terminate() {
-        let shouldTerminate = state.withLock { state in
-            guard !state.terminating else { return false }
-            state.terminating = true
-            return true
-        }
-        guard shouldTerminate else { return }
-        let tree = process.isRunning ? Self.processTree(process.processIdentifier) : []
-        state.withLock { $0.terminationTargets = tree }
-        let handle = stdin.fileHandleForWriting
-        writeQueue.async { try? handle.close() }
-        Self.signal(tree, SIGTERM)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
-            Self.signal(tree, SIGKILL)
-        }
+        state.withLock { $0.terminating = true }
+        ownership.terminateGracefully(gracePeriod: 3)
     }
 
-    /// SIGKILLs the tree `terminate()` snapshotted. Quit cannot wait for the delayed kill.
+    /// Immediately SIGKILLs the launch-bound tree and any live descendants without waiting
+    /// for a SIGTERM grace window or firing SIGTERM handlers first.
     func terminateImmediately() {
-        terminate()
-        let tree = state.withLock { $0.terminationTargets }
-        Self.signal(tree, SIGKILL)
+        state.withLock { $0.terminating = true }
+        ownership.terminateImmediately()
     }
 
-    /// Fingerprinted kill of every process this type still owns. Does not signal a process group.
+    /// Reaps all tracked processes and pending descendant cleanups immediately on app quit.
     static func terminateRunningImmediately() {
-        let processes = running.withLock { $0.values.compactMap(\.process) }
-        for process in processes { process.terminateImmediately() }
+        let records = running.withLock { Array($0.values) }
+        for record in records { record.terminateImmediately() }
     }
 
     func terminateAndWait(timeout: TimeInterval) async {
         terminate()
         let gracefulWait = min(0.25, max(0, timeout) / 2)
         await waitUntilExit(timeout: gracefulWait)
-        let targets = state.withLock { $0.terminationTargets }
-        Self.signal(targets, SIGKILL)
-        await waitUntilExit(timeout: timeout - gracefulWait)
+        ownership.terminateImmediately()
+        await waitUntilExit(timeout: max(0, timeout - gracefulWait))
     }
 
     func waitUntilExit(timeout: TimeInterval) async {
@@ -488,7 +742,6 @@ final class StdioProcess: @unchecked Sendable {
     }
 
     private func didExit(_ status: Int32) {
-        Self.running.withLock { $0[ObjectIdentifier(self)] = nil }
         let waiters = state.withLock { state in
             state.exitStatus = status
             let waiters = state.exitWaiters

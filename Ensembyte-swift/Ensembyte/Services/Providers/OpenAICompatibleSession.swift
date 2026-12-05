@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses provider configuration, permission events, Shell, and NativeFileTools.
- * [OUTPUT]: Streams OpenAI-compatible sessions, bounds each SSE line, and dispatches approved native tools.
+ * [INPUT]: Uses provider configuration, permission events, Shell, NativeFileTools, and SSELineBuffer.
+ * [OUTPUT]: Streams OpenAI-compatible sessions with bounded error bodies, SSE lines, and stream accumulators, and dispatches approved native tools.
  * [POS]: Owns provider tool approval. NativeFileTools enforces filesystem scope and redacts denials.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -117,7 +117,7 @@ class OpenAICompatibleSession: ProviderSession {
     /// One response's reported token counts, kept apart from `ContextUsage` (which
     /// only needs a total against the window). `input` already includes `cached`,
     /// as the API reports it, so nothing here is summed from the others.
-    private struct ReportedTokenUsage: Sendable {
+    struct ReportedTokenUsage: Sendable {
         var total: Int
         var input: Int?
         var output: Int?
@@ -142,8 +142,89 @@ class OpenAICompatibleSession: ProviderSession {
         var emittedOutput: Bool
     }
 
+    /// Per-round stream resource ceilings guarding against unbounded SSE/tool accumulation.
+    struct StreamResourceLimits: Sendable {
+        let errorBodyBytes: Int
+        let sseLineBytes: Int
+        let contentBytes: Int
+        let reasoningBytes: Int
+        let maxToolCalls: Int
+        let aggregateToolCallBytes: Int
+
+        static let `default` = StreamResourceLimits(
+            errorBodyBytes: 8_192,
+            sseLineBytes: StdioFramer.sizeLimit,
+            contentBytes: 16 * 1024 * 1024,
+            reasoningBytes: 16 * 1024 * 1024,
+            maxToolCalls: 256,
+            aggregateToolCallBytes: 16 * 1024 * 1024
+        )
+    }
+
+    struct StreamAccumulatorState: Sendable {
+        struct Entry: Sendable {
+            var id = ""
+            var name = ""
+            var arguments = ""
+
+            var totalBytes: Int { id.utf8.count + name.utf8.count + arguments.utf8.count }
+        }
+
+        private(set) var content = ""
+        private(set) var reasoning = ""
+        private(set) var accumulators: [Int: Entry] = [:]
+        private var totalToolCallBytes = 0
+
+        mutating func appendContent(_ text: String, limits: StreamResourceLimits = .default) throws {
+            let addition = text.utf8.count
+            guard addition <= limits.contentBytes - content.utf8.count else {
+                throw ProviderError.failed("The streamed response content exceeded the resource limit.")
+            }
+            content += text
+        }
+
+        mutating func appendReasoning(_ think: String, limits: StreamResourceLimits = .default) throws {
+            let addition = think.utf8.count
+            guard addition <= limits.reasoningBytes - reasoning.utf8.count else {
+                throw ProviderError.failed("The streamed reasoning content exceeded the resource limit.")
+            }
+            reasoning += think
+        }
+
+        mutating func appendToolCall(
+            index: Int,
+            id: String,
+            name: String,
+            arguments: String,
+            limits: StreamResourceLimits = .default
+        ) throws {
+            guard index >= 0 else {
+                throw ProviderError.failed("The response returned a negative tool call index.")
+            }
+            var acc = accumulators[index] ?? Entry()
+            if accumulators[index] == nil {
+                guard accumulators.count < limits.maxToolCalls else {
+                    throw ProviderError.failed("The response exceeded the maximum number of tool calls.")
+                }
+            }
+            let previousBytes = acc.totalBytes
+            let nextID = id.isEmpty ? acc.id : id
+            let nextName = name.isEmpty ? acc.name : name
+            let projectedBytes = nextID.utf8.count + nextName.utf8.count + acc.arguments.utf8.count + arguments.utf8.count
+            let delta = projectedBytes - previousBytes
+            guard delta <= limits.aggregateToolCallBytes - totalToolCallBytes else {
+                throw ProviderError.failed("The tool arguments exceeded the aggregate message limit.")
+            }
+            acc.id = nextID
+            acc.name = nextName
+            acc.arguments += arguments
+            totalToolCallBytes += delta
+            accumulators[index] = acc
+        }
+    }
+
     /// One parsed SSE value, ready for the main actor to emit.
-    private enum StreamChunk: Sendable {
+    enum StreamChunk: Sendable {
         case text(String)
         case reasoning(String)
         case toolCall(index: Int, id: String, name: String, arguments: String)
@@ -154,11 +235,14 @@ class OpenAICompatibleSession: ProviderSession {
     }
 
     /// Holds consecutive text off the main actor and yields it as one larger
-    /// delta, at most 30 ms after the first piece, so the main actor hops less.
-    private actor StreamCoalescer {
+    /// delta, at most 30 ms after the first piece or once 64 KB buffers, so
+    /// the main actor hops less without buffering unbounded content off-actor.
+    actor StreamCoalescer {
+        private static let maxPendingBytes = 65_536
         private let continuation: AsyncStream<StreamChunk>.Continuation
         private var pendingText = ""
         private var pendingReasoning = ""
+        private var flushTask: Task<Void, Never>?
         private var finished = false
 
         init(continuation: AsyncStream<StreamChunk>.Continuation) {
@@ -169,14 +253,22 @@ class OpenAICompatibleSession: ProviderSession {
             if !pendingReasoning.isEmpty { flush() }
             let idle = pendingText.isEmpty
             pendingText += value
-            if idle { scheduleFlush() }
+            if pendingText.utf8.count >= Self.maxPendingBytes {
+                flush()
+            } else if idle {
+                scheduleFlush()
+            }
         }
 
         func appendReasoning(_ value: String) {
             if !pendingText.isEmpty { flush() }
             let idle = pendingReasoning.isEmpty
             pendingReasoning += value
-            if idle { scheduleFlush() }
+            if pendingReasoning.utf8.count >= Self.maxPendingBytes {
+                flush()
+            } else if idle {
+                scheduleFlush()
+            }
         }
 
         func emitToolCall(index: Int, id: String, name: String, arguments: String) {
@@ -215,6 +307,8 @@ class OpenAICompatibleSession: ProviderSession {
         }
 
         private func flush() {
+            flushTask?.cancel()
+            flushTask = nil
             if !pendingText.isEmpty {
                 continuation.yield(.text(pendingText))
                 pendingText = ""
@@ -226,8 +320,10 @@ class OpenAICompatibleSession: ProviderSession {
         }
 
         private func scheduleFlush() {
-            Task.detached {
+            flushTask?.cancel()
+            flushTask = Task.detached {
                 try? await Task.sleep(for: .milliseconds(30))
+                guard !Task.isCancelled else { return }
                 await self.flush()
             }
         }
@@ -615,12 +711,9 @@ class OpenAICompatibleSession: ProviderSession {
 
         let messageID = nextID("message")
         let thoughtID = nextID("thought")
-        var content = ""
-        var reasoning = ""
+        var streamState = StreamAccumulatorState()
         var sawContent = false
         var sawReasoning = false
-        struct Accumulator { var id = ""; var name = ""; var arguments = "" }
-        var accumulators: [Int: Accumulator] = [:]
         var usage: ContextUsage?
         var tokenUsage: ReportedTokenUsage?
         var streamError: String?
@@ -637,12 +730,11 @@ class OpenAICompatibleSession: ProviderSession {
             throw StreamAttemptFailure(underlying: error, emittedOutput: false)
         }
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-            // Read the error body for a useful message.
-            var body = ""
-            for try await line in bytes.lines {
-                body += line + "\n"
-                if body.count > 8_000 { break }
-            }
+            let body = try await Self.readBoundedErrorBody(
+                from: bytes,
+                limit: StreamResourceLimits.default.errorBodyBytes
+            )
+            if Task.isCancelled || interrupted { throw CancellationError() }
             var round = StreamRound()
             round.statusCode = http.statusCode
             round.rawError = errorMessage(fromBody: body, statusCode: http.statusCode)
@@ -657,44 +749,40 @@ class OpenAICompatibleSession: ProviderSession {
             let coalescer = StreamCoalescer(continuation: continuation)
             let drain = Task.detached(priority: .userInitiated) {
                 do {
-                    try await Self.drainSSE(bytes: bytes, into: coalescer, contextWindow: contextWindow)
+                    try await Self.drainSSEBytes(bytes: bytes, into: coalescer, contextWindow: contextWindow)
                 } catch is CancellationError {
                     await coalescer.finish()
                 } catch {
                     await coalescer.fail(chunkError: error)
                 }
             }
-            // A stop cancels the drain directly, so its per-line
+            // A stop cancels the drain directly, so its per-byte
             // Task.isCancelled check fires instead of it reading on. (Cancelling the
             // waiting task alone would leave the detached drain reading.)
             sseDrain = Task {
                 await withTaskCancellationHandler { await drain.value } onCancel: { drain.cancel() }
             }
             // A stop cancels the consumer; cancelling the drain makes its
-            // per-line Task.isCancelled check fire instead of reading on.
+            // per-byte Task.isCancelled check fire instead of reading on.
             continuation.onTermination = { _ in drain.cancel() }
         }
-        defer { sseDrain = nil }
+        defer {
+            sseDrain?.cancel()
+            sseDrain = nil
+        }
         for await chunk in stream {
             if Task.isCancelled || interrupted { throw CancellationError() }
             switch chunk {
             case .text(let text):
-                content += text
+                try streamState.appendContent(text)
                 if !sawContent { sawContent = true }
                 onEvent?(.messageDelta(id: messageID, text: text))
             case .reasoning(let think):
-                reasoning += think
+                try streamState.appendReasoning(think)
                 if !sawReasoning { sawReasoning = true }
                 onEvent?(.reasoningDelta(id: thoughtID, text: think))
             case .toolCall(let index, let id, let name, let args):
-                var acc = accumulators[index] ?? Accumulator()
-                if !id.isEmpty { acc.id = id }
-                if !name.isEmpty { acc.name = name }
-                acc.arguments += args
-                guard acc.arguments.utf8.count <= StdioFramer.sizeLimit else {
-                    throw ProviderError.failed("The tool arguments exceeded the message limit.")
-                }
-                accumulators[index] = acc
+                try streamState.appendToolCall(index: index, id: id, name: name, arguments: args)
             case .usage(let value):
                 usage = value
             case .tokenUsage(let value):
@@ -707,7 +795,7 @@ class OpenAICompatibleSession: ProviderSession {
                 }
                 // Delegations can launch while text is streaming. Replaying that
                 // response could repeat work already dispatched by the runtime.
-                if HydraPrompts.streamedDelegations(in: content)?.delegations.isEmpty == false {
+                if HydraPrompts.streamedDelegations(in: streamState.content)?.delegations.isEmpty == false {
                     throw ProviderError.failed("\(error.localizedDescription) This response was not retried because it had already streamed a head delegation.")
                 }
                 // The typed error (a URLError, normally) is carried up intact, with
@@ -718,21 +806,21 @@ class OpenAICompatibleSession: ProviderSession {
         }
 
         var round = StreamRound()
-        round.content = content
-        round.reasoning = reasoning
+        round.content = streamState.content
+        round.reasoning = streamState.reasoning
         round.usage = usage
         round.tokenUsage = tokenUsage
         round.rawError = streamError
         round.statusCode = statusCode
-        if sawContent || !content.isEmpty {
-            onEvent?(.messageCompleted(id: messageID, text: content))
+        if sawContent || !streamState.content.isEmpty {
+            onEvent?(.messageCompleted(id: messageID, text: streamState.content))
         }
-        if sawReasoning || !reasoning.isEmpty {
-            onEvent?(.reasoningCompleted(id: thoughtID, text: reasoning))
+        if sawReasoning || !streamState.reasoning.isEmpty {
+            onEvent?(.reasoningCompleted(id: thoughtID, text: streamState.reasoning))
         }
-        let ordered = accumulators.keys.sorted()
+        let ordered = streamState.accumulators.keys.sorted()
         for index in ordered {
-            let acc = accumulators[index]!
+            let acc = streamState.accumulators[index]!
             guard !acc.name.isEmpty else { continue }
             round.toolCalls.append(PendingToolCall(
                 id: acc.id.isEmpty ? nextID("tool") : acc.id,
@@ -743,13 +831,31 @@ class OpenAICompatibleSession: ProviderSession {
         return round
     }
 
-    /// Runs off the main actor: trims, parses and picks apart each SSE line,
-    /// then feeds chunks to the coalescer. A transport failure is delivered as
-    /// a chunk; CancellationError is rethrown for the stop path.
-    private nonisolated static func drainSSE(bytes: URLSession.AsyncBytes, into coalescer: StreamCoalescer, contextWindow: Int) async throws {
+    nonisolated static func readBoundedErrorBody<S: AsyncSequence>(
+        from bytes: S,
+        limit: Int = StreamResourceLimits.default.errorBodyBytes
+    ) async throws -> String where S.Element == UInt8 {
+        var data = Data()
+        data.reserveCapacity(min(1_024, max(0, limit)))
+        for try await byte in bytes {
+            if Task.isCancelled { throw CancellationError() }
+            guard data.count < limit else { break }
+            data.append(byte)
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Runs off the main actor: bounds each SSE line, parses and picks apart events,
+    /// then feeds chunks to the coalescer. A transport or resource failure is delivered
+    /// as a chunk; CancellationError is rethrown for the stop path.
+    nonisolated static func drainSSEBytes<S: AsyncSequence>(
+        bytes: S,
+        into coalescer: StreamCoalescer,
+        contextWindow: Int,
+        lineLimit: Int = StreamResourceLimits.default.sseLineBytes
+    ) async throws where S.Element == UInt8 {
         do {
-            var pending: [UInt8] = []
-            pending.reserveCapacity(256)
+            var lineBuffer = SSELineBuffer(limit: lineLimit)
             func accept(_ line: String) async throws -> Bool {
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard trimmed.hasPrefix("data:") else { return false }
@@ -766,6 +872,8 @@ class OpenAICompatibleSession: ProviderSession {
                     let cached = u["prompt_tokens_details"]?["cached_tokens"]?.int
                         ?? u["input_tokens_details"]?["cached_tokens"]?.int
                         ?? u["prompt_cache_hit_tokens"]?.int
+                    // Reported totals only: the cached count is already part of the
+                    // input, and the context window says nothing about consumption.
                     let total = u["total_tokens"]?.int ?? ((input ?? 0) + (output ?? 0))
                     if total > 0 {
                         await coalescer.emitUsage(ContextUsage(usedTokens: total, windowTokens: contextWindow))
@@ -789,13 +897,19 @@ class OpenAICompatibleSession: ProviderSession {
                 }
                 return false
             }
+            var sawDone = false
             for try await byte in bytes {
                 if Task.isCancelled { throw CancellationError() }
-                if let line = try SSELineBuffer.consume(byte, into: &pending) {
-                    if try await accept(line) { break }
+                if let line = try lineBuffer.consume(byte) {
+                    if try await accept(line) {
+                        sawDone = true
+                        break
+                    }
                 }
             }
-            if !pending.isEmpty { _ = try await accept(String(decoding: pending, as: UTF8.self)) }
+            if !sawDone, let tail = lineBuffer.finish() {
+                _ = try await accept(tail)
+            }
             await coalescer.finish()
         } catch is CancellationError {
             await coalescer.finish()
@@ -1383,20 +1497,5 @@ class OpenAICompatibleSession: ProviderSession {
     private func nextID(_ prefix: String) -> String {
         counter += 1
         return "\(prefix)-\(counter)-\(UUID().uuidString.prefix(8))"
-    }
-}
-
-/// One SSE line, capped at the stdio frame limit so a stream with no newline cannot grow without bound.
-enum SSELineBuffer {
-    struct TooLong: Error {}
-
-    static func consume(_ byte: UInt8, into buffer: inout [UInt8], limit: Int = StdioFramer.sizeLimit) throws -> String? {
-        if byte == 10 {
-            defer { buffer.removeAll(keepingCapacity: true) }
-            return String(decoding: buffer, as: UTF8.self)
-        }
-        guard buffer.count < limit else { throw TooLong() }
-        buffer.append(byte)
-        return nil
     }
 }

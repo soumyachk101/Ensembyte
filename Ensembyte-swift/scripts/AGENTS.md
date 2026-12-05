@@ -7,12 +7,12 @@
 - build_changelog.py generates the website changelog from release notes.
 - build_project_symbol_catalogue.py generates the app’s project-symbol catalogue.
 - check_swift_credentials.py scans Swift source, its Git index, and app bundles with redacted diagnostics.
-- check_swift_release_bundle.py checks the release bundle identifier, version, arm64 slice, public signing pin, license, and SwiftTerm notice before a disk image is built.
+- check_swift_release_bundle.py checks the release bundle identifier, version, thin arm64 Mach-O executable, symlink-free containment, public signing pin, license, and SwiftTerm notice before a disk image is built.
 - compare_swift_native_benchmarks.py compares native XCTest runtime or mock-provider exports against an explicit p95 tolerance. It validates the optional warm timeline metrics together. Dedicated restart profiles compare Hydra interruption boundaries or both integrated application workloads.
 - deploy_site.sh deploys the project site.
 - hydra_heads.py runs the Hydra head workflow.
 - og-home.html defines the homepage social preview.
-- package_dmg.sh checks credentials and the release bundle inventory, then creates the macOS disk image.
+- package_dmg.sh checks credentials, release bundle inventory, and bundle signature integrity, then creates the macOS disk image.
 - posters_and_qa.py generates video posters and checks capture outputs.
 - prepare_swift_xctestrun.py isolates XCTest environments and enables opt-in offscreen, displayed, and Hydra restart benchmarks.
 - publish_release.sh publishes prepared release artifacts.
@@ -28,7 +28,7 @@
 - test_benchmark_swift_mock_runs.py checks worker metrics, manifest boundaries, and timeout cleanup.
 - test_benchmark_swift_workload.py checks supported workload sizes, repeatability, and output protection.
 - test_check_swift_credentials.py exercises the scanner, linked-worktree index, and packaging gate.
-- test_check_swift_release_bundle.py checks bundle identity, the arm64 slice, license bytes, and a changed package pin.
+- test_check_swift_release_bundle.py checks project-derived identity/version/build, thin arm64 Mach-O, symlink/containment rejection, license bytes, package pin, and packager signature enforcement.
 - test_compare_swift_native_benchmarks.py checks benchmark comparability, metric completeness, and regression outcomes.
 - test_prepare_swift_xctestrun.py tests plist plan isolation and fixture Git selection.
 - test_sign_swift_release.py verifies exact manifest bytes and CLI failure paths with ephemeral Ed25519 keys.

@@ -220,6 +220,14 @@ nonisolated enum ArtifactPDFNavigation {
         guard (1...pageCount).contains(target) else { return nil }
         return target
     }
+
+    static func pageText(number: Int, count: Int) -> String {
+        "Page \(number) of \(count)"
+    }
+
+    static func pageAccessibilityLabel(number: Int, count: Int) -> String {
+        "PDF page \(number) of \(count)"
+    }
 }
 
 private struct ArtifactPDFPreview: View {
@@ -232,7 +240,7 @@ private struct ArtifactPDFPreview: View {
     var body: some View {
         VStack(spacing: 10) {
             if let page {
-                Image(page.image, scale: 1, label: Text("PDF page \(page.number) of \(page.count)"))
+                Image(page.image, scale: 1, label: Text(ArtifactPDFNavigation.pageAccessibilityLabel(number: page.number, count: page.count)))
                     .resizable()
                     .scaledToFit()
                 if page.count > 1 {
@@ -245,8 +253,8 @@ private struct ArtifactPDFPreview: View {
                         .keyboardShortcut(.leftArrow, modifiers: [])
                         .accessibilityHint("Shows the previous PDF page")
                         .disabled(pageNumber == 1)
-                        Text("Page \(page.number) of \(page.count)")
-                            .accessibilityLabel("PDF page \(page.number) of \(page.count)")
+                        Text(ArtifactPDFNavigation.pageText(number: page.number, count: page.count))
+                            .accessibilityLabel(ArtifactPDFNavigation.pageAccessibilityLabel(number: page.number, count: page.count))
                         Button("Next page") {
                             if let target = ArtifactPDFNavigation.nextPage(from: pageNumber, pageCount: page.count, delta: 1) {
                                 pageNumber = target
@@ -256,6 +264,11 @@ private struct ArtifactPDFPreview: View {
                         .accessibilityHint("Shows the next PDF page")
                         .disabled(pageNumber == page.count)
                     }
+                } else {
+                    Text(ArtifactPDFNavigation.pageText(number: page.number, count: page.count))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel(ArtifactPDFNavigation.pageAccessibilityLabel(number: page.number, count: page.count))
                 }
             } else if unavailable {
                 Text("Preview unavailable").foregroundStyle(.secondary)

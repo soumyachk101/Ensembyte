@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses badge title, attention state, Reduce Motion, and window anchor coordinates.
+ * [OUTPUT]: Renders conversation badge pills and coordinates anchored popovers with focus restoration.
+ * [POS]: Hosts badge popovers such as artifact previews while preserving keyboard focus on dismiss.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
@@ -120,6 +126,8 @@ final class BadgePopoverCoordinator: NSObject, NSPopoverDelegate {
     private var monitors: [Any] = []
     private weak var shownIn: NSWindow?
     private var shownRect: NSRect = .zero
+    private weak var restoredTarget: NSView?
+    private var closedByOutsideClick = false
     var onClose: (() -> Void)?
 
     override init() {
@@ -135,10 +143,36 @@ final class BadgePopoverCoordinator: NSObject, NSPopoverDelegate {
 
     var isShown: Bool { popover.isShown }
 
+    private static func focusTarget(from responder: NSResponder?) -> NSView? {
+        if let textView = responder as? NSTextView, textView.isFieldEditor {
+            return textView.delegate as? NSView
+        }
+        return responder as? NSView
+    }
+
+    func captureFocus(in window: NSWindow?) {
+        closedByOutsideClick = false
+        guard let window else {
+            restoredTarget = nil
+            return
+        }
+        restoredTarget = Self.focusTarget(from: window.firstResponder)
+    }
+
+    func restoreFocusIfNeeded(in window: NSWindow?, closedByOutsideClick: Bool) {
+        let target = restoredTarget
+        restoredTarget = nil
+        self.closedByOutsideClick = false
+        guard !closedByOutsideClick, let window, let target,
+              target.window === window, !target.isHiddenOrHasHiddenAncestor else { return }
+        window.makeFirstResponder(target)
+    }
+
     func show<Content: View>(_ content: Content) {
         guard let anchor = anchorRect.flatMap(WindowRectAnchor.target(for:)) else { return }
         // Opened again while the last one is still fading out: that one goes at once.
         if popover.isShown { popover.close() }
+        captureFocus(in: anchor.view.window)
         // The content closes the popover itself through the environment (a sheet that
         // answers, a card whose button acts), the way rows in an AppKit popover do.
         let content = content.environment(\.closePopover, { [weak self] in self?.close() })
@@ -161,8 +195,12 @@ final class BadgePopoverCoordinator: NSObject, NSPopoverDelegate {
 
     nonisolated func popoverDidClose(_ notification: Notification) {
         Task { @MainActor [weak self] in
-            self?.stopMonitors()
-            self?.onClose?()
+            guard let self else { return }
+            self.stopMonitors()
+            let window = self.shownIn
+            let outside = self.closedByOutsideClick
+            self.restoreFocusIfNeeded(in: window, closedByOutsideClick: outside)
+            self.onClose?()
         }
     }
 
@@ -189,6 +227,7 @@ final class BadgePopoverCoordinator: NSObject, NSPopoverDelegate {
     private func handleMouseDown(_ event: NSEvent) -> NSEvent? {
         guard let window = event.window, let shownIn, window === shownIn else { return event }
         if shownRect.contains(event.locationInWindow) { return event }
+        closedByOutsideClick = true
         close()
         return event
     }

@@ -7,6 +7,25 @@
 import Foundation
 import SwiftUI
 
+nonisolated enum IDEAccessibility {
+    static func directoryValue(isExpanded: Bool) -> String {
+        isExpanded ? "Expanded" : "Collapsed"
+    }
+
+    static func fileValue(isDirty: Bool) -> String {
+        isDirty ? "Unsaved changes" : ""
+    }
+
+    static func diffLineLabel(_ line: DiffLine) -> String {
+        let body = line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "blank" : line.text
+        switch line.kind {
+        case .addition: return "Added: \(body)"
+        case .deletion: return "Removed: \(body)"
+        case .context, .note: return body
+        }
+    }
+}
+
 /// The Changes tab: the working tree's diff, polled every two seconds while
 /// on screen. The changed files list with their +/- counts; a tapped file
 /// shows its hunks inline, added lines green-tinted, removed red.
@@ -89,6 +108,8 @@ struct IDEChangesColumn: View {
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(files.count) files, plus \(totalAdd) lines, minus \(totalDel) lines")
     }
 
     private var fileList: some View {
@@ -157,14 +178,22 @@ struct IDEChangesColumn: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            guard selectedDiffPath != file.path else { return }
-            selectedDiffPath = file.path
-            reviews = [:]
-            accepted = [:]
-            reviewMessage = nil
+            selectDiffFile(file)
         }
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(file.path), plus \(file.additions) lines, minus \(file.deletions) lines")
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction {
+            selectDiffFile(file)
+        }
+    }
+
+    private func selectDiffFile(_ file: DiffFile) {
+        guard selectedDiffPath != file.path else { return }
+        selectedDiffPath = file.path
+        reviews = [:]
+        accepted = [:]
+        reviewMessage = nil
     }
 
     private func diffBody(for file: DiffFile) -> some View {
@@ -229,6 +258,8 @@ struct IDEChangesColumn: View {
                 )
         )
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: IDEAccessibility.diffLineLabel(line)))
     }
 
     private func symbol(for file: DiffFile) -> String {

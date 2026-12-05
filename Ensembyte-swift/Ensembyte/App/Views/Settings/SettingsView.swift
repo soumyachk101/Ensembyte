@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses AppModel settings, provider and MCP registries, and Reduce Motion preferences.
+ * [OUTPUT]: Renders the Settings sidebar, preference cards, and SettingsAccessibility helpers.
+ * [POS]: Hosts in-window Settings pages and navigation state inside the main window.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
@@ -233,6 +239,7 @@ struct SettingsNavRow<Icon: View>: View {
     let action: () -> Void
     @ViewBuilder let icon: Icon
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
 
     var body: some View {
@@ -254,11 +261,11 @@ struct SettingsNavRow<Icon: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background { shape.fill(fill) }
             .contentShape(shape)
-            .animation(Chrome.hover, value: isSelected)
+            .animation(reduceMotion ? nil : Chrome.hover, value: isSelected)
         }
         .buttonStyle(.plain)
         .onHover { hovering in
-            withAnimation(Chrome.hover) { isHovering = hovering }
+            withAnimation(reduceMotion ? nil : Chrome.hover) { isHovering = hovering }
         }
         .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : .isButton)
     }
@@ -634,6 +641,7 @@ private struct AppZoomCard: View {
 
 nonisolated enum SettingsAccessibility {
     static let backdropOpacityLabel = "Window opacity"
+    static let backdropOpacityResetLabel = "Reset window opacity"
 
     static func backdropOpacityValue(_ opacity: Double) -> String {
         "\(Int((max(0, min(1, opacity)) * 100).rounded()))%"
@@ -647,6 +655,7 @@ nonisolated enum SettingsAccessibility {
 /// Clear glass on the left, a solid base on the right, the stock look in the middle,
 /// with a reset that shows only once the slider has left the stock look.
 private struct BackdropOpacitySlider: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var value: Double
 
     private var isOffStock: Bool { abs(value - AppSettings.defaultBackdropOpacity) >= 0.005 }
@@ -675,7 +684,7 @@ private struct BackdropOpacitySlider: View {
         .overlay(alignment: .leading) {
             if isOffStock {
                 Button {
-                    withAnimation(.snappy(duration: 0.2)) { value = AppSettings.defaultBackdropOpacity }
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { value = AppSettings.defaultBackdropOpacity }
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(.subheadline, weight: .medium))
@@ -685,13 +694,14 @@ private struct BackdropOpacitySlider: View {
                 }
                 .buttonStyle(.plain)
                 .help("Back to the stock look")
+                .accessibilityLabel(Text(SettingsAccessibility.backdropOpacityResetLabel))
                 .offset(x: -28)
-                .transition(.opacity.combined(with: .offset(x: 6)))
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: 6)))
             }
         }
-        .animation(.snappy(duration: 0.2), value: isOffStock)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: isOffStock)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text("Window transparency"))
+        .accessibilityLabel(Text(SettingsAccessibility.backdropOpacityLabel))
     }
 }
 
@@ -763,6 +773,7 @@ final class ProviderRowExpansion {
 
 private struct ProviderSettingsSection: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let provider: ProviderKind
     /// Whether the row is open (`ProviderRowExpansion`): every row starts collapsed.
     @Binding var isExpanded: Bool
@@ -815,7 +826,7 @@ private struct ProviderSettingsSection: View {
             HStack(spacing: 12) {
                 Button {
                     guard hasDetails else { return }
-                    withAnimation(Chrome.panelSlide) { isExpanded.toggle() }
+                    withAnimation(reduceMotion ? nil : Chrome.panelSlide) { isExpanded.toggle() }
                 } label: {
                     HStack(spacing: 12) {
                         ProviderIcon(provider: provider, size: 16)
@@ -851,7 +862,7 @@ private struct ProviderSettingsSection: View {
                 }
                 if hasDetails {
                     Button {
-                        withAnimation(Chrome.panelSlide) { isExpanded.toggle() }
+                        withAnimation(reduceMotion ? nil : Chrome.panelSlide) { isExpanded.toggle() }
                     } label: {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11, weight: .semibold))
@@ -1371,6 +1382,7 @@ private struct ProjectMarksRow: View {
 /// The theme menu: System on top, then the dark and the light themes in their
 /// own sections, each with a swatch of its surface and accent.
 private struct ThemePickerButton: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var selection: AppTheme
 
     @State private var isPresented = false
@@ -1402,7 +1414,7 @@ private struct ThemePickerButton: View {
         .fixedSize()
         .chromeGlassCapsule()
         .onHover { hovering in
-            withAnimation(Chrome.hover) { isHovering = hovering }
+            withAnimation(reduceMotion ? nil : Chrome.hover) { isHovering = hovering }
         }
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             PopoverMenu {

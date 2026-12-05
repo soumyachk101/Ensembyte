@@ -163,6 +163,136 @@ final class ProjectWindowRestorationTests: XCTestCase {
         XCTAssertTrue(model.liveRuntimes.isEmpty)
     }
 
+    func testPendingNotificationDismissesSettingsOnColdLaunch() async throws {
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let suite = "ProjectWindowRestorationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(settings: AppSettings(defaults: defaults))
+        let project = model.addProject(at: workspace.directory)
+        let destination = addThread(to: project, in: model, timestamp: 20)
+        SettingsNavigation.shared.present(page: .about)
+        defer { SettingsNavigation.shared.dismiss() }
+        XCTAssertTrue(SettingsNavigation.shared.isPresented)
+
+        model.navigateFromThreadNotification(destination.id)
+        let loaded = await model.loadLocalLibrary()
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(model.selectedThreadID, destination.id)
+        XCTAssertFalse(SettingsNavigation.shared.isPresented)
+    }
+
+    func testCandidateEvaluationDoesNotMutateSavedThreadPreference() async throws {
+        try await withProjects { model, _, first, second in
+            let saved = addThread(to: first, in: model, timestamp: 10)
+            let archived = addThread(to: first, in: model, timestamp: 20) { $0.isArchived = true }
+            let helper = addThread(to: first, in: model, timestamp: 30) { $0.parentThreadID = saved.id }
+            let foreign = addThread(to: second, in: model, timestamp: 40)
+            model.settings.rememberProjectThread(saved.id, in: first.id)
+
+            for candidate in [UUID(), archived.id, helper.id, foreign.id] {
+                XCTAssertNil(model.restoredProjectThreadID(candidate, in: first))
+                XCTAssertEqual(model.settings.lastThreadID(in: first.id), saved.id)
+            }
+            XCTAssertEqual(model.restoredProjectThreadID(saved.id, in: first), saved.id)
+        }
+    }
+
+    func testNavigateToWorkspaceProjectFallbackSkipsOrphanHelpersAndInaccessibleWorktrees() async throws {
+        try await withProjects { model, _, first, second in
+            let missingWorktree = URL(fileURLWithPath: first.path).appending(path: "missing-wt").path
+            let inaccessible = addThread(to: first, in: model, timestamp: 30) {
+                $0.isPinned = true
+                $0.worktreePath = missingWorktree
+            }
+            let orphanHelper = addThread(to: first, in: model, timestamp: 40) {
+                $0.isPinned = true
+                $0.parentThreadID = UUID()
+            }
+            let accessible = addThread(to: first, in: model, timestamp: 10)
+
+            model.navigateToWorkspaceProject(second.id)
+            model.navigateToWorkspaceProject(first.id)
+            XCTAssertNotEqual(model.selectedThreadID, inaccessible.id)
+            XCTAssertNotEqual(model.selectedThreadID, orphanHelper.id)
+            XCTAssertEqual(model.selectedThreadID, accessible.id)
+        }
+    }
+
+    func testOpenThreadOnLaunchFallbackRejectsInaccessibleProjectRoot() async throws {
+        let workspace = try TemporaryTestWorkspace()
+        let suite = "ProjectWindowRestorationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            workspace.cleanUp()
+        }
+        let model = AppModel(settings: AppSettings(defaults: defaults))
+        let loaded = await model.loadLocalLibrary()
+        XCTAssertTrue(loaded)
+        let project = model.addProject(at: workspace.directory)
+        addThread(to: project, in: model, timestamp: 10)
+        model.settings.lastProjectID = project.id
+        workspace.cleanUp()
+
+        model.openThreadOnLaunch()
+        XCTAssertNil(model.selectedThreadID)
+    }
+
+    func testDeletingThreadNeighborSelectionSkipsHelpersAndInaccessibleWorkspaces() async throws {
+        try await withProjects { model, _, first, _ in
+            let accessibleFirst = addThread(to: first, in: model, timestamp: 10)
+            let current = addThread(to: first, in: model, timestamp: 20)
+            _ = addThread(to: first, in: model, timestamp: 30) {
+                $0.parentThreadID = UUID()
+            }
+            _ = addThread(to: first, in: model, timestamp: 40) {
+                $0.worktreePath = URL(fileURLWithPath: first.path).appending(path: "missing-neighbor").path
+            }
+
+            model.selectedThreadID = current.id
+            model.delete(current.id)
+            XCTAssertEqual(model.selectedThreadID, accessibleFirst.id)
+        }
+    }
+
+    func testWakeNotificationReconcilesOnlyLoadedLibraryAfterWake() async throws {
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let suite = "ProjectWindowRestorationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let model = AppModel(settings: AppSettings(defaults: defaults))
+        let delegate = AppDelegate()
+        delegate.model = model
+        let center = NotificationCenter()
+        var calls: [([UUID], Bool)] = []
+        delegate.onWakeReconcile = { ids, afterWake in
+            calls.append((ids, afterWake))
+        }
+        let observer = delegate.observeWakeNotifications(in: center)
+        defer { center.removeObserver(observer) }
+
+        center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        await Task.yield()
+        XCTAssertTrue(calls.isEmpty)
+
+        let loaded = await model.loadLocalLibrary()
+        XCTAssertTrue(loaded)
+        let project = model.addProject(at: workspace.directory)
+        let thread = addThread(to: project, in: model, timestamp: 10)
+        center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        for _ in 0..<20 where calls.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.0, model.threads.map(\.id))
+        XCTAssertTrue(calls.first?.0.contains(thread.id) == true)
+        XCTAssertEqual(calls.first?.1, true)
+    }
+
     func testDefaultsKeepOnlyTheMostRecentlySelectedProjects() throws {
         let suite = "ProjectWindowRestorationTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -251,6 +381,7 @@ final class ProjectWindowRestorationTests: XCTestCase {
 
     func testSettingsAccessibilityLabelsAndZoomResetHiding() {
         XCTAssertEqual(SettingsAccessibility.backdropOpacityLabel, "Window opacity")
+        XCTAssertEqual(SettingsAccessibility.backdropOpacityResetLabel, "Reset window opacity")
         XCTAssertEqual(SettingsAccessibility.backdropOpacityValue(0.0), "0%")
         XCTAssertEqual(SettingsAccessibility.backdropOpacityValue(0.65), "65%")
         XCTAssertEqual(SettingsAccessibility.backdropOpacityValue(1.5), "100%")

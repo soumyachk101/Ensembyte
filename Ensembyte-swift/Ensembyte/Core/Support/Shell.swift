@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses Foundation, Synchronization, and CommitCredit for subprocess execution.
- * [OUTPUT]: Provides process launch checks, descendant shutdown, command classification, and Git-specific environments.
+ * [INPUT]: Uses Foundation, Synchronization, StdioProcess, and CommitCredit for subprocess execution.
+ * [OUTPUT]: Provides process launch checks, launch-bound descendant shutdown, command classification, and Git-specific environments.
  * [POS]: Core process support shared by the app and its services.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -70,6 +70,12 @@ final class HydraPublicationLaunchGate: Sendable {
 }
 
 enum Shell {
+    private final class OwnershipSlot: Sendable {
+        private let state = Mutex<StdioProcess.OwnershipRecord?>(nil)
+        func set(_ record: StdioProcess.OwnershipRecord?) { state.withLock { $0 = record } }
+        func get() -> StdioProcess.OwnershipRecord? { state.withLock { $0 } }
+    }
+
     /// Runs a process to completion off the main actor and collects its output. With an
     /// `outputLimit`, only that many bytes of each stream's tail are kept (a command a model
     /// runs can print without end for the whole timeout; the app's own commands keep it all).
@@ -104,6 +110,7 @@ enum Shell {
         stderr.fileHandleForReading.readabilityHandler = collector.reader(for: .stderr)
 
         let cancelled = Mutex(false)
+        let ownership = OwnershipSlot()
         var deadline: Task<Void, Never>?
         defer {
             deadline?.cancel()
@@ -115,23 +122,33 @@ enum Shell {
             return try await withCheckedThrowingContinuation { continuation in
                 let once = OnceContinuation(continuation)
                 process.terminationHandler = { process in
+                    ownership.get()?.markRootExited()
                     once.resume(returning: process.terminationStatus)
                 }
                 do {
                     try cancelled.withLock { isCancelled in
                         if isCancelled { throw CancellationError() }
                         try beforeLaunch()
-                        if let launchGate {
-                            try launchGate.launch(processID: process.processIdentifier) { try process.run() }
-                        } else {
-                            try process.run()
+                        let record = StdioProcess.prepareLaunchedProcess()
+                        ownership.set(record)
+                        do {
+                            if let launchGate {
+                                try launchGate.launch(processID: process.processIdentifier) { try process.run() }
+                            } else {
+                                try process.run()
+                            }
+                        } catch {
+                            ownership.set(nil)
+                            record.abandonBeforeLaunch()
+                            throw error
                         }
+                        record.bindLaunchIdentity(StdioProcess.identity(process.processIdentifier))
                         didLaunch()
                     }
-                    deadline = Task {
+                    deadline = Task { [ownership] in
                         do { try await Task.sleep(for: .seconds(timeout)) }
                         catch { return }
-                        terminate(process)
+                        terminate(ownership.get())
                     }
                 } catch {
                     once.resume(throwing: error)
@@ -147,7 +164,7 @@ enum Shell {
         } onCancel: {
             cancelled.withLock { isCancelled in
                 isCancelled = true
-                terminate(process)
+                terminate(ownership.get())
             }
         }
         deadline?.cancel()
@@ -157,13 +174,8 @@ enum Shell {
         return ShellResult(status: status, stdout: output.stdout, stderr: output.stderr)
     }
 
-    private static func terminate(_ process: Process) {
-        guard process.isRunning else { return }
-        let tree = StdioProcess.processTree(process.processIdentifier)
-        StdioProcess.signal(tree, SIGTERM)
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
-            StdioProcess.signal(tree, SIGKILL)
-        }
+    private static func terminate(_ ownership: StdioProcess.OwnershipRecord?) {
+        ownership?.terminateGracefully(gracePeriod: 1)
     }
 
     /// Runs a named tool found on the login PATH.

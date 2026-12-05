@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-# [INPUT]: Reads a candidate app bundle, the Xcode project, Package.resolved, and the repo license files.
-# [OUTPUT]: Exits 0 when the bundle identity, arm64 slice, public pin, and license notices match. Exits 1 on a mismatch and 2 when a path cannot be read.
+# [INPUT]: Reads a candidate app bundle, the Xcode project, Package.resolved, and repo license files.
+# [OUTPUT]: Exits 0 when the bundle identity, thin arm64 executable, containment, public pin, and license notices match. Exits 1 on mismatch and 2 on unreadable or symlinked paths.
 # [POS]: Release inventory gate used before a disk image is built. It does not sign, notarize, or publish.
 # [PROTOCOL]: Update this header on change, then check AGENTS.md
 import argparse
 import json
+import os
 import plistlib
+import struct
 import sys
 from pathlib import Path
 
@@ -15,9 +17,9 @@ PINS = {
     "swift-argument-parser": ("1.8.2", "6a52f3251125d74daf04fcbd5e6f08a75d074382"),
 }
 CPU_ARM64 = 0x0100000C
-CPU_X86_64 = 0x01000007
 MH_MAGIC_64 = 0xFEEDFACF
-FAT_MAGIC = 0xCAFEBABE
+MH_EXECUTE = 2
+FAT_MAGICS = {0xCAFEBABE, 0xCAFEBABF, 0xBEBAFECA, 0xBFBAFECA}
 
 
 class InventoryError(Exception):
@@ -57,6 +59,7 @@ def release_settings(project_text):
         "version": shared_value("MARKETING_VERSION"),
         "build": shared_value("CURRENT_PROJECT_VERSION"),
         "minimum": shared_value("MACOSX_DEPLOYMENT_TARGET"),
+        "executable": targets[0].get("PRODUCT_NAME"),
     }
     overrides = {
         "MARKETING_VERSION": resolved["version"],
@@ -64,6 +67,8 @@ def release_settings(project_text):
         "MACOSX_DEPLOYMENT_TARGET": resolved["minimum"],
     }
     for target in targets:
+        if target.get("PRODUCT_NAME") != resolved["executable"]:
+            raise InventoryError("release build settings disagree")
         for key, expected in overrides.items():
             if key in target and target[key] != expected:
                 raise InventoryError("release build settings disagree")
@@ -82,24 +87,15 @@ def package_pins(resolved_text):
     return found
 
 
-def mach_architectures(blob):
-    if len(blob) < 8:
-        raise InventoryError("executable is too small to be arm64")
-    magic = int.from_bytes(blob[:4], "little")
-    names = {CPU_ARM64: "arm64", CPU_X86_64: "x86_64"}
-    if magic == MH_MAGIC_64:
-        return {names.get(int.from_bytes(blob[4:8], "little"), "other")}
-    if int.from_bytes(blob[:4], "big") == FAT_MAGIC:
-        count = int.from_bytes(blob[4:8], "big")
-        if len(blob) < 8 + 20 * count:
-            raise InventoryError("universal executable header is truncated")
-        found = set()
-        for index in range(count):
-            offset = 8 + 20 * index
-            cpu = int.from_bytes(blob[offset:offset + 4], "big")
-            found.add(names.get(cpu, "other"))
-        return found
-    raise InventoryError("executable is not a Mach-O")
+def validate_thin_arm64_macho(blob):
+    if len(blob) < 32:
+        raise InventoryError("executable header is too small to be thin arm64 Mach-O")
+    big_magic = int.from_bytes(blob[:4], "big")
+    if big_magic in FAT_MAGICS:
+        raise InventoryError("executable is a universal fat Mach-O; expected thin arm64 Mach-O")
+    magic, cputype, _, filetype = struct.unpack("<IIII", blob[:16])
+    if magic != MH_MAGIC_64 or cputype != CPU_ARM64 or filetype != MH_EXECUTE:
+        raise InventoryError("executable is not a thin arm64 Mach-O")
 
 
 def swiftterm_notice(notices):
@@ -113,31 +109,71 @@ def swiftterm_notice(notices):
     return section.strip() + "\n"
 
 
-def read_regular(path, limit=None):
-    if path.is_symlink() or not path.is_file():
-        raise InventoryError(f"{path.name} must be a regular file inside the bundle", 2)
+def read_regular(path, root, limit=None):
+    if root.is_symlink() or not root.is_dir():
+        raise InventoryError(f"{root.name} must be a non-symlink directory", 2)
     try:
-        with path.open("rb") as handle:
+        rel = path.relative_to(root)
+    except ValueError as error:
+        raise InventoryError(f"{path.name} escapes {root.name}", 2) from error
+
+    current = root
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise InventoryError(f"{path.name} uses an unauthorized symlink inside {root.name}", 2)
+
+    try:
+        resolved_root = root.resolve(strict=True)
+        resolved_path = path.resolve(strict=True)
+    except OSError as error:
+        raise InventoryError(f"could not resolve {path.name}", 2) from error
+
+    if not resolved_path.is_relative_to(resolved_root) or not resolved_path.is_file():
+        raise InventoryError(f"{path.name} must be a regular file inside {root.name}", 2)
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        raise InventoryError(f"could not read {path.name}", 2) from error
+    try:
+        with os.fdopen(fd, "rb") as handle:
             return handle.read() if limit is None else handle.read(limit)
     except OSError as error:
         raise InventoryError(f"could not read {path.name}", 2) from error
 
 
+def decode_utf8(blob, label):
+    try:
+        return blob.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise InventoryError(f"{label} is not valid UTF-8", 2) from error
+
+
 def check(app, root):
     app = Path(app)
     root = Path(root)
-    if not app.is_dir() or not root.is_dir():
-        raise InventoryError("app or repository root is missing", 2)
-    settings = release_settings(read_regular(root / "Ensembyte.xcodeproj" / "project.pbxproj").decode())
-    pins = package_pins(read_regular(
-        root / "Ensembyte.xcodeproj" / "project.xcworkspace" / "xcshareddata" / "swiftpm" / "Package.resolved"
-    ).decode())
+    if app.is_symlink() or not app.is_dir() or root.is_symlink() or not root.is_dir():
+        raise InventoryError("app or repository root is missing or a symlink", 2)
+    settings = release_settings(
+        decode_utf8(read_regular(root / "Ensembyte.xcodeproj" / "project.pbxproj", root), "project.pbxproj")
+    )
+    pins = package_pins(
+        decode_utf8(
+            read_regular(
+                root / "Ensembyte.xcodeproj" / "project.xcworkspace" / "xcshareddata" / "swiftpm" / "Package.resolved",
+                root,
+            ),
+            "Package.resolved",
+        )
+    )
     for identity, expected in PINS.items():
         if pins.get(identity) != expected:
             raise InventoryError(f"Package.resolved pin for {identity} does not match the release baseline")
     info_path = app / "Contents" / "Info.plist"
     try:
-        info = plistlib.loads(read_regular(info_path))
+        info = plistlib.loads(read_regular(info_path, app))
     except (plistlib.InvalidFileException, InventoryError) as error:
         if isinstance(error, InventoryError):
             raise
@@ -152,21 +188,29 @@ def check(app, root):
         if info.get(key) != expected:
             raise InventoryError(f"{key} does not match the release project")
     executable_name = info.get("CFBundleExecutable")
-    if not isinstance(executable_name, str) or not executable_name or "/" in executable_name:
-        raise InventoryError("CFBundleExecutable is missing")
+    if (
+        not isinstance(executable_name, str)
+        or not executable_name
+        or "/" in executable_name
+        or "\0" in executable_name
+        or executable_name in {".", ".."}
+    ):
+        raise InventoryError("CFBundleExecutable is invalid")
+    if settings["executable"] and executable_name != settings["executable"]:
+        raise InventoryError("CFBundleExecutable does not match the release project")
     executable = app / "Contents" / "MacOS" / executable_name
-    if mach_architectures(read_regular(executable, limit=4096)) != {"arm64"}:
-        raise InventoryError("executable is not a thin arm64 Mach-O")
+    validate_thin_arm64_macho(read_regular(executable, app, limit=4096))
     resources = app / "Contents" / "Resources"
-    pairs = (
-        (root / "Ensembyte" / "Resources" / "ReleaseSigningPublicKey.txt", resources / "ReleaseSigningPublicKey.txt"),
-        (root / "LICENSE", resources / "LICENSE"),
+    source_pin = read_regular(root / "Ensembyte" / "Resources" / "ReleaseSigningPublicKey.txt", root)
+    bundled_pin = read_regular(resources / "ReleaseSigningPublicKey.txt", app)
+    if not source_pin.strip() or source_pin != bundled_pin:
+        raise InventoryError("ReleaseSigningPublicKey.txt does not match the repository copy")
+    if read_regular(root / "LICENSE", root) != read_regular(resources / "LICENSE", app):
+        raise InventoryError("LICENSE does not match the repository copy")
+    notice = swiftterm_notice(
+        decode_utf8(read_regular(root / "THIRD_PARTY_NOTICES.md", root), "THIRD_PARTY_NOTICES.md")
     )
-    for source, bundled in pairs:
-        if read_regular(source) != read_regular(bundled):
-            raise InventoryError(f"{bundled.name} does not match the repository copy")
-    notice = swiftterm_notice(read_regular(root / "THIRD_PARTY_NOTICES.md").decode())
-    bundled_notices = read_regular(resources / "THIRD_PARTY_NOTICES.md").decode(errors="replace")
+    bundled_notices = read_regular(resources / "THIRD_PARTY_NOTICES.md", app).decode(errors="replace")
     if notice not in bundled_notices:
         raise InventoryError("bundled notices omit the pinned SwiftTerm MIT text")
 

@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses the current thread workspace and the shared terminal session store.
- * [OUTPUT]: Hosts the chat terminal and reconnects ended sessions within their current workspace.
- * [POS]: Resolves workspace authorization from AppModel when a terminal action is invoked.
+ * [INPUT]: Uses the current thread workspace, shared terminal session store, and Reduce Motion preferences.
+ * [OUTPUT]: Hosts the chat terminal, restores focus when hidden, and reconnects ended sessions within their workspace.
+ * [POS]: Resolves workspace authorization from AppModel and preserves responder focus across terminal open/hide.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -17,6 +17,7 @@ struct TerminalPanel: View {
     /// The height while the edge is being dragged. Settings take it on release, so a drag
     /// never writes user defaults on every frame.
     @State private var dragHeight: Double?
+    @State private var focusRestorer = TerminalFocusRestorer()
 
     var body: some View {
         let terminals = model.terminals
@@ -62,11 +63,21 @@ struct TerminalPanel: View {
             .frame(height: 38)
 
             if let selected {
-                TerminalHost(session: selected, runtime: runtime, isDark: colorScheme == .dark) { runtime.isTerminalVisible = false }
+                TerminalHost(session: selected, runtime: runtime, isDark: colorScheme == .dark, focusRestorer: focusRestorer) { runtime.isTerminalVisible = false }
                     .id(selected.id)
                     .padding(.leading, 12)
                     .padding(.trailing, 6)
                     .padding(.bottom, 6)
+                    .onAppear {
+                        focusRestorer.captureIfNeeded(from: NSApp.keyWindow, excluding: selected.view)
+                    }
+                    .onDisappear {
+                        focusRestorer.restoreIfNeeded(
+                            in: selected.view.window ?? NSApp.keyWindow,
+                            terminalView: selected.view,
+                            isTerminalVisible: runtime.isTerminalVisible
+                        )
+                    }
             } else {
                 // Every tab closed leaves the drawer open with nothing in it; the way
                 // back is here rather than only on the plus in the corner.
@@ -116,6 +127,13 @@ struct TerminalPanel: View {
             if let currentDirectory {
                 terminals.ensureTerminal(threadID: runtime.threadID, directory: currentDirectory)
             }
+        }
+        .onDisappear {
+            focusRestorer.restoreIfNeeded(
+                in: NSApp.keyWindow,
+                terminalView: nil,
+                isTerminalVisible: runtime.isTerminalVisible
+            )
         }
     }
 
@@ -220,9 +238,10 @@ final class TerminalResizeHandleView: NSView {
     private var showsGrip: Bool { isHovering || isDragging }
 
     private func updateGrip(animated: Bool) {
+        let effectiveAnimated = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let width = showsGrip ? Grip.shownWidth : Grip.restWidth
         CATransaction.begin()
-        if animated {
+        if effectiveAnimated {
             CATransaction.setAnimationDuration(Grip.duration)
             CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
         } else {
@@ -322,6 +341,7 @@ private struct TerminalTab: View {
             // Hidden means unclickable, so a tab that shows no cross takes no tap
             // where its cross would be and selects like the rest of the tab.
             .allowsHitTesting(isHovering || isSelected)
+            .accessibilityHidden(!(isHovering || isSelected))
         }
         .font(.callout)
         .padding(.horizontal, 10)
@@ -342,10 +362,54 @@ private struct TerminalTab: View {
 /// Hosts a long-lived terminal view, moving it between containers as threads change.
 /// The container coalesces the terminal's own re-wrap while the window resizes (see
 /// `TerminalHostContainer`); outside a resize the view resizes exactly as before.
+@MainActor
+final class TerminalFocusRestorer {
+    private weak var window: NSWindow?
+    private weak var restoredTarget: NSView?
+
+    private static func focusTarget(from responder: NSResponder?) -> NSView? {
+        if let textView = responder as? NSTextView, textView.isFieldEditor {
+            return textView.delegate as? NSView
+        }
+        return responder as? NSView
+    }
+
+    func captureIfNeeded(from window: NSWindow?, excluding terminalView: NSView?) {
+        guard let window, let candidate = Self.focusTarget(from: window.firstResponder) else { return }
+        if let terminalView, candidate === terminalView || candidate.isDescendant(of: terminalView) { return }
+        if let existing = restoredTarget, existing.window === window, !existing.isHiddenOrHasHiddenAncestor { return }
+        self.window = window
+        restoredTarget = candidate
+    }
+
+    func restoreIfNeeded(in window: NSWindow?, terminalView: NSView?, isTerminalVisible: Bool = false) {
+        guard !isTerminalVisible else { return }
+        let targetWindow = window ?? self.window
+        let saved = restoredTarget
+        self.window = nil
+        restoredTarget = nil
+        guard let targetWindow, let saved,
+              saved.window === targetWindow, !saved.isHiddenOrHasHiddenAncestor else { return }
+        let responder = targetWindow.firstResponder
+        let stillInTerminal = responder === terminalView
+            || responder === targetWindow
+            || responder == nil
+        let isInsideTerminal: Bool
+        if let terminalView, let responderView = Self.focusTarget(from: responder) {
+            isInsideTerminal = responderView === terminalView || responderView.isDescendant(of: terminalView)
+        } else {
+            isInsideTerminal = false
+        }
+        guard stillInTerminal || isInsideTerminal else { return }
+        targetWindow.makeFirstResponder(saved)
+    }
+}
+
 struct TerminalHost: NSViewRepresentable {
     let session: TerminalSession
     let runtime: ThreadRuntime
     let isDark: Bool
+    var focusRestorer: TerminalFocusRestorer? = nil
     /// Escape in the terminal with the shell at its prompt: the panel closes the way ⌘J
     /// closes it. A program in the foreground (vim, claude, less) gets its Escape as ever.
     let onEscapeAtPrompt: () -> Void
@@ -386,8 +450,10 @@ struct TerminalHost: NSViewRepresentable {
         guard runtime.terminalWantsFocus else { return }
         let runtime = runtime
         let view = session.view
+        let restorer = focusRestorer
         Task { @MainActor in
             guard runtime.terminalWantsFocus, let window = view.window else { return }
+            restorer?.captureIfNeeded(from: window, excluding: view)
             runtime.terminalWantsFocus = false
             window.makeFirstResponder(view)
         }

@@ -1,8 +1,15 @@
+/**
+ * [INPUT]: Uses ThreadRuntime drafts, file/command suggestion state, and Reduce Motion preferences.
+ * [OUTPUT]: Renders the chat composer pill, accessible action controls, attachment strip, and suggestion popover.
+ * [POS]: Owns keyboard-accessible prompt editing and draft controls for the active thread.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
 struct ComposerArea: View {
     @Environment(\.chatColumnIsShown) private var isColumnShown
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let runtime: ThreadRuntime
     /// The folder the thread works in, for the `@` file index. Read once by the chat and
     /// handed down, so the composer never observes the project itself.
@@ -37,7 +44,7 @@ struct ComposerArea: View {
             .padding(.horizontal, 20)
             .padding(.bottom, Self.bottomInset)
             .frame(maxWidth: .infinity)
-            .animation(Chrome.panelSlide, value: runtime.approvals.map(\.id))
+            .animation(reduceMotion ? nil : Chrome.panelSlide, value: runtime.approvals.map(\.id))
     }
 
     private var areaContent: some View {
@@ -83,6 +90,7 @@ struct ComposerArea: View {
 /// Reading them here keeps stats refreshes and question arrivals off the area,
 /// whose body watches approvals alone.
 private struct TabSlot: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let runtime: ThreadRuntime
     let diffPopover: DiffPopoverCoordinator
     let showsChanges: Bool
@@ -99,7 +107,7 @@ private struct TabSlot: View {
                     // The queued steering prompts take the tab slot while any are queued:
                     // the changes tab hides behind them and reappears once the queue empties.
                     FollowUpQueueTab(runtime: runtime)
-                        .transition(.softAppear)
+                        .transition(reduceMotion ? .identity : .softAppear)
                 } else if showsChanges, let stats = runtime.changeStats {
                     ThreadChangesTab(
                         stats: stats,
@@ -107,7 +115,7 @@ private struct TabSlot: View {
                     ) {
                         runtime.showThreadDiff()
                     }
-                    .transition(.softAppear)
+                    .transition(reduceMotion ? .identity : .softAppear)
                 }
             }
         }
@@ -130,6 +138,7 @@ private struct ChangeStatsRefresh: View {
 struct ComposerView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.chatColumnIsShown) private var isColumnShown
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Plain reference: the pill itself never binds the draft, so a keystroke only
     /// reaches the text column and the send button's draft reader below.
     let runtime: ThreadRuntime
@@ -288,7 +297,7 @@ struct ComposerView: View {
             guard attachmentNotice != nil else { return }
             try? await Task.sleep(for: .seconds(5))
             guard !Task.isCancelled else { return }
-            withAnimation(Chrome.panelSlide) { attachmentNotice = nil }
+            withAnimation(reduceMotion ? nil : Chrome.panelSlide) { attachmentNotice = nil }
         }
     }
 
@@ -427,11 +436,11 @@ struct ComposerView: View {
             return false
         case .deleteAtStart:
             if runtime.draft.command != nil {
-                withAnimation(Chrome.panelSlide) { runtime.draft.command = nil }
+                withAnimation(reduceMotion ? nil : Chrome.panelSlide) { runtime.draft.command = nil }
                 return true
             }
             if !runtime.draft.quotes.isEmpty {
-                withAnimation(Chrome.panelSlide) { _ = runtime.draft.quotes.removeLast() }
+                withAnimation(reduceMotion ? nil : Chrome.panelSlide) { _ = runtime.draft.quotes.removeLast() }
                 return true
             }
             return false
@@ -562,7 +571,7 @@ struct ComposerView: View {
         suggestions = SuggestionState()
         if wasCommand, let c = suggestion.command {
             controller.replaceCharacters(in: range, with: "")
-            withAnimation(Chrome.panelSlide) {
+            withAnimation(reduceMotion ? nil : Chrome.panelSlide) {
                 runtime.draft.command = DraftCommand(name: c.name, detail: c.detail, isBuiltIn: c.isBuiltIn)
             }
             controller.focus()
@@ -592,7 +601,7 @@ struct ComposerView: View {
     }
 
     private func note(_ message: String) {
-        withAnimation(Chrome.panelSlide) { attachmentNotice = message }
+        withAnimation(reduceMotion ? nil : Chrome.panelSlide) { attachmentNotice = message }
     }
 
     private func chooseFiles() {
@@ -611,6 +620,7 @@ struct ComposerView: View {
 /// draft-text binding and the growth math, so a keystroke never reaches the pill itself.
 private struct ComposerTextColumn: View {
     @Environment(WindowLiveResize.self) private var liveResize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var runtime: ThreadRuntime
     let controller: ComposerController
     let placeholder: String
@@ -651,7 +661,7 @@ private struct ComposerTextColumn: View {
                     .foregroundStyle(Chrome.warning)
                     .lineLimit(1)
                     .padding(.bottom, 6)
-                    .transition(.softAppear)
+                    .transition(reduceMotion ? .identity : .softAppear)
             }
             ComposerTextView(
                 text: $runtime.draft.text,
@@ -673,7 +683,7 @@ private struct ComposerTextColumn: View {
             .frame(height: composerHeight, alignment: .top)
             .clipped()
             // While the window is being dragged the box's height follows the rewrap at once; a spring restarted per frame lagged it behind the window.
-            .animation(liveResize.isReshaping ? nil : .smooth(duration: 0.28), value: composerHeight)
+            .animation(liveResize.isReshaping || reduceMotion ? nil : .smooth(duration: 0.28), value: composerHeight)
         }
     }
 }
@@ -698,7 +708,6 @@ private struct AttachButton: View {
                 .font(Chrome.iconFont)
         }
         .buttonStyle(.chip(active: showingRecents))
-        .focusable(false)
         .help("Attach files")
         .accessibilityLabel(Text("Attach files"))
         .popover(isPresented: $showingRecents, arrowEdge: .bottom) {
@@ -742,6 +751,7 @@ private struct ComposerControls: View {
 /// The working dots behind the text. Reading `isRunning` here keeps the pill's body
 /// off the run flag, so starting and stopping a turn repaints the dots alone.
 private struct ComposerWorkingDotsSlot: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let runtime: ThreadRuntime
     @AppStorage("performanceMode", store: CaptureRun.defaults ?? .standard) private var performanceMode = false
 
@@ -753,7 +763,7 @@ private struct ComposerWorkingDotsSlot: View {
                 .frame(height: 24)
                 .frame(maxHeight: .infinity, alignment: .bottom)
                 .clipShape(.rect(cornerRadius: 22, style: .continuous))
-                .transition(.opacity.animation(.easeInOut(duration: 0.4)))
+                .transition(reduceMotion ? .identity : .opacity.animation(.easeInOut(duration: 0.4)))
         }
     }
 }
@@ -779,6 +789,7 @@ private struct ModelEffortSlot: View {
 /// Usage is read here rather than handed down, so a usage report repaints the ring alone.
 private struct ContextMeter: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let runtime: ThreadRuntime
     let provider: ProviderKind
     let headsProvider: ProviderKind?
@@ -812,7 +823,6 @@ private struct ContextMeter: View {
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .focusable(false)
             .help(helpText(fraction: fraction, hasCredits: hasCredits))
             .accessibilityLabel(Text(label(fraction: fraction, hasCredits: hasCredits)))
             // The ring is the only reading of the context window on screen, so the number
@@ -831,7 +841,7 @@ private struct ContextMeter: View {
                         Spacer(minLength: 8)
                         ChromeCircleButton(symbol: "arrow.up.right", help: "Open as a floating panel beside the chat") {
                             isPresented = false
-                            withAnimation(Chrome.panelSlide) {
+                            withAnimation(reduceMotion ? nil : Chrome.panelSlide) {
                                 model.settings.showsUsagePanel = true
                             }
                         }
@@ -906,6 +916,7 @@ private struct SendDraftState: View {
     let queueGoesToHead: Bool
     let send: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
 
     var body: some View {
@@ -916,8 +927,8 @@ private struct SendDraftState: View {
         } label: {
             Image(systemName: isRunning ? "stop.fill" : "arrow.up")
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
-                .contentTransition(.symbolEffect(.replace))
+                .foregroundStyle(isEnabled ? Color.white : Chrome.secondaryText)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 .frame(width: 28, height: 28)
                 .background(
                     Circle()
@@ -928,11 +939,10 @@ private struct SendDraftState: View {
                         .strokeBorder(isEnabled ? Color.white.opacity(isHovering ? 0.35 : 0.15) : Color.clear, lineWidth: 0.8)
                 }
                 .shadow(color: isEnabled && isHovering ? Color.accentColor.opacity(0.35) : .clear, radius: 4, y: 1)
-                .scaleEffect(isHovering && isEnabled ? 1.05 : 1.0)
-                .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isHovering)
+                .scaleEffect(isHovering && isEnabled && !reduceMotion ? 1.05 : 1.0)
+                .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.72), value: isHovering)
         }
         .buttonStyle(.plain)
-        .focusable(false)
         .disabled(!isEnabled || runtime.isReverting)
         .padding(.leading, 4)
         .onHover { isHovering = $0 }
@@ -963,6 +973,7 @@ private struct SendDraftState: View {
 }
 
 private struct DraftChips: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let runtime: ThreadRuntime
 
     private struct ChipKey: Equatable {
@@ -985,7 +996,7 @@ private struct DraftChips: View {
                                 .font(.system(.subheadline, weight: .medium))
                                 .foregroundStyle(Chrome.primaryText.opacity(0.9))
                             Button {
-                                withAnimation(Chrome.panelSlide) {
+                                withAnimation(reduceMotion ? nil : Chrome.panelSlide) {
                                     runtime.draft.command = nil
                                 }
                             } label: {
@@ -994,7 +1005,6 @@ private struct DraftChips: View {
                                     .foregroundStyle(Chrome.secondaryText)
                             }
                             .buttonStyle(.plain)
-                            .focusable(false)
                             .help("Remove command")
                             .accessibilityLabel(Text("Remove command"))
                         }
@@ -1014,7 +1024,7 @@ private struct DraftChips: View {
                                 .truncationMode(.tail)
                                 .frame(maxWidth: 260, alignment: .leading)
                             Button {
-                                withAnimation(Chrome.panelSlide) {
+                                withAnimation(reduceMotion ? nil : Chrome.panelSlide) {
                                     runtime.draft.quotes.removeAll { $0.id == quote.id }
                                 }
                             } label: {
@@ -1023,7 +1033,6 @@ private struct DraftChips: View {
                                     .foregroundStyle(Chrome.secondaryText)
                             }
                             .buttonStyle(.plain)
-                            .focusable(false)
                             .help("Remove quote")
                             .accessibilityLabel(Text("Remove quote"))
                         }
@@ -1034,8 +1043,8 @@ private struct DraftChips: View {
                 }
             }
             .padding(.bottom, 8)
-            .transition(.modifier(active: ChipRowCollapse(collapsed: true), identity: ChipRowCollapse(collapsed: false)))
-            .animation(Chrome.panelSlide, value: ChipKey(quoteIDs: quotes.map(\.id), commandName: command?.name))
+            .transition(reduceMotion ? .identity : .modifier(active: ChipRowCollapse(collapsed: true), identity: ChipRowCollapse(collapsed: false)))
+            .animation(reduceMotion ? nil : Chrome.panelSlide, value: ChipKey(quoteIDs: quotes.map(\.id), commandName: command?.name))
         }
     }
 }
@@ -1108,7 +1117,6 @@ private struct DraftAttachments: View {
                                         .padding(4)
                                 }
                                 .buttonStyle(.plain)
-                                .focusable(false)
                                 .offset(x: 6, y: -6)
                                 .accessibilityLabel(Text("Remove \(attachment.name)"))
                             }
@@ -1156,6 +1164,7 @@ struct Suggestion: Identifiable, Equatable {
 }
 
 private struct SuggestionPopoverRow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: Suggestion
     let isSelected: Bool
     let select: () -> Void
@@ -1191,7 +1200,7 @@ private struct SuggestionPopoverRow: View {
         .buttonStyle(.plain)
         .focusable(false)
         .onHover { hovering in
-            withAnimation(Chrome.hover) { isHovering = hovering }
+            withAnimation(reduceMotion ? nil : Chrome.hover) { isHovering = hovering }
             if hovering { select() }
         }
     }
