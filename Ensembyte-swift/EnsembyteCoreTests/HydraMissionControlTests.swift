@@ -1,9 +1,11 @@
 /**
  * [INPUT]: Uses synthetic goal graphs and a disposable Hydra journal.
- * [OUTPUT]: Checks Mission Control status projection, bounded paging, and orphan action selection.
+ * [OUTPUT]: Checks Mission Control status projection, dependency navigation, bounded paging, orphan action selection, and the visible accessibility tree.
  * [POS]: Verifies that dashboard labels and recovery controls follow the current durable checkpoint.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import AppKit
+import ApplicationServices
 import Foundation
 import XCTest
 @testable import Ensembyte
@@ -50,6 +52,82 @@ final class HydraMissionControlTests: XCTestCase {
         XCTAssertEqual(snapshot.tasks.last?.task.specification.dependencies, ["task-30"])
         XCTAssertNil(snapshot.tasks.first?.task.attempts.last?.measurements?.tokens)
         XCTAssertNil(snapshot.tasks.first?.task.attempts.last?.measurements?.costUSD)
+    }
+
+    func testDependencyNavigationFollowsDirectEdgesThroughBranchingAndFanIn() throws {
+        let goal = try makeGoal(dependencies: [[], ["task-0"], ["task-0"], ["task-2", "task-1"]])
+        let snapshot = HydraMissionControlSnapshot(checkpoint: goal)
+
+        XCTAssertEqual(snapshot.dependencies.successors(of: "task-0").map(\.id), ["task-1", "task-2"])
+        XCTAssertEqual(snapshot.dependencies.predecessors(of: "task-3").map(\.id), ["task-2", "task-1"])
+        XCTAssertEqual(snapshot.dependencies.successors(of: "task-1").map(\.title), ["Task 3"])
+        XCTAssertEqual(snapshot.dependencies.predecessors(of: "task-2").map(\.title), ["Task 0"])
+        XCTAssertTrue(snapshot.dependencies.predecessors(of: "task-0").isEmpty)
+        XCTAssertTrue(snapshot.dependencies.successors(of: "task-3").isEmpty)
+    }
+
+    func testDependencyNavigationRetainsMissingEndpointID() throws {
+        let task = try HydraGoalCheckpoint.Task(
+            delegation: .init(task: "Dependent task", prompt: "Synthetic", id: "task-0", dependsOn: ["missing-task"]),
+            provider: .codex
+        )
+        let dependencies = HydraMissionControlSnapshot.DependencyIndex(tasks: [task])
+
+        let missing = try XCTUnwrap(dependencies.predecessors(of: task.id).first)
+        XCTAssertEqual(missing.id, "missing-task")
+        XCTAssertNil(missing.title)
+        XCTAssertEqual(dependencies.successors(of: missing.id).map(\.title), ["Dependent task"])
+    }
+
+    func testDependencySelectionDoesNotCarryOverToAnotherGoalWithReusedTaskIDs() throws {
+        let original = try makeGoal(taskCount: 2)
+        let replacement = try HydraGoalCheckpoint(
+            id: UUID(), leadThreadID: original.leadThreadID, sourceTurnID: original.sourceTurnID,
+            objective: original.objective, tasks: original.tasks, limits: original.limits, createdAt: date
+        )
+        let originalSnapshot = HydraMissionControlSnapshot(checkpoint: original)
+        let replacementSnapshot = HydraMissionControlSnapshot(checkpoint: replacement)
+        let selection = try XCTUnwrap(originalSnapshot.selection(for: "task-1"))
+
+        XCTAssertEqual(originalSnapshot.selectedTaskID(selection), "task-1")
+        XCTAssertNil(replacementSnapshot.selectedTaskID(selection))
+        XCTAssertNotNil(replacementSnapshot.selection(for: "task-1"))
+        XCTAssertNil(replacementSnapshot.selection(for: "missing-task"))
+    }
+
+    func testDependencySelectionSurvivesARefreshedCheckpoint() async throws {
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let store = HydraGoalStore(root: workspace.directory)
+        let original = try makeGoal(taskCount: 3)
+        let displayed = HydraMissionControlSnapshot(checkpoint: original)
+        let selection = try XCTUnwrap(displayed.selection(for: "task-1"))
+        let saved = try await store.compareAndWrite(original, replacing: nil)
+        XCTAssertTrue(saved)
+
+        var updated = original
+        XCTAssertTrue(updated.pause())
+        let updatedJournal = try await store.compareAndWrite(updated, replacing: original)
+        XCTAssertTrue(updatedJournal)
+        let loaded = try await store.load(leadThreadID: original.leadThreadID)
+        let refreshed = HydraMissionControlSnapshot(checkpoint: try XCTUnwrap(loaded))
+
+        XCTAssertGreaterThan(refreshed.checkpoint.revision, displayed.checkpoint.revision)
+        XCTAssertEqual(refreshed.selectedTaskID(selection), "task-1")
+        XCTAssertEqual(refreshed.dependencies.predecessors(of: "task-1").map(\.id), ["task-0"])
+        XCTAssertEqual(refreshed.dependencies.successors(of: "task-1").map(\.id), ["task-2"])
+    }
+
+    func testDependencyNavigationIndexesTheDensestSupportedGoal() throws {
+        let ids = (0..<32).map { "task-\($0)" }
+        let goal = try makeGoal(dependencies: ids.indices.map { Array(ids.prefix($0)) })
+        let snapshot = HydraMissionControlSnapshot(checkpoint: goal)
+
+        for (index, id) in ids.enumerated() {
+            XCTAssertEqual(snapshot.dependencies.predecessors(of: id).map(\.id), Array(ids.prefix(index)))
+            XCTAssertEqual(snapshot.dependencies.successors(of: id).map(\.id), Array(ids.dropFirst(index + 1)))
+            XCTAssertEqual(snapshot.selectedTaskID(snapshot.selection(for: id)), id)
+        }
     }
 
     func testInterruptedJournalRetainsIdentityAndDisablesDispatchActionsAfterRestart() async throws {
@@ -186,11 +264,100 @@ final class HydraMissionControlTests: XCTestCase {
         XCTAssertTrue(HydraMissionControlSnapshot.page(ordered, index: .max).isEmpty)
     }
 
+    func testVisibleMissionControlOpensAndClosesWithEscape() async throws {
+        try await runVisibleMissionControl(inspectAccessibility: false)
+    }
+
+    func testVisibleMissionControlExposesTaskAccessibility() async throws {
+        try await runVisibleMissionControl(inspectAccessibility: true)
+    }
+
+    private func runVisibleMissionControl(inspectAccessibility: Bool) async throws {
+        try XCTSkipUnless(
+            EnsembyteApp.isUnitTestHost && ProcessInfo.processInfo.environment["ENSEMBYTE_VISIBLE_MISSION_CONTROL"] == "1",
+            "Run only in the opt-in isolated visible test host."
+        )
+        if inspectAccessibility {
+            try XCTSkipUnless(AXIsProcessTrusted(), "macOS has not authorized accessibility inspection from this test host.")
+        }
+        let manager = WindowManager.shared
+        let model = manager.model
+        let original = try makeGoal(taskCount: 2)
+        let saved = try await model.hydraGoalStore.compareAndWrite(original, replacing: nil)
+        XCTAssertTrue(saved)
+
+        NSApp.setActivationPolicy(.regular)
+        let window = manager.makeBenchmarkWindow()
+        manager.presentBenchmarkWindow(window)
+        defer {
+            model.isHydraMissionControlPresented = false
+            window.orderOut(nil)
+        }
+        model.isHydraMissionControlPresented = true
+
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(4)
+        var labels: [String] = []
+        repeat {
+            try await Task.sleep(for: .milliseconds(40))
+            if inspectAccessibility, let sheet = window.attachedSheet {
+                var roots: [NSObject] = [sheet]
+                if let view = sheet.contentView { roots.append(view) }
+                labels = Self.accessibilityLabels(in: roots)
+            }
+        } while (window.attachedSheet == nil || (inspectAccessibility && !labels.contains(where: { $0.contains(original.objective) })))
+            && clock.now < deadline
+
+        let sheet = try XCTUnwrap(window.attachedSheet, "The real RootView did not present its Mission Control sheet.")
+        let diagnostics = "key=\(sheet.isKeyWindow) visible=\(sheet.isVisible) labels=\(labels)"
+        XCTAssertTrue(sheet.isVisible, diagnostics)
+        if inspectAccessibility {
+            XCTAssertTrue(labels.contains(where: { $0.contains("Lead chat") }), diagnostics)
+            XCTAssertTrue(labels.contains(where: { $0.contains(original.objective) }), diagnostics)
+            XCTAssertTrue(labels.contains(where: { $0.contains("Refresh goals") }), diagnostics)
+            XCTAssertTrue(labels.contains(where: { $0.contains("Task 0") }), diagnostics)
+        }
+        let escape = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: sheet.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53
+        ))
+        NSApp.sendEvent(escape)
+        let dismissalDeadline = clock.now + .seconds(1)
+        while model.isHydraMissionControlPresented && clock.now < dismissalDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertFalse(model.isHydraMissionControlPresented, "Escape did not activate the sheet's Done button.")
+    }
+
+    private static func accessibilityLabels(in roots: [NSObject]) -> [String] {
+        let children = NSSelectorFromString("accessibilityChildren")
+        let label = NSSelectorFromString("accessibilityLabel")
+        let value = NSSelectorFromString("accessibilityValue")
+        var pending = roots
+        var visited: Set<ObjectIdentifier> = []
+        var labels: [String] = []
+        while let node = pending.popLast(), visited.count < 512 {
+            guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
+            for selector in [label, value] where node.responds(to: selector) {
+                if let text = node.perform(selector)?.takeUnretainedValue() as? String { labels.append(text) }
+            }
+            if node.responds(to: children), let nodes = node.perform(children)?.takeUnretainedValue() as? [NSObject] {
+                pending.append(contentsOf: nodes.reversed())
+            }
+        }
+        return labels
+    }
+
     private func makeGoal(taskCount: Int) throws -> HydraGoalCheckpoint {
-        let tasks = try (0..<taskCount).map { index in
+        try makeGoal(dependencies: (0..<taskCount).map { $0 == 0 ? [] : ["task-\($0 - 1)"] })
+    }
+
+    private func makeGoal(dependencies: [[String]]) throws -> HydraGoalCheckpoint {
+        let tasks = try dependencies.enumerated().map { index, predecessors in
             try HydraGoalCheckpoint.Task(
                 delegation: .init(task: "Task \(index)", prompt: "Synthetic", id: "task-\(index)",
-                                  dependsOn: index == 0 ? [] : ["task-\(index - 1)"]),
+                                  dependsOn: predecessors),
                 provider: .codex
             )
         }
