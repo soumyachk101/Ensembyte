@@ -83,7 +83,7 @@ final class AutoContinue {
             let message = deadline.map { "Usage limit reached. Continuing automatically at \(Self.format($0))." }
                 ?? "Usage limit reached. This session needs manual continuation."
             self.notice(threadID, deadline == nil ? .warning : .info, message, checkpoint: checkpoint)
-            self.notify(threadID, message)
+            self.notifyUsageLimit(threadID)
             if let committed = runtime.continuationCheckpoint, committed.id == checkpoint.id {
                 await self.run(runtime, checkpoint: committed, token: token)
             }
@@ -320,10 +320,10 @@ final class AutoContinue {
         app?.existingRuntime(for: id)?.rehearse(.notice(notice))
     }
 
-    private func notify(_ id: UUID, _ body: String) {
-        guard let app, app.settings.notifyWhenFinished, let thread = app.thread(id) else { return }
+    private func notifyUsageLimit(_ id: UUID) {
+        guard let app, app.settings.notifyWhenFinished, app.thread(id) != nil else { return }
         guard !NSApp.isActive || app.selectedThreadID != id else { return }
-        app.notify(threadID: id, title: thread.title, body: body)
+        app.notify(threadID: id, event: .usageLimitReached)
     }
 
     static func format(_ date: Date) -> String { UsageLimitSignal.format(date) }
