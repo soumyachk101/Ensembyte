@@ -251,6 +251,8 @@ final class CommandPaletteSelectionTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === composer,
             "Escape should restore focus to composer, got \(String(describing: window.firstResponder))")
 
+        // Let SwiftUI complete the overlay unmount before reopening the palette.
+        try await Task.sleep(for: .milliseconds(80))
         model.isCommandPalettePresented = true
         let reopenDeadline = clock.now + .seconds(1)
         while !(window.firstResponder is NSTextView && !(window.firstResponder is ComposerNSTextView)) && clock.now < reopenDeadline {
@@ -432,6 +434,44 @@ final class CommandPaletteSelectionTests: XCTestCase {
     }
 
     @MainActor
+    func testFocusRestorerDeferReassertRecoversFromTeardownResetWithoutOverridingNewFocus() async throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let composer = ComposerNSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        let otherField = NSTextField(frame: NSRect(x: 0, y: 60, width: 200, height: 24))
+        container.addSubview(composer)
+        container.addSubview(otherField)
+        window.contentView = container
+
+        // Simulate SwiftUI teardown clearing firstResponder back to the window right after onDisappear.
+        XCTAssertTrue(window.makeFirstResponder(composer))
+        let restorer = CommandPaletteFocusRestorer()
+        restorer.captureIfNeeded(from: window)
+        XCTAssertTrue(window.makeFirstResponder(otherField))
+        restorer.restoreIfNeeded(deferReassert: true)
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        XCTAssertTrue(window.firstResponder === window)
+        let clock = ContinuousClock()
+        let deadline = clock.now + .milliseconds(300)
+        while window.firstResponder !== composer && clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(window.firstResponder === composer)
+
+        // If another control intentionally took focus during teardown, deferReassert must not steal it.
+        let keepNewFocus = CommandPaletteFocusRestorer()
+        keepNewFocus.captureIfNeeded(from: window)
+        keepNewFocus.restoreIfNeeded(deferReassert: true)
+        XCTAssertTrue(window.makeFirstResponder(otherField))
+        try await Task.sleep(for: .milliseconds(30))
+        let activeEditor = window.firstResponder as? NSTextView
+        XCTAssertTrue(activeEditor?.delegate as AnyObject === otherField || window.firstResponder === otherField)
+    }
+
+    @MainActor
     func testFocusRestorerIgnoresDetachedOrHiddenTargets() {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
@@ -514,33 +554,59 @@ final class CommandPaletteSelectionTests: XCTestCase {
         }
         XCTAssertTrue(window.firstResponder is NSTextView)
 
-        func findButton(titled title: String, in view: NSView) -> NSButton? {
-            if let button = view as? NSButton, button.title == title { return button }
-            for subview in view.subviews {
-                if let match = findButton(titled: title, in: subview) { return match }
+        func pressButton(titled title: String, in root: NSObject) -> Bool {
+            if let button = root as? NSButton, button.title == title {
+                button.performClick(nil)
+                return true
             }
-            return nil
+            let titleSel = NSSelectorFromString("accessibilityTitle")
+            let labelSel = NSSelectorFromString("accessibilityLabel")
+            let roleSel = NSSelectorFromString("accessibilityRole")
+            let pressSel = NSSelectorFromString("accessibilityPerformPress")
+            let childrenSel = NSSelectorFromString("accessibilityChildren")
+            let role = root.responds(to: roleSel) ? (root.perform(roleSel)?.takeUnretainedValue() as? NSAccessibility.Role) : nil
+            let axTitle = root.responds(to: titleSel) ? (root.perform(titleSel)?.takeUnretainedValue() as? String) : nil
+            let axLabel = root.responds(to: labelSel) ? (root.perform(labelSel)?.takeUnretainedValue() as? String) : nil
+            if role == .button, (axTitle == title || axLabel == title), root.responds(to: pressSel) {
+                _ = root.perform(pressSel)
+                return true
+            }
+            if root.responds(to: childrenSel),
+               let children = root.perform(childrenSel)?.takeUnretainedValue() as? [NSObject] {
+                for child in children where pressButton(titled: title, in: child) {
+                    return true
+                }
+            }
+            if let view = root as? NSView {
+                for subview in view.subviews where pressButton(titled: title, in: subview) {
+                    return true
+                }
+            }
+            return false
         }
 
         // Toggle CommandPalette -> ConversationSearchView -> CommandPalette -> ConversationSearchView -> Escape.
-        if let contentView = window.contentView,
-           let searchContentButton = findButton(titled: "Search Content", in: contentView) {
-            searchContentButton.performClick(nil)
-            let searchFocusDeadline = clock.now + .seconds(1)
-            while !(window.firstResponder is NSTextView && !(window.firstResponder is ComposerNSTextView)) && clock.now < searchFocusDeadline {
-                try await Task.sleep(for: .milliseconds(40))
-            }
-            XCTAssertTrue(window.firstResponder is NSTextView)
-
-            if let commandsButton = findButton(titled: "Commands", in: contentView) {
-                commandsButton.performClick(nil)
-                let commandsFocusDeadline = clock.now + .seconds(1)
-                while !(window.firstResponder is NSTextView && !(window.firstResponder is ComposerNSTextView)) && clock.now < commandsFocusDeadline {
-                    try await Task.sleep(for: .milliseconds(40))
-                }
-                XCTAssertTrue(window.firstResponder is NSTextView)
-            }
+        let contentView = try XCTUnwrap(window.contentView)
+        XCTAssertTrue(pressButton(titled: "Search Content", in: contentView))
+        let searchFocusDeadline = clock.now + .seconds(1)
+        while !(window.firstResponder is NSTextView && !(window.firstResponder is ComposerNSTextView)) && clock.now < searchFocusDeadline {
+            try await Task.sleep(for: .milliseconds(40))
         }
+        XCTAssertTrue(window.firstResponder is NSTextView)
+
+        XCTAssertTrue(pressButton(titled: "Commands", in: contentView))
+        let commandsFocusDeadline = clock.now + .seconds(1)
+        while !(window.firstResponder is NSTextView && !(window.firstResponder is ComposerNSTextView)) && clock.now < commandsFocusDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertTrue(window.firstResponder is NSTextView)
+
+        XCTAssertTrue(pressButton(titled: "Search Content", in: contentView))
+        let secondSearchFocusDeadline = clock.now + .seconds(1)
+        while !(window.firstResponder is NSTextView && !(window.firstResponder is ComposerNSTextView)) && clock.now < secondSearchFocusDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertTrue(window.firstResponder is NSTextView)
 
         let escape = try XCTUnwrap(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
