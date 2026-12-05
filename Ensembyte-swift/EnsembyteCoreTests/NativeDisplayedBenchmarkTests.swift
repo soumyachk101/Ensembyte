@@ -1,10 +1,11 @@
 /**
- * [INPUT]: Uses temporary homes, the Debug fixture child, and deterministic compositor events.
- * [OUTPUT]: Checks launch admission, transcript release, and displayed sample correlation.
+ * [INPUT]: Uses temporary homes, the Debug fixture child, and deterministic AppKit and compositor events.
+ * [OUTPUT]: Checks launch admission, transcript release, exact host lifecycle receipts, and displayed sample correlation.
  * [POS]: Keeps offline contract tests separate from opt-in WindowServer measurements.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 #if DEBUG
+import AppKit
 import Foundation
 import XCTest
 @testable import Ensembyte
@@ -168,6 +169,89 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
     }
 
     @MainActor
+    func testInactiveHostProbeTracksTheEvictedHostAcrossReplacementAndDetachment() throws {
+        let probe = InteractivePerformanceFixture.ThreadHostProbe()
+        let thread = UUID()
+        let pane = NSView()
+        let replacementPane = NSView()
+        let replacement = NSView()
+        try autoreleasepool {
+            let host = NSView()
+            pane.addSubview(host)
+            probe.register(host, thread: thread, in: pane)
+            probe.begin(thread: thread)
+            probe.expect(revision: 8)
+
+            probe.observe(revision: 7, in: pane)
+            probe.observe(revision: 8, in: replacementPane)
+            probe.retire(host, thread: UUID())
+            replacementPane.addSubview(replacement)
+            probe.register(replacement, thread: thread, in: replacementPane)
+            probe.register(replacement, thread: thread, in: replacementPane)
+            probe.retire(replacement, thread: thread)
+            replacement.removeFromSuperview()
+            probe.detach(replacement)
+            let beforeRetirement = try XCTUnwrap(probe.diagnostics)
+            XCTAssertTrue(beforeRetirement.existedAtEviction)
+            XCTAssertFalse(beforeRetirement.observedEvictionRevision)
+            XCTAssertEqual(beforeRetirement.enteredRetirement, false)
+            XCTAssertEqual(beforeRetirement.detached, false)
+            XCTAssertEqual(beforeRetirement.stillAliveAtSample, true)
+            XCTAssertEqual(beforeRetirement.stillAttachedAtSample, true)
+            XCTAssertEqual(beforeRetirement.newHostCount, 1)
+
+            probe.observe(revision: 8, in: pane)
+            probe.retire(host, thread: thread)
+            XCTAssertEqual(probe.diagnostics?.enteredRetirement, true)
+            probe.detach(host)
+            XCTAssertEqual(probe.diagnostics?.detached, false)
+            host.removeFromSuperview()
+            probe.detach(host)
+            XCTAssertEqual(probe.diagnostics?.stillAttachedAtSample, false)
+        }
+
+        let detached = try XCTUnwrap(probe.diagnostics)
+        XCTAssertTrue(detached.observedEvictionRevision)
+        XCTAssertEqual(detached.enteredRetirement, true)
+        XCTAssertEqual(detached.detached, true)
+        XCTAssertEqual(detached.stillAliveAtSample, false)
+        XCTAssertEqual(detached.stillAttachedAtSample, false)
+    }
+
+    @MainActor
+    func testInactiveHostProbeDistinguishesNoHostAtEvictionFromLaterConstruction() throws {
+        let probe = InteractivePerformanceFixture.ThreadHostProbe()
+        let thread = UUID()
+        let pane = NSView()
+        let host = NSView()
+        probe.begin(thread: thread)
+        probe.expect(revision: 8)
+        probe.observe(revision: 8, in: pane)
+        pane.addSubview(host)
+        probe.register(host, thread: thread, in: pane)
+
+        let sample = try XCTUnwrap(probe.diagnostics)
+        XCTAssertFalse(sample.existedAtEviction)
+        XCTAssertTrue(sample.observedEvictionRevision)
+        XCTAssertNil(sample.enteredRetirement)
+        XCTAssertNil(sample.detached)
+        XCTAssertNil(sample.stillAliveAtSample)
+        XCTAssertNil(sample.stillAttachedAtSample)
+        XCTAssertEqual(sample.newHostCount, 1)
+    }
+
+    @MainActor
+    func testLegacyTranscriptRetentionReceiptDecodesWithoutHostDiagnostics() throws {
+        let legacy = Data("""
+            {"selectedMessages":100,"inactiveMessagesBeforeRelease":100,"didReleaseInactiveRuntime":true,
+             "inactiveRuntimeStillAlive":true,"residentBytesBeforeRelease":200,"residentBytesAfterRelease":100}
+            """.utf8)
+        let sample = try JSONDecoder().decode(InteractivePerformanceFixture.TranscriptMemoryRetention.self, from: legacy)
+        XCTAssertEqual(sample.inactiveRuntimeStillAlive, true)
+        XCTAssertNil(sample.inactiveHost)
+    }
+
+    @MainActor
     func testTranscriptRetentionReceiptPreservesSelectedAndStoredHistory() async throws {
         try XCTSkipUnless(EnsembyteApp.isUnitTestHost, "Use the isolated Debug XCTest host.")
         let environment = ProcessInfo.processInfo.environment
@@ -209,6 +293,7 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
         XCTAssertEqual(decoded.inactiveMessagesBeforeRelease, 100)
         XCTAssertTrue(decoded.didReleaseInactiveRuntime)
         XCTAssertNotNil(decoded.inactiveRuntimeStillAlive)
+        XCTAssertNil(decoded.inactiveHost)
         XCTAssertGreaterThan(decoded.residentBytesBeforeRelease, 0)
         XCTAssertGreaterThan(try XCTUnwrap(decoded.residentBytesAfterRelease), 0)
         XCTAssertNil(model.existingRuntime(for: inactive))
@@ -276,9 +361,17 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
                 if retention.didReleaseInactiveRuntime {
                     XCTAssertGreaterThan(try XCTUnwrap(retention.residentBytesAfterRelease), 0)
                     XCTAssertNotNil(retention.inactiveRuntimeStillAlive)
+                    let host = try XCTUnwrap(retention.inactiveHost)
+                    XCTAssertEqual(host.enteredRetirement != nil, host.existedAtEviction)
+                    XCTAssertEqual(host.detached != nil, host.existedAtEviction)
+                    XCTAssertEqual(host.stillAliveAtSample != nil, host.existedAtEviction)
+                    XCTAssertEqual(host.stillAttachedAtSample != nil, host.existedAtEviction)
+                    if host.detached == true { XCTAssertEqual(host.enteredRetirement, true) }
+                    if host.stillAttachedAtSample == true { XCTAssertEqual(host.stillAliveAtSample, true) }
                 } else {
                     XCTAssertNil(retention.residentBytesAfterRelease)
                     XCTAssertNil(retention.inactiveRuntimeStillAlive)
+                    XCTAssertNil(retention.inactiveHost)
                 }
                 for observation in sample.samples {
                     XCTAssertTrue((observation.elapsed == nil) != (observation.missingReason == nil))

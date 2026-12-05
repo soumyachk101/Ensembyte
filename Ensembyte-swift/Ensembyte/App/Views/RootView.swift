@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses the app library state, selected workspace, runtime eviction revision, and recovery actions.
- * [OUTPUT]: Presents the workspace, Mission Control, recovery status, and global app feedback.
+ * [INPUT]: Uses the app library state, selected workspace, runtime eviction revision, recovery actions, and active Debug fixture.
+ * [OUTPUT]: Presents the workspace, Mission Control, recovery status, and global app feedback. Reports exact chat host lifecycle events to the displayed Debug fixture.
  * [POS]: Keeps library recovery and orphaned Hydra checkpoints accessible above the workspace.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -826,13 +826,24 @@ private struct ThreadColumns: NSViewRepresentable {
     let liveResize: WindowLiveResize
 
     func makeNSView(context: Context) -> NSView {
-        NSView()
+        #if DEBUG
+        if InteractivePerformanceFixture.active != nil {
+            let pane = BenchmarkPane()
+            pane.coordinator = context.coordinator
+            return pane
+        }
+        #endif
+        return NSView()
     }
 
     func updateNSView(_ pane: NSView, context: Context) {
         let columns = context.coordinator
         columns.cover(pane, isCovered)
         columns.show(threadID, in: pane, model: model, liveResize: liveResize)
+        #if DEBUG
+        let probe = InteractivePerformanceFixture.active?.threadHostProbe(in: pane.window)
+        probe?.observe(revision: runtimeEvictionRevision, in: pane)
+        #endif
         columns.dropHidden(where: { running.contains($0) || model.thread($0) == nil || model.existingRuntime(for: $0) == nil })
         columns.prebuild(prebuilt.filter { model.thread($0) != nil && !running.contains($0) }, in: pane, model: model, liveResize: liveResize)
     }
@@ -840,6 +851,17 @@ private struct ThreadColumns: NSViewRepresentable {
     func makeCoordinator() -> Coordinator {
         Coordinator()
     }
+
+    #if DEBUG
+    private final class BenchmarkPane: NSView {
+        weak var coordinator: Coordinator?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            coordinator?.registerBenchmarkHosts(in: self)
+        }
+    }
+    #endif
 
     @MainActor final class Coordinator {
         /// How many columns stay built behind the shown one.
@@ -928,8 +950,18 @@ private struct ThreadColumns: NSViewRepresentable {
             column.autoresizingMask = isShown ? [.width, .height] : []
             pane.addSubview(column)
             columns[id] = column
+            #if DEBUG
+            InteractivePerformanceFixture.active?.threadHostProbe(in: pane.window)?.register(column, thread: id, in: pane)
+            #endif
             return column
         }
+
+        #if DEBUG
+        func registerBenchmarkHosts(in pane: NSView) {
+            guard let probe = InteractivePerformanceFixture.active?.threadHostProbe(in: pane.window) else { return }
+            for (id, column) in columns { probe.register(column, thread: id, in: pane) }
+        }
+        #endif
 
         private static func root(_ id: UUID, isShown: Bool, model: AppModel, liveResize: WindowLiveResize) -> AnyView {
             AnyView(
@@ -943,11 +975,23 @@ private struct ThreadColumns: NSViewRepresentable {
             order.removeAll { $0 == id }
             guard let column = columns.removeValue(forKey: id) else { return }
             retired.append(column)
+            #if DEBUG
+            InteractivePerformanceFixture.active?.threadHostProbe.retire(column, thread: id)
+            #endif
             retirement?.cancel()
             retirement = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled, let self else { return }
-                for column in retired { column.removeFromSuperview() }
+                for column in retired {
+                    #if DEBUG
+                    let probe = InteractivePerformanceFixture.active?.threadHostProbe
+                    let wasAttached = probe?.tracks(column) == true && column.superview != nil
+                    #endif
+                    column.removeFromSuperview()
+                    #if DEBUG
+                    if wasAttached { probe?.detach(column) }
+                    #endif
+                }
                 retired.removeAll()
             }
         }
