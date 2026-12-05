@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses a marked Debug profile, the production window and timeline, and ScreenCaptureKit.
- * [OUTPUT]: Emits startup, displayed input, stream timing, timeline operations, and transcript retention.
+ * [INPUT]: Uses a marked Debug profile, the production window and timeline, ThreadColumns lifecycle events, and ScreenCaptureKit.
+ * [OUTPUT]: Emits startup, displayed input, stream timing, timeline operations, and transcript and host retention.
  * [POS]: Drives only synthetic transcripts and local startup services in a disposable child process.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -36,6 +36,7 @@ final class InteractivePerformanceFixture {
         let streamDeltasDuringScroll: [Int]
         let scrollStreamActivity: ScrollStreamActivity
         let scrollTimelineOperations: [String: OperationSamples]
+        let scrollTimelineOutline: OutlineSamples?
         let scrollCapture: ScrollCapture?
     }
 
@@ -44,8 +45,115 @@ final class InteractivePerformanceFixture {
         let inactiveMessagesBeforeRelease: Int
         let didReleaseInactiveRuntime: Bool
         let inactiveRuntimeStillAlive: Bool?
+        let registeredRuntimeAfterRelease: Bool?
+        let registeredRuntimeIsOriginal: Bool?
         let residentBytesBeforeRelease: UInt64
         let residentBytesAfterRelease: UInt64?
+        let inactiveHost: InactiveHostDiagnostics?
+    }
+
+    @MainActor
+    private final class RuntimeSample {
+        weak var runtime: ThreadRuntime?
+        let entryCount: Int
+
+        init(_ runtime: ThreadRuntime?) {
+            self.runtime = runtime
+            entryCount = runtime?.entries.count ?? 0
+        }
+    }
+
+    struct InactiveHostDiagnostics: Codable {
+        let existedAtEviction: Bool
+        let observedEvictionRevision: Bool
+        let enteredRetirement: Bool?
+        let detached: Bool?
+        let stillAliveAtSample: Bool?
+        let stillAttachedAtSample: Bool?
+        let newHostCount: Int
+    }
+
+    @MainActor
+    final class ThreadHostProbe {
+        private final class Host {
+            weak var view: NSView?
+            weak var pane: NSView?
+            var enteredRetirement = false
+            var detached = false
+
+            init(_ view: NSView, in pane: NSView) {
+                self.view = view
+                self.pane = pane
+            }
+        }
+
+        private struct Observation {
+            let thread: UUID
+            let host: Host?
+            var expectedRevision: UInt64?
+            var observedEvictionRevision = false
+            var newHostCount = 0
+        }
+
+        private var hosts: [UUID: Host] = [:]
+        private var observation: Observation?
+
+        func register(_ view: NSView, thread: UUID, in pane: NSView) {
+            guard hosts[thread]?.view !== view else { return }
+            hosts[thread] = Host(view, in: pane)
+            if observation?.thread == thread, observation?.host?.view !== view {
+                observation?.newHostCount += 1
+            }
+        }
+
+        func begin(thread: UUID) {
+            let host = hosts[thread]
+            observation = Observation(thread: thread, host: host?.view == nil ? nil : host)
+        }
+
+        func expect(revision: UInt64) {
+            observation?.expectedRevision = revision
+        }
+
+        func end() {
+            observation = nil
+        }
+
+        func observe(revision: UInt64, in pane: NSView) {
+            guard let observation, observation.expectedRevision == revision,
+                  observation.host == nil || observation.host?.pane === pane else { return }
+            self.observation?.observedEvictionRevision = true
+        }
+
+        func retire(_ view: NSView, thread: UUID) {
+            if let host = hosts[thread], host.view === view { host.enteredRetirement = true }
+            if let observation, observation.thread == thread, let host = observation.host, host.view === view {
+                host.enteredRetirement = true
+            }
+        }
+
+        func tracks(_ view: NSView) -> Bool {
+            observation?.host?.view === view || hosts.values.contains { $0.view === view }
+        }
+
+        func detach(_ view: NSView) {
+            guard view.superview == nil else { return }
+            hosts.values.first { $0.view === view }?.detached = true
+            if let host = observation?.host, host.view === view { host.detached = true }
+        }
+
+        var diagnostics: InactiveHostDiagnostics? {
+            guard let observation else { return nil }
+            let host = observation.host
+            let view = host?.view
+            return InactiveHostDiagnostics(existedAtEviction: host != nil,
+                                           observedEvictionRevision: observation.observedEvictionRevision,
+                                           enteredRetirement: host?.enteredRetirement,
+                                           detached: host?.detached,
+                                           stillAliveAtSample: host.map { _ in view != nil },
+                                           stillAttachedAtSample: host.map { _ in view?.superview != nil },
+                                           newHostCount: observation.newHostCount)
+        }
     }
 
     struct ScrollStreamActivity: Codable {
@@ -62,6 +170,11 @@ final class InteractivePerformanceFixture {
     struct OperationSamples: Codable {
         fileprivate(set) var seconds: [TimeInterval] = []
         fileprivate(set) var dropped = 0
+    }
+
+    struct OutlineSamples: Codable {
+        fileprivate(set) var evaluations = 0
+        fileprivate(set) var builds = 0
     }
 
     nonisolated struct ScrollCapture: Codable {
@@ -142,6 +255,7 @@ final class InteractivePerformanceFixture {
     private let profile: InteractiveBenchmarkProfile
     private let model: AppModel
     private let window: NSWindow
+    let threadHostProbe = ThreadHostProbe()
     private var correlation: DisplayedBenchmarkCorrelation
     private var timelines: [UUID: TimelineTarget] = [:]
     private var pending: Input?
@@ -159,6 +273,7 @@ final class InteractivePerformanceFixture {
     private var scrollTimelineOperations = Dictionary(uniqueKeysWithValues:
         TimelineOperation.allCases.map { ($0.rawValue, OperationSamples()) }
     )
+    private var scrollTimelineOutline = OutlineSamples()
 
     private init(profile: InteractiveBenchmarkProfile, model: AppModel, window: NSWindow) {
         self.profile = profile
@@ -344,6 +459,7 @@ final class InteractivePerformanceFixture {
                        idleResidentBytes: idle.idleResidentBytes, transcriptMemoryRetention: retention, samples: samples,
                        scrollFrameIntervals: intervals, streamDeltasDuringScroll: streamDeltas,
                        scrollStreamActivity: scrollStreamActivity, scrollTimelineOperations: scrollTimelineOperations,
+                       scrollTimelineOutline: scrollTimelineOutline,
                        scrollCapture: scrollFrameProbe?.receipt)
     }
 
@@ -355,21 +471,28 @@ final class InteractivePerformanceFixture {
             throw Failure.invalidFixture
         }
         let selectedMessages = model.existingRuntime(for: selected)?.entries.count ?? 0
-        weak var inactiveRuntime = model.existingRuntime(for: inactive)
-        let inactiveMessages = inactiveRuntime?.entries.count ?? 0
+        let runtimeSample = RuntimeSample(model.existingRuntime(for: inactive))
         let residentBytesBeforeRelease = try AppDelegate.benchmarkResidentBytes()
-        let released = inactiveMessages > 0 && model.releaseIdleRuntime(inactive)
+        let hostProbe = active.flatMap { $0.model === model ? $0.threadHostProbe : nil }
+        hostProbe?.begin(thread: inactive)
+        hostProbe?.expect(revision: model.runtimeEvictionRevision &+ 1)
+        defer { hostProbe?.end() }
+        let released = runtimeSample.entryCount > 0 && model.releaseIdleRuntime(inactive)
         var residentBytesAfterRelease: UInt64?
         if released {
             try await Task.sleep(for: settle)
             residentBytesAfterRelease = try AppDelegate.benchmarkResidentBytes()
         }
+        let registeredRuntime = model.existingRuntime(for: inactive)
         return TranscriptMemoryRetention(selectedMessages: selectedMessages,
-                                         inactiveMessagesBeforeRelease: inactiveMessages,
+                                         inactiveMessagesBeforeRelease: runtimeSample.entryCount,
                                          didReleaseInactiveRuntime: released,
-                                         inactiveRuntimeStillAlive: released ? inactiveRuntime != nil : nil,
+                                         inactiveRuntimeStillAlive: released ? runtimeSample.runtime != nil : nil,
+                                         registeredRuntimeAfterRelease: released ? registeredRuntime != nil : nil,
+                                         registeredRuntimeIsOriginal: released && registeredRuntime != nil ? registeredRuntime === runtimeSample.runtime : nil,
                                          residentBytesBeforeRelease: residentBytesBeforeRelease,
-                                         residentBytesAfterRelease: residentBytesAfterRelease)
+                                         residentBytesAfterRelease: residentBytesAfterRelease,
+                                         inactiveHost: released ? hostProbe?.diagnostics : nil)
     }
 
     private func measureSwitch() async throws {
@@ -451,6 +574,10 @@ final class InteractivePerformanceFixture {
         pending = nil
     }
 
+    func threadHostProbe(in candidate: NSWindow?) -> ThreadHostProbe? {
+        candidate === window ? threadHostProbe : nil
+    }
+
     func register(marker: BenchmarkMarkerView, thread: UUID) {
         guard marker.window === window else { return }
         timelines[thread, default: TimelineTarget()].marker = marker
@@ -492,6 +619,12 @@ final class InteractivePerformanceFixture {
     func beginTimelineOperation(thread: UUID) -> TimeInterval? {
         guard samplingScrollStreamActivity, model.selectedThreadID == thread else { return nil }
         return Self.now
+    }
+
+    func recordTimelineOutline(thread: UUID, reused: Bool) {
+        guard samplingScrollStreamActivity, model.selectedThreadID == thread else { return }
+        scrollTimelineOutline.evaluations += 1
+        if !reused { scrollTimelineOutline.builds += 1 }
     }
 
     func finishTimelineOperation(_ operation: TimelineOperation, started: TimeInterval?) {

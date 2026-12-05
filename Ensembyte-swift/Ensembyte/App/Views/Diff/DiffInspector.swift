@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses ThreadRuntime for scoped diff data and revert actions, and SwiftUI for accessibility preferences.
+ * [OUTPUT]: Presents unified and split diffs, file review controls, inline feedback, and the native diff popover.
+ * [POS]: Connects the workspace review surface to the active thread and its chat composer.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
@@ -65,9 +71,24 @@ enum WordDiffHelper {
 
 // MARK: - DiffInspector Main View
 
+struct DiffInspectorMotion {
+    let reduceMotion: Bool
+
+    var allowsMotion: Bool { !reduceMotion }
+
+    func animation(_ preferred: Animation = .default) -> Animation? {
+        allowsMotion ? preferred : nil
+    }
+
+    func transition(_ preferred: AnyTransition) -> AnyTransition {
+        allowsMotion ? preferred : .identity
+    }
+}
+
 struct DiffInspector: View {
     let runtime: ThreadRuntime
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var files: [DiffFile] = []
     @State private var summary = FileChangeSummary(files: [])
     @State private var isLoading = false
@@ -80,6 +101,8 @@ struct DiffInspector: View {
     @State private var scrollRequest = 0
     @State private var isReverting = false
     @State private var feedbackSentNotice: String?
+
+    private var motion: DiffInspectorMotion { DiffInspectorMotion(reduceMotion: reduceMotion) }
 
     private var loadKey: String {
         "\(runtime.diffRevision)-\(runtime.diffSelection?.uuidString ?? "all")-\(runtime.diffFocusRevision)"
@@ -109,7 +132,7 @@ struct DiffInspector: View {
                 .background(Chrome.success.opacity(0.12), in: .rect(cornerRadius: 8, style: .continuous))
                 .padding(.horizontal, Chrome.chromeHorizontalPadding)
                 .padding(.bottom, 6)
-                .transition(.move(edge: .top).combined(with: .opacity))
+                .transition(motion.transition(.move(edge: .top).combined(with: .opacity)))
             }
 
             if files.isEmpty {
@@ -171,12 +194,15 @@ struct DiffInspector: View {
                     .onChange(of: scrollRequest) {
                         guard let target = scrollTarget else { return }
                         DispatchQueue.main.async {
-                            withAnimation(.smooth(duration: 0.25)) { proxy.scrollTo(target, anchor: .top) }
+                            withAnimation(motion.animation(.smooth(duration: 0.25))) {
+                                proxy.scrollTo(target, anchor: .top)
+                            }
                         }
                     }
                 }
             }
         }
+        .animation(motion.animation(), value: feedbackSentNotice)
         .task(id: loadKey) {
             if !runtime.hasCachedDiff(selection: runtime.diffSelection) {
                 try? await Task.sleep(for: .milliseconds(180))
@@ -237,9 +263,8 @@ struct DiffInspector: View {
                         DiffStatLabel(additions: summary.additions, deletions: summary.deletions)
                     }
 
-                    // Accept All Button
                     Button {
-                        withAnimation(.smooth(duration: 0.2)) {
+                        withAnimation(motion.animation(.smooth(duration: 0.2))) {
                             if acceptedFiles.count == files.count {
                                 acceptedFiles.removeAll()
                             } else {
@@ -249,7 +274,7 @@ struct DiffInspector: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: acceptedFiles.count == files.count ? "checkmark.circle.fill" : "checkmark.circle")
-                            Text(acceptedFiles.count == files.count ? "Reviewed" : "Accept All")
+                            Text(acceptedFiles.count == files.count ? "Reviewed" : "Mark All Reviewed")
                         }
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(acceptedFiles.count == files.count ? Chrome.success : Chrome.primaryText)
@@ -261,7 +286,11 @@ struct DiffInspector: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .help("Mark all file changes as accepted (⌘⏎)")
+                    .accessibilityLabel("Review all files")
+                    .accessibilityValue("\(acceptedFiles.count) of \(files.count) reviewed")
+                    .help(acceptedFiles.count == files.count
+                          ? "Clear review status for all file changes (⌘⏎)"
+                          : "Mark all file changes as reviewed (⌘⏎)")
                     .keyboardShortcut(.return, modifiers: [.command])
                 } else {
                     Spacer(minLength: 4)
@@ -299,7 +328,7 @@ struct DiffInspector: View {
                 Text("All changes reviewed")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Chrome.primaryText)
-                Text("All \(files.count) file modifications are accepted.")
+                Text("All \(files.count) files are marked reviewed.")
                     .font(.system(size: 11))
                     .foregroundStyle(Chrome.secondaryText)
             }
@@ -307,9 +336,10 @@ struct DiffInspector: View {
             Spacer()
 
             Button("Reset") {
-                withAnimation { acceptedFiles.removeAll() }
+                withAnimation(motion.animation()) { acceptedFiles.removeAll() }
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Reset review status for all files")
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(Chrome.secondaryText)
             .padding(.horizontal, 8)
@@ -376,15 +406,11 @@ struct DiffInspector: View {
         } else {
             runtime.draft.text += "\n" + feedback
         }
-        withAnimation {
-            activeComment = nil
-            feedbackSentNotice = "Comment added to chat composer: \(fileName):\(target.lineNumber)"
-        }
+        activeComment = nil
+        feedbackSentNotice = "Comment added to chat composer: \(fileName):\(target.lineNumber)"
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-            withAnimation {
-                if feedbackSentNotice?.contains(fileName) == true {
-                    feedbackSentNotice = nil
-                }
+            if feedbackSentNotice?.contains(fileName) == true {
+                feedbackSentNotice = nil
             }
         }
     }
@@ -406,6 +432,19 @@ private func focusedFiles(_ edits: [FileEdit], missingFrom files: [DiffFile]) ->
 }
 
 // MARK: - DiffFileCard
+
+struct DiffFileAccessibility {
+    let path: String
+    let isCollapsed: Bool
+    let isReviewed: Bool
+
+    var expansionLabel: String { "Changes for \(path)" }
+    var expansionValue: String { isCollapsed ? "Collapsed" : "Expanded" }
+    var copyLabel: String { "Copy file path for \(path)" }
+    var revertLabel: String { "Revert changes in \(path)" }
+    var reviewLabel: String { "Review status for \(path)" }
+    var reviewValue: String { isReviewed ? "Reviewed" : "Not reviewed" }
+}
 
 private struct DiffFileCard: View, Equatable {
     let file: DiffFile
@@ -437,6 +476,8 @@ private struct DiffFileCard: View, Equatable {
     }
 
     var body: some View {
+        let accessibility = DiffFileAccessibility(path: file.path, isCollapsed: isCollapsed, isReviewed: isAccepted)
+
         VStack(alignment: .leading, spacing: 0) {
             // File Card Header
             HStack(spacing: 8) {
@@ -457,6 +498,9 @@ private struct DiffFileCard: View, Equatable {
                     }
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: accessibility.expansionLabel))
+                .accessibilityValue(Text(verbatim: accessibility.expansionValue))
+                .accessibilityHint(isCollapsed ? "Expands the file diff" : "Collapses the file diff")
 
                 // Change status badge
                 Text(changeBadgeText)
@@ -480,6 +524,7 @@ private struct DiffFileCard: View, Equatable {
                         .foregroundStyle(Chrome.secondaryText)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: accessibility.copyLabel))
                 .help("Copy file path")
 
                 // Revert File Button
@@ -489,13 +534,13 @@ private struct DiffFileCard: View, Equatable {
                         .foregroundStyle(Chrome.danger.opacity(0.8))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: accessibility.revertLabel))
                 .help("Revert changes in this file")
 
-                // Accept File Button
                 Button(action: onToggleAccepted) {
                     HStack(spacing: 3) {
                         Image(systemName: isAccepted ? "checkmark.circle.fill" : "checkmark.circle")
-                        Text(isAccepted ? "Accepted" : "Accept")
+                        Text(isAccepted ? "Reviewed" : "Mark Reviewed")
                     }
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(isAccepted ? Chrome.success : Chrome.secondaryText)
@@ -504,7 +549,9 @@ private struct DiffFileCard: View, Equatable {
                     .background(isAccepted ? Chrome.success.opacity(0.18) : Chrome.overlay(0.08), in: Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help(isAccepted ? "Marked as reviewed" : "Mark as accepted")
+                .accessibilityLabel(Text(verbatim: accessibility.reviewLabel))
+                .accessibilityValue(Text(verbatim: accessibility.reviewValue))
+                .help(isAccepted ? "Mark as unreviewed" : "Mark as reviewed")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -783,11 +830,26 @@ private struct DiffLineRow: View {
         bottomTrailingRadius: 0, topTrailingRadius: 0, style: .continuous
     )
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
 
     private var isCommentActive: Bool {
         guard let comment = activeComment?.wrappedValue else { return false }
-        return comment.path == file.path && comment.lineNumber == (line.newNumber ?? line.oldNumber)
+        return comment.path == file.path && comment.lineNumber == lineNumber
+    }
+
+    private var lineNumber: Int { line.newNumber ?? line.oldNumber ?? 1 }
+
+    private var commentActionTitle: String {
+        isCommentActive ? "Close comment on line \(lineNumber)" : "Leave inline comment on line \(lineNumber)"
+    }
+
+    private func toggleInlineComment() {
+        if isCommentActive {
+            activeComment?.wrappedValue = nil
+        } else {
+            activeComment?.wrappedValue = DiffCommentTarget(path: file.path, lineNumber: lineNumber, lineText: line.text)
+        }
     }
 
     var body: some View {
@@ -812,20 +874,17 @@ private struct DiffLineRow: View {
                 // Line Text with word-level highlight
                 lineContent
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text(verbatim: line.text))
+                    .accessibilityActions {
+                        if activeComment != nil {
+                            Button(commentActionTitle, action: toggleInlineComment)
+                        }
+                    }
 
                 // Inline comment trigger button on hover
                 if (isHovering || isCommentActive), activeComment != nil {
-                    Button {
-                        if isCommentActive {
-                            activeComment?.wrappedValue = nil
-                        } else {
-                            activeComment?.wrappedValue = DiffCommentTarget(
-                                path: file.path,
-                                lineNumber: line.newNumber ?? line.oldNumber ?? 1,
-                                lineText: line.text
-                            )
-                        }
-                    } label: {
+                    Button(action: toggleInlineComment) {
                         Image(systemName: isCommentActive ? "bubble.left.and.bubble.right.fill" : "bubble.left.fill")
                             .font(.system(size: 10))
                             .foregroundStyle(isCommentActive ? Chrome.accent : Chrome.secondaryText)
@@ -833,7 +892,8 @@ private struct DiffLineRow: View {
                             .background(Chrome.overlay(0.12), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("Leave inline comment on line \(line.newNumber ?? line.oldNumber ?? 0)")
+                    .accessibilityLabel(Text(verbatim: commentActionTitle))
+                    .help(commentActionTitle)
                     .padding(.trailing, 4)
                 }
             }
@@ -859,7 +919,9 @@ private struct DiffLineRow: View {
                 )
                 .padding(.horizontal, 16)
                 .padding(.vertical, 6)
-                .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+                .transition(DiffInspectorMotion(reduceMotion: reduceMotion).transition(
+                    .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
+                ))
             }
         }
     }

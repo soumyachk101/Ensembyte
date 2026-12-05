@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses AppDelegate, SwiftUI scenes, and the application runtime.
- * [OUTPUT]: Starts the interactive app or an isolated Debug host.
- * [POS]: Application entry. The test host skips persistent state and background services.
+ * [OUTPUT]: Starts the interactive app, optional aggregate session status, or an isolated Debug host.
+ * [POS]: Owns the app scenes. The test host skips persistent state and background services.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import SwiftUI
@@ -38,12 +38,87 @@ struct EnsembyteApp: App {
     }
 
     var body: some Scene {
-        // The windows themselves are AppKit windows owned by WindowManager. This scene only carries the menus.
         Settings { EmptyView() }
             .commands {
                 if !Self.isUnitTestHost {
                     AppCommands(model: WindowManager.shared.model)
                 }
             }
+
+        MenuBarExtra("Ensembyte session status", systemImage: "waveform", isInserted: menuBarStatusPreference) {
+            MenuBarSessionStatusPanel(model: WindowManager.shared.model)
+        }
+        .menuBarExtraStyle(.window)
+    }
+
+    private var menuBarStatusPreference: Binding<Bool> {
+        guard !Self.isUnitTestHost, !CaptureRun.isEnabled,
+              ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return .constant(false) }
+        @Bindable var settings = WindowManager.shared.model.settings
+        return $settings.showsMenuBarSessionStatus
+    }
+}
+
+struct MenuBarSessionStatus {
+    enum State: Equatable {
+        case idle
+        case active
+        case approvalNeeded
+
+        var title: LocalizedStringKey {
+            switch self {
+            case .idle: "Idle"
+            case .active: "Active"
+            case .approvalNeeded: "Approval needed"
+            }
+        }
+    }
+
+    let activeSessions: Int
+    let sessionsNeedingApproval: Int
+
+    var state: State {
+        if sessionsNeedingApproval > 0 { return .approvalNeeded }
+        return activeSessions > 0 ? .active : .idle
+    }
+
+    init(sessions: [(isActive: Bool, needsApproval: Bool)]) {
+        var active = 0
+        var awaitingApproval = 0
+        for session in sessions {
+            if session.isActive { active += 1 }
+            if session.needsApproval { awaitingApproval += 1 }
+        }
+        activeSessions = active
+        sessionsNeedingApproval = awaitingApproval
+    }
+}
+
+private struct MenuBarSessionStatusPanel: View {
+    let model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Runtime membership changes outside Observation, so sample the registry while the panel is open.
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                if model.isLibraryLoaded {
+                    let status = MenuBarSessionStatus(sessions: model.liveRuntimes.map {
+                        (isActive: $0.isRunning, needsApproval: !$0.approvals.isEmpty)
+                    })
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(status.state.title).font(.headline)
+                        LabeledContent("Active sessions", value: status.activeSessions.formatted())
+                        LabeledContent("Sessions awaiting approval", value: status.sessionsNeedingApproval.formatted())
+                    }
+                } else {
+                    Text("Session status unavailable").font(.headline)
+                }
+            }
+
+            Divider()
+            Button("Open Ensembyte") { WindowManager.shared.showMain() }
+        }
+        .padding(12)
+        .frame(minWidth: 240)
     }
 }

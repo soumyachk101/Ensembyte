@@ -1,10 +1,12 @@
 /**
  * [INPUT]: Supplies exact entry versions and synthetic timeline rows.
- * [OUTPUT]: Checks runtime identity, in-place summary changes, append paths, and view options.
- * [POS]: Protects the warm grouping cache against stale transcript structure.
+ * [OUTPUT]: Checks grouping and outline reuse, minimap fallback markers, exact invalidation, and idle eviction observation.
+ * [POS]: Protects the timeline cache and its scroll tracking consumer against stale transcript structure.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
+import Observation
+import Synchronization
 import XCTest
 @testable import Ensembyte
 
@@ -24,6 +26,176 @@ final class TimelineBlockCacheTests: XCTestCase {
         XCTAssertNil(snapshot.firstIndex(of: "first", atOrAfter: 1))
     }
 
+    func testOutlineReusesItsSnapshotAcrossEvaluationsOfTheSameBlocks() {
+        let cache = TimelineBlockCache()
+        let entries = [TimelineEntry(.init(id: "prompt", turnID: nil, content: .user(.init(text: "Question"))))]
+        let runtimeID = UUID()
+        let version = TimelineEntriesVersion(runtimeID: runtimeID, revision: 1, summaryRevision: 0)
+        let first = renderOutline(cache, entries, version: version)
+        let repeated = renderOutline(cache, entries, version: version)
+        let laterVersion = TimelineEntriesVersion(runtimeID: runtimeID, revision: 2, summaryRevision: 0)
+        let sameBlocks = renderOutline(cache, entries, version: laterVersion)
+
+        XCTAssertTrue(first === repeated)
+        XCTAssertTrue(first === sameBlocks)
+        XCTAssertEqual(first.ids, ["prompt"])
+        XCTAssertEqual(first.userBlockIDs, ["prompt"])
+        XCTAssertEqual(first.lastUserBlockID, "prompt")
+    }
+
+    func testOutlineRefreshesWhenABlockIsInsertedOrRemoved() {
+        let cache = TimelineBlockCache()
+        let tracking = TimelineScrollTracking()
+        let runtimeID = UUID()
+        let prompt = TimelineEntry(.init(id: "prompt", turnID: nil, content: .user(.init(text: "Question"))))
+        let reply = TimelineEntry(.init(id: "reply", turnID: nil, content: .assistant(.init(text: "Answer"))))
+
+        let first = renderOutline(cache, [reply], version: .init(runtimeID: runtimeID, revision: 1, summaryRevision: 0))
+        XCTAssertEqual(first.ids, ["reply"])
+        XCTAssertNil(first.lastUserBlockID)
+        XCTAssertTrue(tracking.setOutline(first))
+        XCTAssertFalse(tracking.setOutline(first))
+
+        let inserted = renderOutline(cache, [prompt, reply], version: .init(runtimeID: runtimeID, revision: 2, summaryRevision: 0))
+        XCTAssertFalse(first === inserted)
+        XCTAssertEqual(inserted.ids, ["prompt", "reply"])
+        XCTAssertEqual(inserted.userBlockIDs, ["prompt"])
+        XCTAssertEqual(inserted.lastUserBlockID, "prompt")
+        XCTAssertTrue(tracking.setOutline(inserted))
+
+        let removed = renderOutline(cache, [reply], version: .init(runtimeID: runtimeID, revision: 3, summaryRevision: 0))
+        XCTAssertFalse(inserted === removed)
+        XCTAssertEqual(removed.ids, ["reply"])
+        XCTAssertTrue(removed.userBlockIDs.isEmpty)
+        XCTAssertNil(removed.lastUserBlockID)
+        XCTAssertTrue(tracking.setOutline(removed))
+    }
+
+    func testOutlineRefreshesUserClassificationWhenTheMergeMarkerKeepsItsID() {
+        let cache = TimelineBlockCache()
+        let tracking = TimelineScrollTracking()
+        let runtimeID = UUID()
+        tracking.setVisible("merge", true)
+        let merging = renderOutline(cache, [], version: .init(runtimeID: runtimeID, revision: 1, summaryRevision: 0),
+                                    hydraMergeID: "merge")
+        XCTAssertNil(merging.lastUserBlockID)
+        XCTAssertTrue(tracking.setOutline(merging))
+        XCTAssertNil(tracking.activeBlockID)
+
+        let note = TimelineEntry(.init(id: "merge", turnID: nil, content: .user(.init(text: "Hydra finished", hydraHeads: []))))
+        let outcome = renderOutline(cache, [note], version: .init(runtimeID: runtimeID, revision: 2, summaryRevision: 0),
+                                    hydraMergeID: "merge")
+        XCTAssertFalse(merging === outcome)
+        XCTAssertEqual(outcome.ids, merging.ids)
+        XCTAssertEqual(outcome.userBlockIDs, ["merge"])
+        XCTAssertEqual(outcome.lastUserBlockID, "merge")
+        XCTAssertFalse(tracking.setOutline(outcome))
+        XCTAssertEqual(tracking.activeBlockID, "merge")
+    }
+
+    func testOutlineIsolatesReplacementRuntimeWithRepeatedBlockIDs() {
+        let cache = TimelineBlockCache()
+        let tracking = TimelineScrollTracking()
+        let prompt = TimelineEntry(.init(id: "same-id", turnID: nil, content: .user(.init(text: "Question"))))
+        let reply = TimelineEntry(.init(id: "same-id", turnID: nil, content: .assistant(.init(text: "Answer"))))
+        let replacementReply = TimelineEntry(.init(id: "same-id", turnID: nil, content: .assistant(.init(text: "Replacement"))))
+        tracking.setVisible("same-id", true)
+        let original = renderOutline(cache, [prompt, reply], version: .init(runtimeID: UUID(), revision: 1, summaryRevision: 0))
+        XCTAssertTrue(tracking.setOutline(original))
+        XCTAssertEqual(tracking.activeBlockID, "same-id")
+        XCTAssertEqual(original.userBlockCount, 1)
+
+        let replacement = renderOutline(cache, [replacementReply, reply], version: .init(runtimeID: UUID(), revision: 1, summaryRevision: 0))
+        XCTAssertFalse(original === replacement)
+        XCTAssertEqual(replacement.ids, ["same-id", "same-id"])
+        XCTAssertTrue(replacement.userBlockIDs.isEmpty)
+        XCTAssertEqual(original.userBlockIDs, ["same-id"])
+        XCTAssertFalse(tracking.setOutline(replacement))
+        XCTAssertNil(tracking.activeBlockID)
+    }
+
+    func testOutlineCountsRepeatedUserBlockIDsForTheMinimap() {
+        let cache = TimelineBlockCache()
+        let entries = ["First", "Second"].map {
+            TimelineEntry(.init(id: "same-id", turnID: nil, content: .user(.init(text: $0))))
+        }
+        let outline = renderOutline(cache, entries, version: .init(runtimeID: UUID(), revision: 1, summaryRevision: 0))
+        XCTAssertEqual(outline.ids, ["same-id", "same-id"])
+        XCTAssertEqual(outline.userBlockIDs, ["same-id"])
+        XCTAssertEqual(outline.userBlockCount, 2)
+        XCTAssertEqual(outline.lastUserBlockID, "same-id")
+    }
+
+    func testOutlineFallbackUsesTheLastUserRowEvenWhenATrailingAssistantRepeatsAUserID() {
+        let entries = [
+            TimelineEntry(.init(id: "repeated", turnID: nil, content: .user(.init(text: "First")))),
+            TimelineEntry(.init(id: "latest", turnID: nil, content: .user(.init(text: "Second")))),
+            TimelineEntry(.init(id: "repeated", turnID: nil, content: .assistant(.init(text: "Answer")))),
+            TimelineEntry(.init(id: "tail", turnID: nil, content: .assistant(.init(text: "More"))))
+        ]
+        let outline = renderOutline(TimelineBlockCache(), entries,
+                                    version: .init(runtimeID: UUID(), revision: 1, summaryRevision: 0))
+
+        XCTAssertEqual(outline.ids, ["repeated", "latest", "repeated", "tail"])
+        XCTAssertEqual(outline.lastUserBlockID, "latest")
+    }
+
+    func testMeasureWarmMinimapFallback() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ENSEMBYTE_MINIMAP_BENCHMARK"] == "1")
+        let entries = (0..<10_000).map { index in
+            let content: TimelineItem.Content = index < 100
+                ? .user(.init(text: "Fixture prompt")) : .assistant(.init(text: "Fixture reply"))
+            return TimelineEntry(.init(id: "minimap-\(index)", turnID: nil, content: content))
+        }
+        let cache = TimelineBlockCache()
+        let version = TimelineEntriesVersion(runtimeID: UUID(), revision: 1, summaryRevision: 0)
+        let blocks = render(cache, entries, version: version)
+        let outline = cache.outline()
+        XCTAssertEqual(blocks.count, 10_000)
+        XCTAssertEqual(outline.lastUserBlockID, "minimap-99")
+        var projectedTimes: [Duration] = []
+        var cachedTimes: [Duration] = []
+        let clock = ContinuousClock()
+
+        for _ in 0..<20 {
+            let projectedStart = clock.now
+            let markers = blocks.map { (id: $0.id, hasUserMessage: $0.hasUserMessage) }
+            let projected = markers.last(where: \.hasUserMessage)?.id
+            projectedTimes.append(projectedStart.duration(to: clock.now))
+
+            let cachedStart = clock.now
+            let warm = cache.outline()
+            let cached = warm.lastUserBlockID
+            cachedTimes.append(cachedStart.duration(to: clock.now))
+            XCTAssertTrue(warm === outline)
+            XCTAssertEqual(projected, cached)
+        }
+
+        func receipt(_ samples: [Duration]) -> String {
+            let sorted = samples.sorted()
+            return "median \((sorted[9] + sorted[10]) / 2), p95 \(sorted[18])"
+        }
+        print("Minimap fallback, 10,000 blocks, 20 samples: projection \(receipt(projectedTimes)); snapshot \(receipt(cachedTimes))")
+    }
+
+    func testOutlineFollowsDisplayOptionsAndTheUncachedBackgroundMarker() {
+        let cache = TimelineBlockCache()
+        let version = TimelineEntriesVersion(runtimeID: UUID(), revision: 1, summaryRevision: 0)
+        let entries = [TimelineEntry(.init(id: "reasoning", turnID: nil, content: .reasoning(.init(text: "Thinking"))))]
+        let shown = renderOutline(cache, entries, version: version, pills: .init(later: [1]))
+        XCTAssertEqual(shown.ids, ["work-reasoning", "hydra-heads-working"])
+
+        let hidden = renderOutline(cache, entries, version: version, showReasoning: false, pills: .init(later: [1]))
+        XCTAssertEqual(hidden.ids, ["hydra-heads-working"])
+        let withoutHeads = renderOutline(cache, entries, version: version, showReasoning: false)
+        XCTAssertTrue(withoutHeads.ids.isEmpty)
+
+        let background = cache.outline(includingBackgroundTasks: true)
+        XCTAssertEqual(background.ids, ["background-tasks"])
+        XCTAssertTrue(background === cache.outline(includingBackgroundTasks: true))
+        XCTAssertTrue(cache.outline().ids.isEmpty)
+    }
+
     func testReleasingAnIdleRuntimeReleasesItsGroupedEntries() async throws {
         let model = AppModel()
         let thread = ChatThread(projectID: UUID(), provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
@@ -33,6 +205,13 @@ final class TimelineBlockCacheTests: XCTestCase {
             TimelineItem(id: "fixture-\(index)", turnID: nil, content: .assistant(.init(text: "Synthetic reply")))
         }
         try JSONEncoder.storage.encode(document).write(to: Storage.threadURL(thread.id), options: .withoutOverwriting)
+        let revision = model.runtimeEvictionRevision
+        let evictionNotifications = Mutex(0)
+        withObservationTracking {
+            _ = model.runtimeEvictionRevision
+        } onChange: {
+            evictionNotifications.withLock { $0 += 1 }
+        }
         weak var firstEntry: TimelineEntry?
         do {
             let runtime = model.runtime(for: thread.id)
@@ -42,10 +221,29 @@ final class TimelineBlockCacheTests: XCTestCase {
             let cache = TimelineBlockCache.cache(for: thread.id)
             let blocks = render(cache, runtime.entries, version: runtime.timelineEntriesVersion)
             XCTAssertEqual(blocks.count, 1_000)
+            XCTAssertTrue(runtime.holdsOnlyPersistedState)
+
+            model.selectedThreadID = thread.id
+            XCTAssertFalse(model.releaseIdleRuntime(thread.id))
+            XCTAssertTrue(model.existingRuntime(for: thread.id) === runtime)
+            XCTAssertEqual(model.runtimeEvictionRevision, revision)
+            XCTAssertEqual(evictionNotifications.withLock { $0 }, 0)
+
+            model.selectedThreadID = nil
+            runtime.draft.text = "Unsent draft"
+            XCTAssertFalse(model.releaseIdleRuntime(thread.id))
+            XCTAssertTrue(model.existingRuntime(for: thread.id) === runtime)
+            XCTAssertEqual(model.runtimeEvictionRevision, revision)
+            XCTAssertEqual(evictionNotifications.withLock { $0 }, 0)
+            runtime.draft.text = ""
         }
         XCTAssertNotNil(firstEntry)
         XCTAssertTrue(model.releaseIdleRuntime(thread.id))
         XCTAssertNil(model.existingRuntime(for: thread.id))
+        XCTAssertEqual(model.runtimeEvictionRevision, revision &+ 1)
+        XCTAssertEqual(evictionNotifications.withLock { $0 }, 1)
+        XCTAssertFalse(model.releaseIdleRuntime(thread.id))
+        XCTAssertEqual(model.runtimeEvictionRevision, revision &+ 1)
         XCTAssertNil(firstEntry, "The timeline cache retained entries after the runtime was released.")
         await Storage.deleteDocuments([thread.id])
     }
@@ -87,5 +285,13 @@ final class TimelineBlockCacheTests: XCTestCase {
     private func render(_ cache: TimelineBlockCache, _ entries: [TimelineEntry],
                         version: TimelineEntriesVersion) -> [DisplayBlock] {
         cache.blocks(for: entries, showReasoning: true, isRunning: false, hydraMergeID: nil, version: version)
+    }
+
+    private func renderOutline(_ cache: TimelineBlockCache, _ entries: [TimelineEntry],
+                               version: TimelineEntriesVersion, showReasoning: Bool = true,
+                               hydraMergeID: String? = nil, pills: HeadPills = HeadPills()) -> TimelineOutlineSnapshot {
+        _ = cache.blocks(for: entries, showReasoning: showReasoning, isRunning: false,
+                         hydraMergeID: hydraMergeID, pills: pills, version: version)
+        return cache.outline()
     }
 }

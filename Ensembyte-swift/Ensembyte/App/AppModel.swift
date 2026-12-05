@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host modes.
- * [OUTPUT]: Coordinates projects, threads, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals.
+ * [OUTPUT]: Coordinates projects, threads, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals. Publishes idle runtime evictions and delivers fixed-copy native thread notifications.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision. Startup and refresh reconcile the Hydra inventory before maintenance.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -151,6 +151,7 @@ final class AppModel {
     @ObservationIgnored private var toastTask: Task<Void, Never>?
 
     @ObservationIgnored private var runtimes: [UUID: ThreadRuntime] = [:]
+    private(set) var runtimeEvictionRevision: UInt64 = 0
     @ObservationIgnored private var runtimeLastAccess: [UUID: ContinuousClock.Instant] = [:]
     @ObservationIgnored private var runtimeCapacityScheduled = false
     @ObservationIgnored private var idleSessionStops: [UUID: Task<Void, Never>] = [:]
@@ -202,6 +203,7 @@ final class AppModel {
     @ObservationIgnored private var isCommittingWorkspaceArchive = false
     @ObservationIgnored private var libraryLoad: Task<LibraryStore.LoadResult, Never>?
     @ObservationIgnored private var restoreSelectionAfterLoad = false
+    @ObservationIgnored private var pendingNotificationThreadID: UUID?
     @ObservationIgnored private var persistenceEnabled = true
     @ObservationIgnored private var didRequestNotifications = false
 
@@ -391,7 +393,10 @@ final class AppModel {
         if let lastID = settings.lastProjectID, project(lastID) == nil {
             settings.lastProjectID = nil
         }
-        if restoreSelectionAfterLoad { openThreadOnLaunch() }
+        let openedNotification = pendingNotificationThreadID.map { navigateToWorkspaceThread($0) } ?? false
+        pendingNotificationThreadID = nil
+        if openedNotification { restoreSelectionAfterLoad = false }
+        else if restoreSelectionAfterLoad { openThreadOnLaunch() }
         // The threads most likely to be opened first decode in the background from the start,
         // so the first click into a conversation never parses its history on the main thread.
         let recent = threads.filter { !$0.isArchived && !$0.isInPanel }.sorted { $0.updatedAt > $1.updatedAt }.prefix(12).map(\.id)
@@ -802,10 +807,45 @@ final class AppModel {
         }
     }
 
+    func workspaceNavigationThread(_ id: UUID, in projectID: UUID? = nil) -> ChatThread? {
+        guard let thread = thread(id), !thread.isArchived, project(thread.projectID) != nil,
+              projectID == nil || projectID == thread.projectID else { return nil }
+        return thread
+    }
+
+    func workspaceNavigationProject(matching target: Project, requireCurrent: Bool = false) -> Project? {
+        guard isLibraryLoaded, !isTransferringWorkspace,
+              let project = project(target.id), project.path == target.path,
+              !requireCurrent || currentProject?.id == target.id else { return nil }
+        return project
+    }
+
+    @discardableResult
+    func navigateToWorkspaceThread(_ id: UUID, in projectID: UUID? = nil) -> Bool {
+        guard isLibraryLoaded, !isTransferringWorkspace, workspaceNavigationThread(id, in: projectID) != nil else { return false }
+        selectedThreadID = id
+        return true
+    }
+
+    func navigateToWorkspaceProject(_ id: UUID) {
+        guard isLibraryLoaded, !isTransferringWorkspace, let project = project(id) else { return }
+        if selectedThread?.projectID == id, selectedThread?.isArchived == false { return }
+        selectedThreadID = threads(in: project).first?.id
+        rememberLastProject(id)
+    }
+
+    func navigateFromThreadNotification(_ id: UUID) {
+        guard isLibraryLoaded else {
+            pendingNotificationThreadID = id
+            return
+        }
+        if navigateToWorkspaceThread(id) { WindowManager.shared.hideSettings() }
+    }
+
     func openSearchResult(_ result: LocalSearchService.Match) {
-        guard localSearchScope[result.threadID] == result.scope else { return }
+        guard localSearchScope[result.threadID] == result.scope,
+              navigateToWorkspaceThread(result.threadID, in: result.scope.projectID) else { return }
         WindowManager.shared.hideSettings()
-        selectedThreadID = result.threadID
         if let target = result.artifact, target.workspace == workingDirectory {
             localSearchFileRequest = .init(threadID: result.threadID, scope: result.scope, target: target)
             runtime(for: result.threadID).isIDESectionVisible = true
@@ -1068,6 +1108,7 @@ final class AppModel {
         TimelineBlockCache.discard(for: id)
         runtimeLastAccess[id] = nil
         idleSessionStops.removeValue(forKey: id)?.cancel()
+        runtimeEvictionRevision &+= 1
         return true
     }
 
@@ -1920,7 +1961,7 @@ final class AppModel {
             markRead(id)
             return
         }
-        notify(threadID: id, title: thread.title, body: "Waiting for your decision.")
+        notify(threadID: id, event: .waitingForInput)
         NSApp.requestUserAttention(.informationalRequest)
     }
 
@@ -1960,15 +2001,10 @@ final class AppModel {
         // whether or not the thread is in view.
         let chimed = settings.chimeWhenFinished && status != .interrupted
         if chimed { Chime.finish.play() }
-        guard !isVisible, settings.notifyWhenFinished, let thread = thread(id) else { return }
-        let body = switch status {
-        case .completed: "Finished."
-        case .interrupted: "Stopped."
-        case .failed: "Stopped with an error."
-        case .running: ""
-        }
+        guard !isVisible, settings.notifyWhenFinished, thread(id) != nil,
+              let event = ThreadNotification(finishedTurn: status) else { return }
         // The chime has already sounded, so the banner stays quiet rather than doubling it.
-        notify(threadID: id, title: thread.title, body: body, sound: chimed ? nil : .default)
+        notify(threadID: id, event: event, sound: chimed ? nil : .default)
     }
 
     func markRead(_ id: UUID) {
@@ -2001,16 +2037,45 @@ final class AppModel {
         }
     }
 
-    func notify(threadID: UUID, title: String, body: String, sound: UNNotificationSound? = .default) {
+    enum ThreadNotification {
+        case completed
+        case failed
+        case interrupted
+        case waitingForInput
+        case hydraUpdate
+        case usageLimitReached
+
+        init?(finishedTurn status: TurnStatus) {
+            switch status {
+            case .completed: self = .completed
+            case .failed: self = .failed
+            case .interrupted: self = .interrupted
+            case .running: return nil
+            }
+        }
+
+        func request(threadID: UUID, sound: UNNotificationSound?) -> UNNotificationRequest {
+            let content = UNMutableNotificationContent()
+            content.title = "Ensembyte"
+            content.body = switch self {
+            case .completed: "Finished."
+            case .failed: "Stopped with an error."
+            case .interrupted: "Stopped."
+            case .waitingForInput: "Waiting for your decision."
+            case .hydraUpdate: "Hydra has an update."
+            case .usageLimitReached: "Usage limit reached. Open Ensembyte for details."
+            }
+            content.sound = sound
+            content.userInfo = ["threadID": threadID.uuidString]
+            return UNNotificationRequest(identifier: threadID.uuidString, content: content, trigger: nil)
+        }
+    }
+
+    func notify(threadID: UUID, event: ThreadNotification, sound: UNNotificationSound? = .default) {
         guard !CaptureRun.isEnabled else { return }
         if NSApp.isActive, let thread = thread(threadID), isOnScreen(thread) { return }
         requestNotificationPermission()
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = sound
-        content.userInfo = ["threadID": threadID.uuidString]
-        let request = UNNotificationRequest(identifier: threadID.uuidString, content: content, trigger: nil)
+        let request = event.request(threadID: threadID, sound: sound)
         Task { try? await UNUserNotificationCenter.current().add(request) }
     }
 

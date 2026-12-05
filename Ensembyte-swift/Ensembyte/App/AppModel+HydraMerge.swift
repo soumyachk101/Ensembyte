@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses approved project verification, worktree evidence, Hydra journals, and guarded forge operations.
- * [OUTPUT]: Publishes verified candidates and reconciles interrupted publications through read-only forge observations.
+ * [OUTPUT]: Publishes verified candidates, reconciles interrupted publications, and records Hydra details in the lead transcript.
  * [POS]: Coordinates Hydra's optional repository publication.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -1193,8 +1193,8 @@ extension AppModel {
         guard !(NSApp.isActive && onScreen) else { return }
         updateThread(leadID) { $0.hasUnread = true }
         updateDockBadge()
-        if settings.notifyWhenFinished, let lead = thread(leadID) {
-            notify(threadID: leadID, title: lead.title, body: title)
+        if settings.notifyWhenFinished, thread(leadID) != nil {
+            notify(threadID: leadID, event: .hydraUpdate)
         }
     }
 }
