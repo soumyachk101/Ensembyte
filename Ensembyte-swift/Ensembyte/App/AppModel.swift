@@ -2224,6 +2224,7 @@ final class AppModel {
             guard let snapshot = runtime.unsavedSnapshot() else { continue }
             DiskWriter.shared.writeThreadSynchronously(snapshot)
         }
+        StdioProcess.terminateRunningImmediately()
         DiskWriter.shared.waitForQueuedWrites()
         terminals.terminateAll()
     }

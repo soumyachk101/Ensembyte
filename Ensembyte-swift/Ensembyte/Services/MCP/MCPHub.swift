@@ -337,22 +337,25 @@ private actor MCPClient {
 /// The server processes alive this run, behind a lock so the quit path can reach them
 /// from any thread without an actor hop.
 private final class MCPLiveProcesses: Sendable {
-    private let state = Mutex<[StdioProcess]>([])
+    private struct WeakProcess {
+        weak var value: StdioProcess?
+    }
+
+    private let state = Mutex<[WeakProcess]>([])
 
     func add(_ process: StdioProcess) {
         state.withLock { processes in
-            processes.removeAll { !$0.isRunning }
-            processes.append(process)
+            processes.removeAll { $0.value?.isRunning != true }
+            processes.append(WeakProcess(value: process))
         }
     }
 
     func terminateAll() {
-        let running = state.withLock { $0.filter(\.isRunning) }
-        for process in running { process.terminate() }
-        // The app is quitting, so the delayed SIGKILL in terminate() never fires.
-        for process in running where process.isRunning {
-            let pid = process.processIdentifier
-            kill(getpgid(pid) == pid ? -pid : pid, SIGKILL)
+        let tracked = state.withLock { processes in
+            let current = processes.compactMap(\.value)
+            processes.removeAll()
+            return current
         }
+        for process in tracked { process.terminateImmediately() }
     }
 }

@@ -175,6 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // The MCP servers the hub started go with the app.
         MCPProxy.shared.stop()
         MCPHub.terminateAll()
+        StdioProcess.terminateRunningImmediately()
     }
 
     nonisolated func userNotificationCenter(

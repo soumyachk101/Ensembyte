@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses provider message bytes and the configured framing mode.
- * [OUTPUT]: Finds complete frames and exposes buffered and unfinished frame state.
- * [POS]: Owns partial wire frames for StdioProcess.
+ * [INPUT]: Uses provider message bytes, SSE byte streams, and the configured framing mode.
+ * [OUTPUT]: Finds complete frames, enforces bounded SSE lines, and exposes unfinished frame state.
+ * [POS]: Owns partial wire frames and SSE line buffering for Core and Services transports.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -105,5 +105,51 @@ struct StdioFramer {
             return length
         }
         return nil
+    }
+}
+
+/// One SSE line, capped at `limit` bytes, handling LF, CRLF, bare CR, UTF-8 byte splits, and EOF.
+struct SSELineBuffer: Sendable {
+    struct TooLong: LocalizedError, Equatable {
+        var errorDescription: String? { "The server sent an SSE line over 16 MB." }
+    }
+
+    let limit: Int
+    private var buffer: [UInt8] = []
+    private var sawCR = false
+
+    init(limit: Int = StdioFramer.sizeLimit) {
+        self.limit = max(0, limit)
+        buffer.reserveCapacity(min(256, max(0, limit)))
+    }
+
+    mutating func consume(_ byte: UInt8) throws -> String? {
+        if byte == 0x0A {
+            if sawCR {
+                sawCR = false
+                return nil
+            }
+            defer { buffer.removeAll(keepingCapacity: true) }
+            return String(decoding: buffer, as: UTF8.self)
+        }
+        if byte == 0x0D {
+            sawCR = true
+            defer { buffer.removeAll(keepingCapacity: true) }
+            return String(decoding: buffer, as: UTF8.self)
+        }
+        sawCR = false
+        guard buffer.count < limit else {
+            buffer.removeAll(keepingCapacity: false)
+            throw TooLong()
+        }
+        buffer.append(byte)
+        return nil
+    }
+
+    mutating func finish() -> String? {
+        sawCR = false
+        guard !buffer.isEmpty else { return nil }
+        defer { buffer.removeAll(keepingCapacity: false) }
+        return String(decoding: buffer, as: UTF8.self)
     }
 }
