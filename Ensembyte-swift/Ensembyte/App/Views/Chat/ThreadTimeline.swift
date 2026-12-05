@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses runtime transcript entries, window and scroll state, and Debug benchmark hooks.
- * [OUTPUT]: Renders the active transcript, scopes row callbacks to its mounted scroll view, and reports scroll timing.
+ * [OUTPUT]: Renders the transcript, scopes row callbacks to its mounted scroll view, and reports Debug scroll timing and block counts.
  * [POS]: Caches transcript grouping and the scroll outline with its minimap fallback. Owns row mounting and viewport behavior.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -530,7 +530,10 @@ struct ThreadTimeline: View, Equatable {
     private func timelineContent(blocks: [DisplayBlock], positions: TimelineBlockPositions,
                                  visible: [DisplayBlock], hidden: Int, topSpace: CGFloat, bottomSpace: CGFloat,
                                  rewindable: Set<UUID>) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        #if DEBUG
+        let mountedBlockCount = visible.count
+        #endif
+        return VStack(alignment: .leading, spacing: 0) {
             Spacer(minLength: 0)
             if let continuation = runtime.continuation {
                 ContinuationSourceLabel(sourceTitle: continuation.sourceTitle)
@@ -586,7 +589,8 @@ struct ThreadTimeline: View, Equatable {
                 TimelineTopFade.attach(to: $0.enclosingScrollView)
                 #if DEBUG
                 if let scroll = $0.enclosingScrollView {
-                    InteractivePerformanceFixture.active?.register(scrollView: scroll, thread: runtime.threadID)
+                    InteractivePerformanceFixture.active?.register(scrollView: scroll, thread: runtime.threadID,
+                                                                   mountedBlockCount: mountedBlockCount)
                 }
                 #endif
             }
@@ -652,7 +656,12 @@ struct ThreadTimeline: View, Equatable {
         let timeline = applyScrollModifiers(scroll, blocks: blocks, positions: positions,
                                             visible: visible, lastEntryMarker: lastEntryMarker)
         #if DEBUG
-        return timeline.overlay(alignment: .topLeading) {
+        let benchmarkMountedBlockCount = InteractivePerformanceFixture.active == nil ? nil : visible.count
+        return timeline.onChange(of: benchmarkMountedBlockCount) { _, count in
+            guard let count, let scroll = tracking.probe?.enclosingScrollView else { return }
+            InteractivePerformanceFixture.active?.register(scrollView: scroll, thread: runtime.threadID,
+                                                           mountedBlockCount: count)
+        }.overlay(alignment: .topLeading) {
             if InteractivePerformanceFixture.active != nil, benchmarkColumnIsShown {
                 BenchmarkTimelineMarker(thread: runtime.threadID)
                     .frame(width: CGFloat(BenchmarkMarkerView.width), height: CGFloat(BenchmarkMarkerView.cell))
@@ -2456,6 +2465,10 @@ final class TimelineBlockCache {
     #if DEBUG
     private var tailBuilds = 0
     private(set) var outlineBuildCount = 0
+
+    static func benchmarkCachedBlockCount(for threads: [UUID]) -> Int {
+        threads.reduce(0) { $0 + (shared[$1]?.built.blocks.count ?? 0) }
+    }
     #endif
 
     func blocks(for entries: [TimelineEntry], showReasoning: Bool, isRunning: Bool, hydraMergeID: String?,

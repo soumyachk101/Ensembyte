@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses temporary homes, the Debug fixture child, and deterministic AppKit and compositor events.
- * [OUTPUT]: Checks launch admission, transcript release, exact host lifecycle receipts, and displayed sample correlation.
+ * [OUTPUT]: Checks launch admission, transcript release and memory phase receipts, exact host lifecycle receipts, and displayed sample correlation.
  * [POS]: Keeps offline contract tests separate from opt-in WindowServer measurements.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -251,6 +251,7 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
         XCTAssertNil(sample.inactiveHost)
         XCTAssertNil(sample.registeredRuntimeAfterRelease)
         XCTAssertNil(sample.registeredRuntimeIsOriginal)
+        XCTAssertNil(sample.memoryPhases)
     }
 
     @MainActor
@@ -273,16 +274,23 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
         defer {
             model.selectedThreadID = nil
             for thread in threads {
+                TimelineBlockCache.discard(for: thread.id)
                 model.existingRuntime(for: thread.id)?.cancelPersistence()
                 try? FileManager.default.removeItem(at: Storage.threadURL(thread.id))
             }
         }
+        var cachedBlocks: [Int] = []
         for (index, thread) in threads.enumerated() {
             model.insertThread(thread)
             var document = ThreadDocument(threadID: thread.id)
             document.items = InteractivePerformanceFixture.messages(count: 100, thread: index)
             try JSONEncoder.storage.encode(document).write(to: Storage.threadURL(thread.id), options: .withoutOverwriting)
-            await model.runtime(for: thread.id).ensureLoaded()
+            let runtime = model.runtime(for: thread.id)
+            await runtime.ensureLoaded()
+            let blocks = TimelineBlockCache.cache(for: thread.id).blocks(for: runtime.entries, showReasoning: false,
+                                                                         isRunning: false, hydraMergeID: nil)
+            XCTAssertFalse(blocks.isEmpty)
+            cachedBlocks.append(blocks.count)
         }
         let selected = threads[0].id
         let inactive = threads[1].id
@@ -300,8 +308,32 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
         XCTAssertNil(decoded.inactiveHost)
         XCTAssertGreaterThan(decoded.residentBytesBeforeRelease, 0)
         XCTAssertGreaterThan(try XCTUnwrap(decoded.residentBytesAfterRelease), 0)
+        let phases = try XCTUnwrap(decoded.memoryPhases)
+        XCTAssertEqual(phases.map(\.phase), [.beforeInactiveRuntimeRelease, .afterInactiveRuntimeRelease, .afterSettle])
+        XCTAssertEqual(phases.map(\.liveRuntimeCount), [2, 1, 1])
+        XCTAssertEqual(phases.map(\.cachedBlockCount), [cachedBlocks[0] + cachedBlocks[1], cachedBlocks[0], cachedBlocks[0]])
+        XCTAssertEqual(phases.first?.residentBytes, decoded.residentBytesBeforeRelease)
+        XCTAssertEqual(phases.last?.residentBytes, decoded.residentBytesAfterRelease)
+        try assertMemoryPhases(phases)
+        for phase in phases {
+            XCTAssertNil(phase.mountedWindowCount)
+            XCTAssertNil(phase.mountedWindowBlockCount)
+            XCTAssertEqual(phase.missingReasons["mountedWindowCount"], "timeline-probe-unavailable")
+            XCTAssertEqual(phase.missingReasons["mountedWindowBlockCount"], "timeline-probe-unavailable")
+        }
         XCTAssertNil(model.existingRuntime(for: inactive))
         XCTAssertEqual(model.selectedThreadID, selected)
+
+        let withoutInactive = try await InteractivePerformanceFixture.measureTranscriptMemoryRetention(model: model, settle: .zero)
+        let unavailable = try XCTUnwrap(withoutInactive.memoryPhases)
+        XCTAssertEqual(unavailable.map(\.phase), phases.map(\.phase))
+        XCTAssertFalse(withoutInactive.didReleaseInactiveRuntime)
+        XCTAssertNil(withoutInactive.residentBytesAfterRelease)
+        try assertMemoryPhases(unavailable)
+        for phase in unavailable.dropFirst() {
+            XCTAssertEqual(phase.missingReason, "inactive-runtime-unavailable")
+        }
+
         await model.runtime(for: inactive).ensureLoaded()
         XCTAssertEqual(model.existingRuntime(for: inactive)?.entries.count, 100)
     }
@@ -361,12 +393,28 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
                 let retention = try XCTUnwrap(sample.transcriptMemoryRetention)
                 XCTAssertEqual(retention.selectedMessages, count + workerCount)
                 XCTAssertGreaterThan(retention.residentBytesBeforeRelease, 0)
+                let phases = try XCTUnwrap(retention.memoryPhases)
+                XCTAssertEqual(phases.map(\.phase), [
+                    .beforeActiveTimelineHydration, .afterActiveTimelineHydration, .afterSwitching,
+                    .beforeInactiveRuntimeRelease, .afterInactiveRuntimeRelease, .afterSettle,
+                ])
+                try assertMemoryPhases(phases)
+                XCTAssertLessThan(try XCTUnwrap(phases[0].sampledAt), sample.readyAt)
+                XCTAssertGreaterThan(try XCTUnwrap(phases[1].sampledAt), sample.readyAt)
+                XCTAssertEqual(phases[3].residentBytes, retention.residentBytesBeforeRelease)
+                XCTAssertEqual(phases[5].residentBytes, retention.residentBytesAfterRelease)
                 if sample.samples.contains(where: { $0.kind == .threadSwitch && $0.presentedAt != nil }) {
                     XCTAssertEqual(retention.inactiveMessagesBeforeRelease, count)
                     XCTAssertTrue(retention.didReleaseInactiveRuntime)
                 }
                 if retention.didReleaseInactiveRuntime {
-                    XCTAssertGreaterThan(try XCTUnwrap(retention.residentBytesAfterRelease), 0)
+                    if let residentBytes = retention.residentBytesAfterRelease {
+                        XCTAssertGreaterThan(residentBytes, 0)
+                    }
+                    XCTAssertEqual(phases[4].liveRuntimeCount, 1)
+                    XCTAssertEqual(phases[5].liveRuntimeCount, 1)
+                    XCTAssertLessThanOrEqual(try XCTUnwrap(phases[4].cachedBlockCount), try XCTUnwrap(phases[3].cachedBlockCount))
+                    XCTAssertGreaterThanOrEqual(try XCTUnwrap(phases[5].sampledAt) - XCTUnwrap(phases[4].sampledAt), 2)
                     XCTAssertEqual(retention.inactiveRuntimeStillAlive, false, "The evicted transcript still owns its runtime.")
                     XCTAssertEqual(retention.registeredRuntimeAfterRelease, false)
                     XCTAssertNil(retention.registeredRuntimeIsOriginal)
@@ -384,6 +432,8 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
                         XCTAssertNil(host.stillAttachedAtSample)
                     }
                 } else {
+                    XCTAssertNotNil(phases[4].missingReason)
+                    XCTAssertEqual(phases[4].missingReason, phases[5].missingReason)
                     XCTAssertNil(retention.residentBytesAfterRelease)
                     XCTAssertNil(retention.inactiveRuntimeStillAlive)
                     XCTAssertNil(retention.registeredRuntimeAfterRelease)
@@ -405,6 +455,32 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
                 attachment.name = "displayed-window-\(count)-p\(workerCount)-\(request.launchID)"
                 attachment.lifetime = .keepAlways
                 add(attachment)
+            }
+        }
+    }
+
+    @MainActor
+    private func assertMemoryPhases(_ phases: [InteractivePerformanceFixture.MemoryPhaseSample]) throws {
+        var previous = -TimeInterval.infinity
+        for phase in phases {
+            let observed = [
+                "residentBytes": phase.residentBytes != nil,
+                "liveRuntimeCount": phase.liveRuntimeCount != nil,
+                "mountedWindowCount": phase.mountedWindowCount != nil,
+                "mountedWindowBlockCount": phase.mountedWindowBlockCount != nil,
+                "cachedBlockCount": phase.cachedBlockCount != nil,
+            ]
+            if phase.missingReason != nil {
+                XCTAssertNil(phase.sampledAt)
+                XCTAssertFalse(observed.values.contains(true))
+                XCTAssertTrue(phase.missingReasons.isEmpty)
+            } else {
+                let sampledAt = try XCTUnwrap(phase.sampledAt)
+                XCTAssertGreaterThanOrEqual(sampledAt, previous)
+                previous = sampledAt
+                for (metric, isObserved) in observed {
+                    XCTAssertEqual(isObserved, phase.missingReasons[metric] == nil, metric)
+                }
             }
         }
     }

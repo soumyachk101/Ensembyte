@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses AppKit lifecycle events, the window model, editor recovery, MCP approval requests, and isolated Debug benchmark requests.
- * [OUTPUT]: Coordinates launch, continuation after wake, editor recovery at quit, notifications, MCP confirmation, and Debug host fixtures.
+ * [OUTPUT]: Coordinates app lifecycle events and Debug host fixtures, with process RSS samples and Mach failure codes.
  * [POS]: Connects operating-system events to interactive services and isolates the XCTest host.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -68,6 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let idleResidentBytes: UInt64
     }
 
+    struct BenchmarkResidentMemoryError: Error {
+        let code: kern_return_t
+    }
+
     private static func recordBenchmarkHostIfRequested() {
         guard ProcessInfo.processInfo.environment["ENSEMBYTE_NATIVE_BENCHMARK_CHILD"] == "1" else { return }
         let ready = ProcessInfo.processInfo.systemUptime
@@ -110,7 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
             }
         }
-        guard result == KERN_SUCCESS else { throw CocoaError(.fileReadUnknown) }
+        guard result == KERN_SUCCESS else { throw BenchmarkResidentMemoryError(code: result) }
         return info.resident_size
     }
     #endif
