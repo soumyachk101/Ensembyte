@@ -36,6 +36,7 @@ final class InteractivePerformanceFixture {
         let streamDeltasDuringScroll: [Int]
         let scrollStreamActivity: ScrollStreamActivity
         let scrollTimelineOperations: [String: OperationSamples]
+        let scrollTimelineOutline: OutlineSamples?
         let scrollCapture: ScrollCapture?
     }
 
@@ -171,6 +172,11 @@ final class InteractivePerformanceFixture {
         fileprivate(set) var dropped = 0
     }
 
+    struct OutlineSamples: Codable {
+        fileprivate(set) var evaluations = 0
+        fileprivate(set) var builds = 0
+    }
+
     nonisolated struct ScrollCapture: Codable {
         let workloadSeconds: TimeInterval
         let recordedVisibleCompleteFrames: Int
@@ -267,6 +273,7 @@ final class InteractivePerformanceFixture {
     private var scrollTimelineOperations = Dictionary(uniqueKeysWithValues:
         TimelineOperation.allCases.map { ($0.rawValue, OperationSamples()) }
     )
+    private var scrollTimelineOutline = OutlineSamples()
 
     private init(profile: InteractiveBenchmarkProfile, model: AppModel, window: NSWindow) {
         self.profile = profile
@@ -452,6 +459,7 @@ final class InteractivePerformanceFixture {
                        idleResidentBytes: idle.idleResidentBytes, transcriptMemoryRetention: retention, samples: samples,
                        scrollFrameIntervals: intervals, streamDeltasDuringScroll: streamDeltas,
                        scrollStreamActivity: scrollStreamActivity, scrollTimelineOperations: scrollTimelineOperations,
+                       scrollTimelineOutline: scrollTimelineOutline,
                        scrollCapture: scrollFrameProbe?.receipt)
     }
 
@@ -611,6 +619,12 @@ final class InteractivePerformanceFixture {
     func beginTimelineOperation(thread: UUID) -> TimeInterval? {
         guard samplingScrollStreamActivity, model.selectedThreadID == thread else { return nil }
         return Self.now
+    }
+
+    func recordTimelineOutline(thread: UUID, reused: Bool) {
+        guard samplingScrollStreamActivity, model.selectedThreadID == thread else { return }
+        scrollTimelineOutline.evaluations += 1
+        if !reused { scrollTimelineOutline.builds += 1 }
     }
 
     func finishTimelineOperation(_ operation: TimelineOperation, started: TimeInterval?) {
