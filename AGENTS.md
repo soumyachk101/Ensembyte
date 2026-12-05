@@ -88,17 +88,9 @@ Build each app on its native OS. Do not rely on GitHub Actions to produce
 binaries — the CI runners are unreliable; build locally and push the
 artifacts to GitHub Releases yourself.
 
-**Ensembyte-swift** — macOS only. Xcode and SwiftUI require macOS. Build on
-a Mac:
-
-```sh
-cd Ensembyte-swift
-xcodebuild -project Ensembyte.xcodeproj \
-  -scheme Ensembyte \
-  -configuration Release \
-  build
-./scripts/package_dmg.sh   # produces Ensembyte.dmg
-```
+**Ensembyte-swift** — macOS only. Build on Apple silicon and follow the
+[Swift release checklist](Ensembyte-swift/RELEASE_CHECKLIST.md) for the native
+Release build, versioned DMG, and local verification.
 
 **Ensembyte-rust** — Linux and Windows only. Build on each target OS (or
 cross-compile from Linux):
@@ -123,14 +115,13 @@ All DMG releases, app updates, and GitHub release publications must
 ONLY be made to the designated release repository. Never publish
 releases or upload binaries or assets to the main source repository.
 
-Build locally per the section above, then publish the artifacts:
+For an authorized macOS publication, follow the
+[Swift signing policy](Ensembyte-swift/SECURITY.md#swift-release-signing).
+Publish the exact versioned image and both verified Ed25519 sidecars together.
+
+Build and publish Linux and Windows artifacts through the Rust release workflow:
 
 ```sh
-# macOS
-gh release create v1.0.0 build.noindex/Ensembyte-1.0.0.dmg \
-  --repo soumyachk101/Ensembyte \
-  --title "v1.0.0"
-
 # Linux / Windows
 gh release create v1.0.0 \
   dist/ensembyte-linux-x86_64.tar.gz \
