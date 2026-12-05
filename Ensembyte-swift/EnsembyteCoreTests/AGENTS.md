@@ -13,11 +13,16 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
 - GitHubCredentialPolicyTests.swift tests source and bundle packaging policy, credential helper selection, expiry, and redaction.
 - GitSafetyTests.swift checks leased pushes, including remote launch authorization, exact checkout and landing identity, and forge request and merge identity with local fixtures.
+- TimelineBlockCacheTests.swift verifies warm grouping, exact runtime and summary changes, and transcript entry release after idle eviction.
 - IDECodeAnalysisTests.swift checks incremental lexer equivalence, outline extraction, exact UTF-16 ranges, and the large-file fallback.
 - IDEEditorSyntaxTests.swift checks revision-bound navigation and temporary syntax attributes against a native text view.
 - IDEConflictOverwriteTests.swift checks byte-for-byte backups, review revisions, and editor state after an approved overwrite.
 - IDEHunkReviewTests.swift checks exact hunk decisions, stale revisions, workspace boundaries, and unrelated edits.
 - IDESaveAsTests.swift checks exclusive file creation, source preservation, and workspace boundaries.
+- IDELanguageServerConfigurationTests.swift verifies approval scope, exact arguments, and replaced executable identities.
+- IDELanguageServerToolsTests.swift verifies UTF-16 editor ranges, stale replies, and explicit completion through AppKit undo.
+- IDELanguageServerWorkspaceTests.swift checks approved startup, file-scoped diagnostics, and retirement when the workspace changes.
+- LanguageServerSessionTests.swift verifies LSP admission, UTF-16 synchronization, cancellation, and scoped previews with a synthetic transport.
 - IDEWorkspaceTabsTests.swift verifies workspace-specific tab restoration and draft preservation after closing a tab.
 - IDEWorkspaceNavigationTests.swift verifies split and draft recovery, keyboard selection, and bounded scoped file search.
 - TerminalLifecycleTests.swift verifies reconnect ownership, workspace replacement, and scrollback limits with a recording launcher.
@@ -49,8 +54,8 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ReleaseManifestTests.swift tests Ed25519 trust, release binding, file verification, ordered sidecar fetches, download isolation, and redirect policy with synthetic data.
 - ReleaseRollbackTests.swift runs the installer against disposable bundles to check failure both before and after the original bundle moves.
 - NativeStorageBenchmarkTests.swift measures isolated turn loading and partial salvage with synthetic transcripts.
-- NativeRuntimeBenchmarkTests.swift measures isolated host resources, timeline grouping and assistant-row rasterization, transcript selection, library recovery, two-process persistence restart, stream layout, and provider shutdown.
-- NativeDisplayedBenchmarkTests.swift checks the disposable profile and correlates startup and input samples with compositor frames and tests scroll geometry attribution.
+- NativeRuntimeBenchmarkTests.swift measures app resources, warm grouping with identity scan and exact versions, offscreen row rasterization, transcript selection, recovery, stream layout, and provider shutdown.
+- NativeDisplayedBenchmarkTests.swift checks isolated launch, compositor correlation, scroll geometry attribution, and persistence after inactive transcript release.
 - NativeProviderWorkloadBenchmarkTests.swift checks fixture ownership and records opt-in resource and cancellation distributions across six native workloads.
 - ProviderWorkloadFixture.swift drives synthetic Codex children through the production adapter and reads resource counters for the owned children.
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.

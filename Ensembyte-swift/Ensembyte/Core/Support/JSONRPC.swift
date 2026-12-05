@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses JSONValue and the bounded StdioProcess transport.
- * [OUTPUT]: Exchanges versioned RPC requests, deadlines, and terminal errors.
+ * [OUTPUT]: Exchanges RPC requests with deadlines, optional cancellation notifications, and terminal errors.
  * [POS]: Owns pending request lifetimes for providers that speak JSON-RPC.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -54,6 +54,7 @@ final class JSONRPCConnection {
     private(set) var isClosed = false
     private let process: StdioProcess
     private let sendsVersion: Bool
+    private let sendsCancellation: Bool
     private var nextID = 1
     private struct Pending {
         let continuation: CheckedContinuation<JSONValue, Error>
@@ -63,9 +64,10 @@ final class JSONRPCConnection {
     private var pending: [RPCID: Pending] = [:]
     private var readTask: Task<Void, Never>?
 
-    init(process: StdioProcess, sendsVersion: Bool) {
+    init(process: StdioProcess, sendsVersion: Bool, sendsCancellation: Bool = false) {
         self.process = process
         self.sendsVersion = sendsVersion
+        self.sendsCancellation = sendsCancellation
     }
 
     func start() throws {
@@ -93,7 +95,7 @@ final class JSONRPCConnection {
                     Task { [weak self] in
                         do {
                             try await Task.sleep(for: duration)
-                            self?.complete(id, with: .failure(RPCError(code: -32001, message: "The agent request timed out.")))
+                            self?.cancel(id, error: RPCError(code: -32001, message: "The agent request timed out."))
                         } catch is CancellationError {
                         } catch {
                             self?.complete(id, with: .failure(error))
@@ -105,9 +107,15 @@ final class JSONRPCConnection {
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.complete(id, with: .failure(CancellationError()))
+                self?.cancel(id, error: CancellationError())
             }
         }
+    }
+
+    private func cancel(_ id: RPCID, error: Error) {
+        guard pending[id] != nil else { return }
+        if sendsCancellation { notify("$/cancelRequest", ["id": id.json]) }
+        complete(id, with: .failure(error))
     }
 
     private func complete(_ id: RPCID, with result: Result<JSONValue, Error>) {

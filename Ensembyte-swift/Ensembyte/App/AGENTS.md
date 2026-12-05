@@ -3,7 +3,7 @@
 
 - AppCommands.swift connects native menu commands to the active workspace and opens Mission Control through its configurable shortcut.
 - AppDelegate.swift routes macOS lifecycle events and starts isolated Debug fixtures before interactive services.
-- AppModel.swift owns the project library, scopes local transcript search, and reconciles Hydra journals before startup maintenance.
+- AppModel.swift owns the project library and local search scope, releases transcript blocks with idle runtimes, and reconciles startup journals.
 - AppModel+Hydra.swift prepares head worktrees, records landing intent, and protects recovery-owned copies.
 - AppModel+HydraMerge.swift gates candidate publication and checks interrupted requests through the forge.
 - AppModel+HydraPairs.swift applies configured provider pairs to chat model selection.
@@ -15,7 +15,7 @@
 - GitHubConnection.swift coordinates GitHub credentials and connection state.
 - HydraCookbook+Resolve.swift resolves recipes against installed providers and model catalogs.
 - HydraProcessRestartFixture.swift writes synthetic checkpoints and reconciles them in fresh Debug children on a marked temporary profile and timestamps the recovery receipt.
-- InteractivePerformanceFixture.swift correlates own-window compositor frames with input, scroll geometry, and stream-timer events in a synthetic Debug profile.
+- InteractivePerformanceFixture.swift correlates compositor frames with synthetic input and measures stream timers and timeline operations during scroll.
 - LegacyMigration.swift copies settings and history from the earlier app name once.
 - PersistenceRestartBenchmark.swift measures a fresh Debug child reopening a marked synthetic library and transcript.
 - Storage+Attachments.swift adds imported attachments to the SwiftUI composer binding.
@@ -31,5 +31,6 @@
 - Views/Palette/CommandPalette.swift routes commands and switches to explicit conversation search.
 - Views/Palette/ConversationSearchView.swift filters and pages redacted conversation and artifact excerpts, rechecks library scope, and controls the rebuildable search cache.
 - Window/ coordinates native windows and window-owned state.
+- Views/Chat/TimelineBlockPositions.swift resolves scroll anchors against the displayed block snapshot and preserves repeated-ID ordering.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

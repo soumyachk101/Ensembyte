@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses runtime transcript entries, window and scroll state, and Debug benchmark hooks.
- * [OUTPUT]: Renders the active transcript and reports observed scroll geometry to the fixture.
+ * [OUTPUT]: Renders the active transcript and reports scroll geometry and operation timing to the Debug fixture.
  * [POS]: Owns timeline grouping, row mounting, and viewport behavior.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -111,7 +111,24 @@ struct ThreadTimeline: View, Equatable {
     /// setting elsewhere), and partitioning every entry into blocks again each time is work
     /// the stack throws straight away. It lives in an object, so reusing a build is not a
     /// state write.
-    private var blockCache: TimelineBlockCache { TimelineBlockCache.cache(for: runtime.threadID) }
+    private var blockCache: TimelineBlockCache {
+        guard model.existingRuntime(for: runtime.threadID) === runtime else { return TimelineBlockCache() }
+        return TimelineBlockCache.cache(for: runtime.threadID)
+    }
+
+    private func groupedTimeline(_ entries: [TimelineEntry], pills: HeadPills) -> [DisplayBlock] {
+        #if DEBUG
+        let fixture = InteractivePerformanceFixture.active
+        let started = fixture?.beginTimelineOperation(thread: runtime.threadID)
+        defer { fixture?.finishTimelineOperation(.grouping, started: started) }
+        #endif
+        return blockCache.blocks(
+            for: entries,
+            showReasoning: model.settings.showReasoning, isRunning: runtime.isRunning,
+            hydraMergeID: runtime.isHydraMerging ? (runtime.hydraMergeNoteID ?? "hydra-merging") : nil,
+            pills: pills, version: runtime.timelineEntriesVersion
+        )
+    }
 
     var body: some View {
         let entries = runtime.entries
@@ -136,12 +153,8 @@ struct ThreadTimeline: View, Equatable {
         // so the row comes and goes with the list.
         let waiting: [DisplayBlock] = !runtime.isRunning && !runtime.isHydraMerging && !runtime.backgroundTasks.isEmpty
             ? [.backgroundTasks(runtime.backgroundTasks)] : []
-        let blocks = blockCache.blocks(
-            for: entries,
-            showReasoning: model.settings.showReasoning, isRunning: runtime.isRunning,
-            hydraMergeID: runtime.isHydraMerging ? (runtime.hydraMergeNoteID ?? "hydra-merging") : nil,
-            pills: pills
-        ) + waiting
+        let groupedBlocks = groupedTimeline(entries, pills: pills)
+        let blocks = waiting.isEmpty ? groupedBlocks : groupedBlocks + waiting
         // Every head the chat ever sent out, not only those still in the panel: a head that
         // finished and left for the sidebar is still named in the prose above, and keeps its
         // glyph and colour there rather than falling back to plain text as it clears. With
@@ -242,13 +255,13 @@ struct ThreadTimeline: View, Equatable {
         // The window is anchored on identity rather than a fixed suffix, so a block
         // appended at the end never pushes one out the front in the same pass. Older
         // history still loads on demand; only this start moves.
-        let startIndex = windowStartIndex(in: blocks)
+        let positions = measurements.noteArrivals(blocks.map(\.id), questions: runtime.questions.map(\.id))
+        let startIndex = windowStartIndex(in: blocks, positions: positions)
         let hidden = startIndex
-        let range = mountedWindow?.range(in: blocks, start: startIndex) ?? startIndex..<blocks.count
+        let range = mountedWindow?.range(in: positions, start: startIndex) ?? startIndex..<blocks.count
         let visible = Array(blocks[range])
         let topSpace = measurements.height(of: blocks[startIndex..<range.lowerBound])
         let bottomSpace = measurements.height(of: blocks[range.upperBound..<blocks.count])
-        measurements.noteArrivals(blocks.map(\.id), questions: runtime.questions.map(\.id))
         // The turns a row may offer to revert. Read here, once, so a turn record changing
         // (checkpoints, diffs, anchors) re-runs this body alone; rows get a plain flag that
         // only changes when their own answer does.
@@ -262,7 +275,8 @@ struct ThreadTimeline: View, Equatable {
         // space, so the conversation stays centered exactly like the composer.
         // Ticks centre in the full column height, so the queue tab opening never moves them.
         return ZStack(alignment: .leading) {
-            timelineScroll(blocks: blocks, visible: visible, hidden: hidden, topSpace: topSpace, bottomSpace: bottomSpace, rewindable: rewindable)
+            timelineScroll(blocks: blocks, positions: positions, visible: visible, hidden: hidden,
+                           topSpace: topSpace, bottomSpace: bottomSpace, rewindable: rewindable)
             // The rail fades with the slide of the panel that takes its edge.
             ZStack {
                 if showsMinimap, blocks.count(where: \.hasUserMessage) > 1 {
@@ -373,9 +387,14 @@ struct ThreadTimeline: View, Equatable {
     /// Brings more older blocks into the window: one page, or up to `count`. The bottom
     /// stays held while they land above the viewport, so what the reader is looking at
     /// does not move.
-    private func loadEarlier(in blocks: [DisplayBlock], to count: Int? = nil) {
+    private func loadEarlier(in blocks: [DisplayBlock], positions: TimelineBlockPositions, to count: Int? = nil) {
+        #if DEBUG
+        let fixture = InteractivePerformanceFixture.active
+        let started = fixture?.beginTimelineOperation(thread: runtime.threadID)
+        defer { fixture?.finishTimelineOperation(.loadEarlier, started: started) }
+        #endif
         guard !historyLoadPending else { return }
-        let start = windowStartIndex(in: blocks)
+        let start = windowStartIndex(in: blocks, positions: positions)
         // `count` is how many of the newest blocks to keep; with no count, one more page
         // of older ones. The start only ever moves back, never forward: an append is not
         // a reason to hide a row that was visible a frame ago.
@@ -412,9 +431,14 @@ struct ThreadTimeline: View, Equatable {
     /// The index of the first block the lazy window keeps. Anchored on identity, a block
     /// appended at the end leaves it where it was. A start whose block has left the
     /// conversation falls back to the newest `firstPaint` blocks.
-    private func windowStartIndex(in blocks: [DisplayBlock]) -> Int {
-        if let windowStartID, let index = blocks.firstIndex(where: { $0.id == windowStartID }) {
-            return index
+    private func windowStartIndex(in blocks: [DisplayBlock], positions: TimelineBlockPositions? = nil) -> Int {
+        if let windowStartID {
+            let index = if let positions {
+                positions.firstIndex(of: windowStartID)
+            } else {
+                blocks.firstIndex(where: { $0.id == windowStartID })
+            }
+            if let index { return index }
         }
         return max(0, blocks.count - TimelineWindow.firstPaint)
     }
@@ -488,7 +512,9 @@ struct ThreadTimeline: View, Equatable {
     }
 
     @ViewBuilder
-    private func timelineContent(blocks: [DisplayBlock], visible: [DisplayBlock], hidden: Int, topSpace: CGFloat, bottomSpace: CGFloat, rewindable: Set<UUID>) -> some View {
+    private func timelineContent(blocks: [DisplayBlock], positions: TimelineBlockPositions,
+                                 visible: [DisplayBlock], hidden: Int, topSpace: CGFloat, bottomSpace: CGFloat,
+                                 rewindable: Set<UUID>) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Spacer(minLength: 0)
             if let continuation = runtime.continuation {
@@ -499,7 +525,7 @@ struct ThreadTimeline: View, Equatable {
             }
             if hidden > 0 {
                 Button {
-                    loadEarlier(in: blocks)
+                    loadEarlier(in: blocks, positions: positions)
                 } label: {
                     Label("Show \(hidden) earlier messages", systemImage: "chevron.up")
                         .font(.chat(.callout))
@@ -513,7 +539,7 @@ struct ThreadTimeline: View, Equatable {
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.top, TimelineMetrics.rowSpacing)
                 .onScrollVisibilityChange(threshold: 0.1) { isVisible in
-                    if isVisible { loadEarlier(in: blocks) }
+                    if isVisible { loadEarlier(in: blocks, positions: positions) }
                 }
             }
             VStack(alignment: .leading, spacing: TimelineMetrics.rowSpacing) {
@@ -553,7 +579,9 @@ struct ThreadTimeline: View, Equatable {
         }
     }
 
-    private func timelineScroll(blocks: [DisplayBlock], visible: [DisplayBlock], hidden: Int, topSpace: CGFloat, bottomSpace: CGFloat, rewindable: Set<UUID>) -> some View {
+    private func timelineScroll(blocks: [DisplayBlock], positions: TimelineBlockPositions,
+                                visible: [DisplayBlock], hidden: Int, topSpace: CGFloat, bottomSpace: CGFloat,
+                                rewindable: Set<UUID>) -> some View {
         // What the timeline tracks for changes at the end of the conversation:
         // questions, new blocks appended to the thread, or new entries within the current turn.
         let lastEntryMarker: String = {
@@ -581,7 +609,8 @@ struct ThreadTimeline: View, Equatable {
         revealBox.action = revealEnd
         revealBox.follow = followEnd
         let scroll = ScrollView {
-            timelineContent(blocks: blocks, visible: visible, hidden: hidden, topSpace: topSpace, bottomSpace: bottomSpace, rewindable: rewindable)
+            timelineContent(blocks: blocks, positions: positions, visible: visible,
+                            hidden: hidden, topSpace: topSpace, bottomSpace: bottomSpace, rewindable: rewindable)
         }
         .id(runtime.threadID)
         // Torn down mid-scroll (a thread switch, a panel closed): the freeze lifts with it,
@@ -601,7 +630,8 @@ struct ThreadTimeline: View, Equatable {
         .defaultScrollAnchor(.bottom, for: .alignment)
         .defaultScrollAnchor(anchorsBottomOnGrowth ? .bottom : .top, for: .sizeChanges)
 
-        let timeline = applyScrollModifiers(scroll, blocks: blocks, visible: visible, lastEntryMarker: lastEntryMarker)
+        let timeline = applyScrollModifiers(scroll, blocks: blocks, positions: positions,
+                                            visible: visible, lastEntryMarker: lastEntryMarker)
         #if DEBUG
         return timeline.overlay(alignment: .topLeading) {
             if InteractivePerformanceFixture.active != nil, benchmarkColumnIsShown {
@@ -618,7 +648,8 @@ struct ThreadTimeline: View, Equatable {
         #endif
     }
 
-    private func applyScrollModifiers(_ content: some View, blocks: [DisplayBlock], visible: [DisplayBlock], lastEntryMarker: String) -> some View {
+    private func applyScrollModifiers(_ content: some View, blocks: [DisplayBlock], positions: TimelineBlockPositions,
+                                      visible: [DisplayBlock], lastEntryMarker: String) -> some View {
         let withScrollEvents = content
         // One value per frame, and only when it moved: `onGeometryChange` fires solely
         // on change, and the settle below runs once when the resize ends. The height is
@@ -725,7 +756,7 @@ struct ThreadTimeline: View, Equatable {
                 tracking.noteUserNavigation()
             }
             guard tracking.placementToken == nil else { return }
-            updateMountedWindow(in: blocks, offset: new.offset, height: new.containerHeight)
+            updateMountedWindow(in: blocks, positions: positions, offset: new.offset, height: new.containerHeight)
             let atRest = !tracking.isUserScrolling && !tracking.isCoasting
             if atRest, !scrolled {
                 // The content changed shape under a resting reader and an anchor moved the
@@ -800,10 +831,12 @@ struct ThreadTimeline: View, Equatable {
             }
         }
 
-        return applyStateChangeListeners(withScrollEvents, blocks: blocks, visible: visible, lastEntryMarker: lastEntryMarker)
+        return applyStateChangeListeners(withScrollEvents, blocks: blocks, positions: positions,
+                                         visible: visible, lastEntryMarker: lastEntryMarker)
     }
 
-    private func applyStateChangeListeners(_ content: some View, blocks: [DisplayBlock], visible: [DisplayBlock], lastEntryMarker: String) -> some View {
+    private func applyStateChangeListeners(_ content: some View, blocks: [DisplayBlock], positions: TimelineBlockPositions,
+                                           visible: [DisplayBlock], lastEntryMarker: String) -> some View {
         content
             .task(id: ObjectIdentifier(scrollState)) {
             // Restart after ChatView replaces its scroll state on a thread switch.
@@ -821,7 +854,7 @@ struct ThreadTimeline: View, Equatable {
             guard !Task.isCancelled else { return }
             // The window lands above the viewport over the next frames: still arriving.
             tracking.holdEnd(for: 1.0)
-            loadEarlier(in: blocks, to: TimelineWindow.initial)
+            loadEarlier(in: blocks, positions: positions, to: TimelineWindow.initial)
             // A thread that opened on nothing (its first rows never laid out where the
             // bottom anchor put the viewport) is caught a beat from now.
             tracking.armBlankWatch()
@@ -831,7 +864,7 @@ struct ThreadTimeline: View, Equatable {
             // the reader's first scrolled frame.
             try? await Task.sleep(for: .seconds(1.6))
             guard !Task.isCancelled, !tracking.isUserScrolling else { return }
-            updateMountedWindow(in: blocks, offset: tracking.offset, height: viewportHeight)
+            updateMountedWindow(in: blocks, positions: positions, offset: tracking.offset, height: viewportHeight)
         }
         .onChange(of: tracking.checkRequest) {
             // A coast whose end phase was never delivered is cleared by the phase watch,
@@ -1079,11 +1112,17 @@ struct ThreadTimeline: View, Equatable {
     /// behind a spacer keeps the frame it last laid out at, and loading history above
     /// makes that stale. A block that has never been measured has no height to stand in
     /// for, so it is built once it comes near, and nothing past it is placed until it has.
-    private func updateMountedWindow(in blocks: [DisplayBlock], offset: CGFloat, height: CGFloat) {
+    private func updateMountedWindow(in blocks: [DisplayBlock], positions: TimelineBlockPositions,
+                                     offset: CGFloat, height: CGFloat) {
+        #if DEBUG
+        let fixture = InteractivePerformanceFixture.active
+        let started = fixture?.beginTimelineOperation(thread: runtime.threadID)
+        defer { fixture?.finishTimelineOperation(.mountWindow, started: started) }
+        #endif
         guard height > 0, !blocks.isEmpty else { return }
-        let start = windowStartIndex(in: blocks)
+        let start = windowStartIndex(in: blocks, positions: positions)
         guard start < blocks.count else { return }
-        let current = mountedWindow?.range(in: blocks, start: start) ?? start..<blocks.count
+        let current = mountedWindow?.range(in: positions, start: start) ?? start..<blocks.count
         guard current.lowerBound < blocks.count,
               let anchorFrame = measurements.frames[blocks[current.lowerBound].id] else { return }
         let spacing = TimelineMetrics.rowSpacing
@@ -2329,31 +2368,32 @@ final class TimelineBlockCache {
         return created
     }
 
-    private struct Key: Equatable {
-        var entries: [ObjectIdentifier]
-        /// The fold: a turn's block folds the moment its end marker lands. The marker is an
-        /// entry of its own, so the identities say so already; the count says so again for
-        /// the price of one integer, should a marker ever be written into a row in place.
-        var turnEnds: Int
+    @MainActor static func discard(for threadID: UUID) {
+        shared.removeValue(forKey: threadID)
+        order.removeAll { $0 == threadID }
+    }
+
+    private struct DisplayOptions: Equatable {
         var isRunning: Bool
-        /// The merge's row comes and goes on this alone; no entry changes for it.
         var hydraMergeID: String?
-        /// The heads' row likewise: it comes and goes as heads start and finish.
         var pills: HeadPills
         var showReasoning: Bool
+    }
+
+    private struct Key: Equatable {
+        var entries: [ObjectIdentifier]
+        var options: DisplayOptions
 
         /// Whether this key is `old` with entries appended and nothing else changed.
         func extends(_ old: Key) -> Bool {
             entries.count > old.entries.count
-                && isRunning == old.isRunning
-                && hydraMergeID == old.hydraMergeID
-                && pills == old.pills
-                && showReasoning == old.showReasoning
+                && options == old.options
                 && entries.starts(with: old.entries)
         }
     }
 
     private var key: Key?
+    private var version: TimelineEntriesVersion?
     private var built = DisplayBlock.Built(blocks: [], stableCount: 0, lastRunStart: 0)
     private var meta = TimelineMeta()
     /// The mention list, once per roster of heads: heads come and go far more rarely
@@ -2365,24 +2405,21 @@ final class TimelineBlockCache {
     private var tailBuilds = 0
     #endif
 
-    func blocks(for entries: [TimelineEntry], showReasoning: Bool, isRunning: Bool, hydraMergeID: String?, pills: HeadPills = HeadPills()) -> [DisplayBlock] {
-        var identities: [ObjectIdentifier] = []
-        identities.reserveCapacity(entries.count)
-        var turnEnds = 0
-        for entry in entries {
-            identities.append(ObjectIdentifier(entry))
-            if entry.kind == .turnEnd { turnEnds += 1 }
-        }
-        let wanted = Key(
-            entries: identities,
-            turnEnds: turnEnds,
+    func blocks(for entries: [TimelineEntry], showReasoning: Bool, isRunning: Bool, hydraMergeID: String?,
+                pills: HeadPills = HeadPills(), version: TimelineEntriesVersion? = nil) -> [DisplayBlock] {
+        let options = DisplayOptions(
             isRunning: isRunning,
             hydraMergeID: hydraMergeID,
             pills: pills,
             showReasoning: showReasoning
         )
-        if wanted == key { return built.blocks }
-        if let key, wanted.extends(key),
+        if let version, version == self.version, options == key?.options { return built.blocks }
+        let sameSummarySource = version?.runtimeID == self.version?.runtimeID
+            && version?.summaryRevision == self.version?.summaryRevision
+        let wanted = Key(entries: entries.map(ObjectIdentifier.init), options: options)
+        self.version = version
+        if sameSummarySource, wanted == key { return built.blocks }
+        if sameSummarySource, let key, wanted.extends(key),
            let tail = buildTail(entries, appendedFrom: key.entries.count, showReasoning: showReasoning, isRunning: isRunning, hydraMergeID: hydraMergeID, pills: pills) {
             built = tail
         } else {
@@ -2834,8 +2871,11 @@ private struct MountedWindow: Equatable {
     }
 
     /// The window over `blocks`, never before `start`. Nil when its first block has left.
-    func range(in blocks: [DisplayBlock], start: Int) -> Range<Int>? {
-        range(ids: blocks.lazy.map(\.id), start: start)
+    func range(in positions: TimelineBlockPositions, start: Int) -> Range<Int>? {
+        guard let found = positions.firstIndex(of: lowerID) else { return nil }
+        let lower = min(positions.ids.count, max(start, found))
+        let upper = upperID.flatMap { positions.firstIndex(of: $0, atOrAfter: lower).map { $0 + 1 } } ?? positions.ids.count
+        return lower..<max(lower, upper)
     }
 
     func range<Ids: RandomAccessCollection>(ids: Ids, start: Int) -> Range<Int>? where Ids.Element == String, Ids.Index == Int {
@@ -2855,21 +2895,25 @@ private final class TimelineMeasurements {
     func viewportFrame(_ id: String, offset: CGFloat) -> CGRect? {
         frames[id]?.offsetBy(dx: 0, dy: Chrome.contentTopInset - offset)
     }
-    var blockIDs: [String] = []
+    var blockIDs: [String] { blockPositions.ids }
+    private var blockPositions = TimelineBlockPositions([])
     var liveIDs: Set<String> = []
     var liveQuestions: Set<String> = []
     var materializedIDs: Set<String> = []
     private var knownIDs: Set<String>?
     private var knownQuestions: Set<String>?
 
-    func noteArrivals(_ ids: [String], questions: [String]) {
-        blockIDs = ids
-        let current = Set(ids)
-        if let knownIDs { liveIDs.formUnion(current.subtracting(knownIDs)) }
-        knownIDs = current
+    func noteArrivals(_ ids: [String], questions: [String]) -> TimelineBlockPositions {
+        if knownIDs == nil || ids != blockPositions.ids {
+            blockPositions = TimelineBlockPositions(ids)
+            let current = blockPositions.uniqueIDs
+            if let knownIDs { liveIDs.formUnion(current.subtracting(knownIDs)) }
+            knownIDs = current
+        }
         let questionIDs = Set(questions)
         if let knownQuestions { liveQuestions.formUnion(questionIDs.subtracting(knownQuestions)) }
         knownQuestions = questionIDs
+        return blockPositions
     }
 
     func invalidate(width: CGFloat) {

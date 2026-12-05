@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses a marked Debug profile, the production window and timeline, and ScreenCaptureKit.
- * [OUTPUT]: Emits a JSON receipt for startup, observed thread switches, scroll geometry, and stream timer activity.
+ * [OUTPUT]: Emits startup, displayed input, stream timing, timeline operations, and transcript retention.
  * [POS]: Drives only synthetic transcripts and local startup services in a disposable child process.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -30,10 +30,22 @@ final class InteractivePerformanceFixture {
         let visibleFrames: Int
         let idleCPUPercent: Double
         let idleResidentBytes: UInt64
+        let transcriptMemoryRetention: TranscriptMemoryRetention?
         let samples: [DisplayedBenchmarkCorrelation.Sample]
         let scrollFrameIntervals: [TimeInterval]
         let streamDeltasDuringScroll: [Int]
         let scrollStreamActivity: ScrollStreamActivity
+        let scrollTimelineOperations: [String: OperationSamples]
+        let scrollCapture: ScrollCapture?
+    }
+
+    struct TranscriptMemoryRetention: Codable {
+        let selectedMessages: Int
+        let inactiveMessagesBeforeRelease: Int
+        let didReleaseInactiveRuntime: Bool
+        let inactiveRuntimeStillAlive: Bool?
+        let residentBytesBeforeRelease: UInt64
+        let residentBytesAfterRelease: UInt64?
     }
 
     struct ScrollStreamActivity: Codable {
@@ -41,6 +53,57 @@ final class InteractivePerformanceFixture {
         fileprivate(set) var timerWakesWhileScrolling = 0
         fileprivate(set) var timerWakesBeforeCurrentDeadline = 0
         fileprivate(set) var rowsDrained = 0
+    }
+
+    enum TimelineOperation: String, CaseIterable {
+        case grouping, mountWindow, loadEarlier
+    }
+
+    struct OperationSamples: Codable {
+        fileprivate(set) var seconds: [TimeInterval] = []
+        fileprivate(set) var dropped = 0
+    }
+
+    nonisolated struct ScrollCapture: Codable {
+        let workloadSeconds: TimeInterval
+        let recordedVisibleCompleteFrames: Int
+        let intervalsSeconds: [TimeInterval]
+        let dropped: Int
+    }
+
+    nonisolated struct ScrollFrameProbe {
+        let startedAt: TimeInterval
+        let sampleLimit: Int
+        private var endedAt: TimeInterval?
+        private var timestamps: Set<TimeInterval> = []
+        private var dropped = 0
+
+        init(startedAt: TimeInterval, sampleLimit: Int = 512) {
+            self.startedAt = startedAt
+            self.sampleLimit = sampleLimit
+        }
+
+        mutating func stop(at time: TimeInterval) {
+            endedAt = time
+        }
+
+        mutating func record(_ time: TimeInterval) {
+            guard time.isFinite, time >= startedAt, time <= (endedAt ?? .infinity),
+                  !timestamps.contains(time) else { return }
+            if timestamps.count < sampleLimit {
+                timestamps.insert(time)
+            } else {
+                dropped += 1
+            }
+        }
+
+        var receipt: ScrollCapture? {
+            guard let endedAt, endedAt > startedAt else { return nil }
+            let times = timestamps.filter { $0 <= endedAt }.sorted()
+            let intervals = zip(times.dropFirst(), times).map { $0 - $1 }
+            return ScrollCapture(workloadSeconds: endedAt - startedAt,
+                                 recordedVisibleCompleteFrames: times.count, intervalsSeconds: intervals, dropped: dropped)
+        }
     }
 
     private enum Failure: Error {
@@ -92,6 +155,10 @@ final class InteractivePerformanceFixture {
     private var visibleFrames = 0
     private var samplingScrollStreamActivity = false
     private var scrollStreamActivity = ScrollStreamActivity()
+    private var scrollFrameProbe: ScrollFrameProbe?
+    private var scrollTimelineOperations = Dictionary(uniqueKeysWithValues:
+        TimelineOperation.allCases.map { ($0.rawValue, OperationSamples()) }
+    )
 
     private init(profile: InteractiveBenchmarkProfile, model: AppModel, window: NSWindow) {
         self.profile = profile
@@ -241,9 +308,11 @@ final class InteractivePerformanceFixture {
 
         guard localServiceReady else { throw Failure.localService }
         guard model.isLibraryLoaded, let selected = model.selectedThreadID else { throw Failure.invalidFixture }
-        let runtime = model.runtime(for: selected)
-        await runtime.ensureLoaded()
-        guard runtime.entries.count == profile.request.messageCount else { throw Failure.transcriptNotReady }
+        do {
+            let runtime = model.runtime(for: selected)
+            await runtime.ensureLoaded()
+            guard runtime.entries.count == profile.request.messageCount else { throw Failure.transcriptNotReady }
+        }
         let readyUptime = ProcessInfo.processInfo.systemUptime
         let readyAt = Self.now
         mark("Benchmark Ready", token: 0, at: readyAt)
@@ -266,14 +335,41 @@ final class InteractivePerformanceFixture {
         let samples = correlation.finished(reason: missingReason)
         let scrollFrames = samples.filter { $0.kind == .scroll }.compactMap(\.presentedAt).sorted()
         let intervals = zip(scrollFrames.dropFirst(), scrollFrames).map { later, earlier in later - earlier }
+        let retention = try await Self.measureTranscriptMemoryRetention(model: model)
         return Receipt(request: profile.request, processID: getpid(), windowNumber: correlation.window, readyAt: readyAt,
                        captureRequestedAt: captureRequestedAt, captureStartedAt: captureStartedAt,
                        captureFailure: captureFailure, deliveredFrames: counters?.delivered ?? 0,
                        completeFrames: counters?.complete ?? 0, timestampedFrames: counters?.timestamped ?? 0,
                        visibleFrames: visibleFrames, idleCPUPercent: idle.idleCPUPercent,
-                       idleResidentBytes: idle.idleResidentBytes, samples: samples,
+                       idleResidentBytes: idle.idleResidentBytes, transcriptMemoryRetention: retention, samples: samples,
                        scrollFrameIntervals: intervals, streamDeltasDuringScroll: streamDeltas,
-                       scrollStreamActivity: scrollStreamActivity)
+                       scrollStreamActivity: scrollStreamActivity, scrollTimelineOperations: scrollTimelineOperations,
+                       scrollCapture: scrollFrameProbe?.receipt)
+    }
+
+    static func measureTranscriptMemoryRetention(
+        model: AppModel, settle: Duration = .seconds(2)
+    ) async throws -> TranscriptMemoryRetention {
+        guard let selected = model.selectedThreadID,
+              let inactive = model.sidebarThreads.first(where: { $0.id != selected })?.id else {
+            throw Failure.invalidFixture
+        }
+        let selectedMessages = model.existingRuntime(for: selected)?.entries.count ?? 0
+        weak var inactiveRuntime = model.existingRuntime(for: inactive)
+        let inactiveMessages = inactiveRuntime?.entries.count ?? 0
+        let residentBytesBeforeRelease = try AppDelegate.benchmarkResidentBytes()
+        let released = inactiveMessages > 0 && model.releaseIdleRuntime(inactive)
+        var residentBytesAfterRelease: UInt64?
+        if released {
+            try await Task.sleep(for: settle)
+            residentBytesAfterRelease = try AppDelegate.benchmarkResidentBytes()
+        }
+        return TranscriptMemoryRetention(selectedMessages: selectedMessages,
+                                         inactiveMessagesBeforeRelease: inactiveMessages,
+                                         didReleaseInactiveRuntime: released,
+                                         inactiveRuntimeStillAlive: released ? inactiveRuntime != nil : nil,
+                                         residentBytesBeforeRelease: residentBytesBeforeRelease,
+                                         residentBytesAfterRelease: residentBytesAfterRelease)
     }
 
     private func measureSwitch() async throws {
@@ -314,11 +410,16 @@ final class InteractivePerformanceFixture {
         try await load?.start()
         let before = load?.deltas ?? []
         samplingScrollStreamActivity = true
-        defer { samplingScrollStreamActivity = false }
+        scrollFrameProbe = ScrollFrameProbe(startedAt: Self.now)
+        defer {
+            if samplingScrollStreamActivity { scrollFrameProbe?.stop(at: Self.now) }
+            samplingScrollStreamActivity = false
+        }
         for _ in 0..<60 {
             measureScroll()
             try await Task.sleep(for: .milliseconds(16))
         }
+        scrollFrameProbe?.stop(at: Self.now)
         samplingScrollStreamActivity = false
         let after = load?.deltas ?? []
         let measured = zip(after, before).map { $0.0 - $0.1 }
@@ -386,6 +487,22 @@ final class InteractivePerformanceFixture {
     func streamDrained(thread: UUID, rows: Int) {
         guard samplingScrollStreamActivity, model.selectedThreadID == thread else { return }
         scrollStreamActivity.rowsDrained += rows
+    }
+
+    func beginTimelineOperation(thread: UUID) -> TimeInterval? {
+        guard samplingScrollStreamActivity, model.selectedThreadID == thread else { return nil }
+        return Self.now
+    }
+
+    func finishTimelineOperation(_ operation: TimelineOperation, started: TimeInterval?) {
+        guard let started else { return }
+        let elapsed = Self.now - started
+        let key = operation.rawValue
+        if scrollTimelineOperations[key, default: OperationSamples()].seconds.count < 512 {
+            scrollTimelineOperations[key, default: OperationSamples()].seconds.append(elapsed)
+        } else {
+            scrollTimelineOperations[key, default: OperationSamples()].dropped += 1
+        }
     }
 
     private func markTimelineCandidate(_ thread: UUID) {
@@ -461,6 +578,7 @@ final class InteractivePerformanceFixture {
     private func accept(_ frame: BenchmarkCaptureOutput.Frame) {
         guard window.screen != nil, window.isVisible, window.occlusionState.contains(.visible) else { return }
         visibleFrames += 1
+        scrollFrameProbe?.record(frame.time)
         if let token = firstFrame,
            correlation.observe(window: correlation.window, token: token, at: frame.time) {
             firstFrame = nil

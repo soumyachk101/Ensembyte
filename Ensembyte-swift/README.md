@@ -34,6 +34,14 @@ Open the command palette and select **Search Content** to search saved conversat
 
 Search uses a private, rebuildable SQLite cache. It indexes completed assistant prose and eligible user messages after credential redaction. It checks live workspace membership and artifact revisions before opening results. Known credential patterns, hidden files, and sensitive artifact paths are excluded. Search applies limits to large transcripts, artifacts, and result pages. The **Search Index** menu can delete or rebuild the cache while preserving the source files and transcripts.
 
+## Local language servers
+
+In the IDE, choose **Configure Language Server**. Select a trusted local executable, review its exact arguments, and save approval for the current project and workspace. Choose **Start** each time you want to use it. Ensembyte leaves installation and updates to you and stops the session when you close the IDE or switch workspaces. Stop or revoke the executable from the same pane.
+
+The client uses stdio LSP with UTF-16 positions. Known file extensions map to their LSP language identifiers, including Swift, TypeScript, JavaScript, Python, and JSON. The capabilities advertised by your selected server determine which editor actions appear. Built-in syntax highlighting and line navigation remain available without a server.
+
+The editor accepts diagnostics with a matching document version. Definitions open only authorized workspace files. Completion shows a preview before inserting a single supported edit into the current buffer through normal undo. Additional or workspace edits remain preview-only. Snippets and server-initiated workspace changes are unsupported. The approved executable runs with your macOS user privileges and a restricted environment. Ensembyte limits protocol traffic, document size, and request duration.
+
 ## Installation
 
 The Apple silicon (`arm64`) `.dmg` is available from the releases page. Check the release notes for its signing status.
@@ -204,6 +212,7 @@ metric with median and nearest-rank p95. Set the test result beside its
 | Host startup and idle CPU/RSS | Each fresh Debug app-host process reports time to AppKit's launch callback. After 250 ms of settling it measures CPU over one second and samples current resident memory. The host skips the interactive window, provider services and library bootstrap. The filesystem cache can stay warm across child processes. |
 | Thread selection | Measures selecting a thread and awaiting its production runtime for 1,000 and 10,000 saved rows. Reports a runtime reload and a resident-runtime switch separately. The reload uses a self-contained history and a warm filesystem. The measurement stops before the chat view paints. |
 | Transcript grouping and rasterization | Builds production timeline blocks for 1,000 and 10,000 in-memory messages, then rasterizes the last six production assistant rows to an opaque 800 × 600 bitmap using their SwiftUI Markdown path. The timed interval includes grouping and bitmap generation. Blank-frame assertions and PNG encoding run outside it. |
+| Warm timeline grouping | Compares an identity scan with reusing the list's exact runtime version. Each of 20 paired samples averages 200 lookups against the same 1,000- or 10,000-row history. The version path's p95 must stay under 25% of the scan path's p95. The measurement ends before layout. |
 | Stream and layout | Times native buffer append/drain, incremental Markdown parsing and SwiftUI offscreen fitting size in the app host. Measures how long a main queue block waits during that combined workload. Interactive frame rate requires a displayed-window profile. |
 | Provider cancellation | Measures the production subprocess stop and wait after a synthetic child acknowledges readiness. The fixture uses no provider account. |
 | Transcript load and salvage | Times warmed reads and partial recovery of disposable 1,000- and 10,000-message histories through the production turn reader. |
@@ -258,6 +267,11 @@ receives keyboard thread switches and scroll events. A timeline marker
 correlates each observed frame with the input that produced it. The
 receipts preserve missing-frame reasons and observed update intervals.
 After capture stops, a one-second sample records app-process CPU and RSS.
+The receipt also samples whole-process RSS immediately before releasing a
+hydrated inactive transcript and two seconds after a successful release.
+It records whether another owner still retains that runtime. Compare the paired
+samples and release counts together. Allocator retention and other app objects
+also affect process RSS.
 The fixture substitutes one local provider handshake for account-backed
 startup services. Its startup and idle timings describe that boundary.
 
@@ -283,6 +297,21 @@ This measures the selected timeline under stream load. The benchmark records
 stable offset displacement and scroll inputs whose pending geometry callbacks
 coincide with layout changes. It counts stream timer wakes that arrive before
 the interval currently allowed during scrolling.
+
+The same report also records intervals between visible, complete window capture
+frames during the scroll workload. These samples use compositor timestamps and
+a capture interval of 1/60 second. Match coverage is reported separately for
+the wheel-input markers. Main-actor operation samples time grouping, viewport
+mounting, and loading earlier rows. Each report includes sample counts and
+the number of observations dropped at the recording limit.
+
+On the Apple M5 benchmark host, indexing the displayed anchors reduced
+viewport-mounting p95 from 4.074 ms to 0.035 ms with 10,000 messages and
+eight mock streams in paired one-launch profiles. The five-launch qualification
+then measured 0.041 ms for that operation. In the same workload the visible
+complete capture-frame interval p95 was 33.45 ms, with 57 of 300 wheel
+inputs matched to presented frames. The [performance comparison](https://github.com/soumyachk101/Ensembyte/pull/102)
+records the other workloads and the 24-metric mock-provider regression check.
 
 ### Native runtime comparisons
 
