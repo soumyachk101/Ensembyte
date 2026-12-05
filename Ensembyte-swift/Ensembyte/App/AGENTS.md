@@ -33,5 +33,6 @@
 - Views/Palette/ConversationSearchView.swift filters and pages redacted conversation and artifact excerpts, rechecks library scope, and controls the rebuildable search cache.
 - Window/ coordinates native windows and window-owned state.
 - Views/Chat/TimelineBlockPositions.swift resolves scroll anchors against the displayed block snapshot and preserves repeated-ID ordering.
+- Views/Chat/ThreadTimeline.swift mounts paged transcript rows and disconnects their reveal callbacks on disappearance.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

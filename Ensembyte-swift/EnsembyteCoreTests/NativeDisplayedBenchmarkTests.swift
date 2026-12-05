@@ -364,7 +364,7 @@ final class NativeDisplayedBenchmarkTests: XCTestCase {
                 }
                 if retention.didReleaseInactiveRuntime {
                     XCTAssertGreaterThan(try XCTUnwrap(retention.residentBytesAfterRelease), 0)
-                    XCTAssertNotNil(retention.inactiveRuntimeStillAlive)
+                    XCTAssertEqual(retention.inactiveRuntimeStillAlive, false, "The evicted transcript still owns its runtime.")
                     XCTAssertEqual(retention.registeredRuntimeAfterRelease, false)
                     XCTAssertNil(retention.registeredRuntimeIsOriginal)
                     let host = try XCTUnwrap(retention.inactiveHost)
