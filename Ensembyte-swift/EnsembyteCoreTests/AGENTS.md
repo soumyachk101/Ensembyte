@@ -10,6 +10,8 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ContinuationCheckpointTests.swift checks checkpoint compatibility, claims, cancellation, and restart decisions.
 - ContinuationDiskClaimTests.swift verifies disk claims, stale-write rejection, and recovery of prior turn revisions.
 - ContinuationHandoffRecoveryTests.swift verifies durable approval, safe draft content, and restart decisions.
+- DiffInspectorAccessibilityTests.swift verifies path-specific review controls and Reduce Motion policy.
+- MenuBarSessionStatusTests.swift verifies opt-in persistence and aggregate activity and approval counts.
 - GitHubBotTokenCacheTests.swift tests installation ID isolation, token replacement, removal, and refresh windows.
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
 - GitHubCredentialPolicyTests.swift tests source and bundle packaging policy, credential helper selection, expiry, and redaction.

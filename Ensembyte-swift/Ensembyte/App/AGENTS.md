@@ -10,7 +10,7 @@
 - AppSettings.swift stores app preferences and project-scoped verification approvals.
 - ApplicationRestartBenchmarkFixture.swift seeds and then validates an interrupted conversation, provider identity, approval, and editor draft through local startup in an isolated child.
 - AppUpdater.swift verifies and stages release artifacts before sending them to the installer.
-- EnsembyteApp.swift selects the interactive scene or the isolated XCTest host.
+- EnsembyteApp.swift selects the interactive scene or isolated XCTest host and shows opt-in aggregate status in the menu bar.
 - DisplayedBenchmarkProviderLoad.swift feeds synthetic Codex subprocess deltas into the isolated displayed timeline while it scrolls.
 - GitHubConnection.swift coordinates GitHub credentials and connection state.
 - HydraCookbook+Resolve.swift resolves recipes against installed providers and model catalogs.
@@ -27,6 +27,7 @@
 - Views/Chat/HydraMissionControlView.swift routes live goal controls through the lead runtime, scopes orphan recovery to AppModel, and sets the sheet’s first keyboard focus.
 - Views/Chat/HydraMissionControlSnapshot.swift projects dependencies and matches displayed checkpoints against current orphan recovery.
 - Views/Chat/ArtifactFilePreview.swift checks the owning thread's workspace and renders bounded text, raster images, and PDF pages from authorized bytes.
+- Views/Diff/DiffInspector.swift presents thread changes with path-specific review controls, inline comments, and Reduce Motion.
 - Views/ presents workspace features and their actions.
 - Views/Terminal/TerminalStore.swift owns shared in-memory shells and binds reconnect to the ended session and workspace.
 - Views/Terminal/TerminalPanel.swift hosts the shared terminal in chat and resolves the current directory for shell actions.

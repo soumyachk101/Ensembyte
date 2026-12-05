@@ -460,6 +460,11 @@ private struct GeneralSettingsPage: View {
                     if isOn { Chime.finish.play() }
                 }
                 ChromeRowDivider()
+                ChromeRow(title: "Show session status in the menu bar", detail: "Shows only session counts and a general status") {
+                    SettingsSwitch(isOn: $settings.showsMenuBarSessionStatus)
+                        .accessibilityLabel("Show session status in the menu bar")
+                }
+                ChromeRowDivider()
                 ChromeRow(title: "Confirm before deleting threads") {
                     SettingsSwitch(isOn: $settings.confirmBeforeDeleting)
                 }
