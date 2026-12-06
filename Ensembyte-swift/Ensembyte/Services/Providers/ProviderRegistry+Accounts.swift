@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses account-specific CLI environments, native account metadata, and usage readers.
- * [OUTPUT]: Provides continuation principal probes, account observations, bounded history, and account selection.
+ * [OUTPUT]: Provides continuation principal probes, account observations with probe-failure tracking, bounded history, and account selection.
  * [POS]: Publishes auth and usage independently for the account that started each read.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -79,6 +79,8 @@ struct ProviderAccountState: Equatable, Sendable {
     var isChecking = false
     /// A sign-in was opened for this account and is being watched for.
     var isWaitingForSignIn = false
+    /// Set when the latest usage probe returned nil so failover avoids stale low readings.
+    var lastUsageReadFailed = false
 
     init(auth: ProviderStatus.Auth = .unknown) {
         self.auth = auth
@@ -167,6 +169,7 @@ extension ProviderRegistry {
             accountReads[account.id]?[.usage] = nil
             state.limits = nil
             state.usageObservedAt = nil
+            state.lastUsageReadFailed = false
         }
         state.appendSnapshot(at: observedAt)
         accountStates[account.id] = state
@@ -185,11 +188,16 @@ extension ProviderRegistry {
     func recordAccountUsage(_ limits: PlanLimits?, from read: ProviderAccountRead) {
         guard read.kind == .usage, !Task.isCancelled, isCurrentAccountRead(read) else { return }
         discardAccountRead(read)
-        guard let limits else { return }
         let id = read.account.id
-        let observedAt = accountObservationNow()
         var state = accountState(id)
+        guard let limits else {
+            state.lastUsageReadFailed = true
+            accountStates[id] = state
+            return
+        }
+        let observedAt = accountObservationNow()
         state.limits = limits
+        state.lastUsageReadFailed = false
         state.usageObservedAt = limits.windows.contains { $0.percent.isFinite } ? observedAt : nil
         state.appendSnapshot(at: observedAt)
         accountStates[id] = state

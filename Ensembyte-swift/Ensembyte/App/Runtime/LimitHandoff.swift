@@ -16,7 +16,8 @@ struct LimitHandoff: Sendable {
 
     func intent(to accountID: UUID, destinationThreadID: UUID, objective: String, remaining: String,
                 sourceProviderSessionID: String, accountHomePaths: [String] = [],
-                autoStart: Bool = false, visitedAccountIDs: [UUID] = []) -> ContinuationHandoffIntent? {
+                autoStart: Bool = false, visitedAccountIDs: [UUID] = [],
+                destinationPrincipal: ProviderAccountPrincipal? = nil) -> ContinuationHandoffIntent? {
         guard accountID != sourceAccountID,
               !sourceProviderSessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -25,7 +26,8 @@ struct LimitHandoff: Sendable {
             draftText: draft(objective: objective, remaining: remaining,
                              excluding: [sourceProviderSessionID] + accountHomePaths),
             autoStart: autoStart,
-            visitedAccountIDs: visitedAccountIDs)
+            visitedAccountIDs: visitedAccountIDs,
+            destinationPrincipal: destinationPrincipal)
     }
 
     func draft(objective: String, remaining: String, excluding secrets: [String] = []) -> String {

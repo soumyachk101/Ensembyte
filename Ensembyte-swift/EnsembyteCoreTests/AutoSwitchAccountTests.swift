@@ -488,6 +488,340 @@ final class AutoSwitchAccountTests: XCTestCase {
         XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
     }
 
+    func testSelectFallbackRejectsStaleUsageProbeFailuresAndDuplicateIdentities() {
+        let now = Date(timeIntervalSinceReferenceDate: 10_000)
+        let source = ProviderAccount(id: UUID(), provider: .codex, home: nil, name: "Source", email: "alice@example.com", addedAt: now)
+        let staleAccount = ProviderAccount(id: UUID(), provider: .codex, home: "/tmp/s1", name: "Stale", email: "stale@example.com", addedAt: now)
+        let probeFailed = ProviderAccount(id: UUID(), provider: .codex, home: "/tmp/s2", name: "Failed", email: "failed@example.com", addedAt: now)
+        let dupEmail = ProviderAccount(id: UUID(), provider: .codex, home: "/tmp/s3", name: "DupEmail", email: "  ALICE@example.com ", addedAt: now)
+        let dupPrincipal = ProviderAccount(id: UUID(), provider: .codex, home: "/tmp/s4", name: "DupPrincipal", email: "other-alias@example.com", addedAt: now)
+        let sharedPrincipal = ProviderAccountPrincipal(provider: .codex, subject: "sub-123")
+        let healthy = ProviderAccount(id: UUID(), provider: .codex, home: "/tmp/s5", name: "Healthy", email: "bob@example.com", addedAt: now)
+        let healthyPrincipal = ProviderAccountPrincipal(provider: .codex, subject: "sub-456")
+
+        let staleDate = now.addingTimeInterval(-(AutoSwitchPolicy.maxUsageAge + 30))
+        let candidates: [AutoSwitchCandidate] = [
+            .init(account: staleAccount, auth: .signedIn(staleAccount.email), peakPercent: 5, usageObservedAt: staleDate, exhausted: false),
+            .init(account: probeFailed, auth: .signedIn(probeFailed.email), peakPercent: 5, usageObservedAt: now, exhausted: false, lastUsageReadFailed: true),
+            .init(account: dupEmail, auth: .signedIn(dupEmail.email), peakPercent: 5, usageObservedAt: now, exhausted: false),
+            .init(account: dupPrincipal, auth: .signedIn(dupPrincipal.email), peakPercent: 5, usageObservedAt: now, exhausted: false, principal: sharedPrincipal),
+            .init(account: healthy, auth: .signedIn(healthy.email), peakPercent: 40, usageObservedAt: now, exhausted: false, principal: healthyPrincipal),
+        ]
+
+        let selected = AutoSwitchPolicy.selectFallback(
+            for: .codex,
+            sourceAccountID: source.id,
+            visitedAccountIDs: [source.id],
+            candidates: candidates,
+            exposesLimits: true,
+            now: now,
+            sourcePrincipal: sharedPrincipal,
+            sourceEmail: source.email
+        )
+        XCTAssertEqual(selected?.id, healthy.id)
+    }
+
+    func testDraftBuilderStripsRedactedKeysAndCoversAWSSecretsAndConnectionURLs() {
+        let envSecret = "AWS_SECRET_KEY=super-secret-value-123 PASSWORD=hunter2!"
+        let envObjective = AutoSwitchDraftBuilder.objective(fromSourcePrompt: envSecret, threadTitle: "   ")
+        XCTAssertFalse(envObjective.contains("AWS_SECRET_KEY"))
+        XCTAssertFalse(envObjective.contains("PASSWORD"))
+        XCTAssertFalse(envObjective.contains("hunter2"))
+
+        let awsPrompt = "Inspect AKIA1234567890ABCDEF and postgres://admin:s3cr3t@db.internal:5432/app right now"
+        let sanitizedAWS = ContinuationHandoffIntent.sanitized(awsPrompt)
+        XCTAssertFalse(sanitizedAWS.contains("AKIA1234567890ABCDEF"))
+        XCTAssertFalse(sanitizedAWS.contains("postgres://admin:s3cr3t@db.internal:5432/app"))
+    }
+
+    func testTimelineDocumentDeduplicatesAndBoundsVisitedAccountIDs() throws {
+        let a = UUID()
+        let b = UUID()
+        let c = UUID()
+        let payload: [String: Any] = [
+            "threadID": UUID().uuidString,
+            "handoffVisitedAccountIDs": [a.uuidString, a.uuidString, b.uuidString, a.uuidString, c.uuidString],
+        ]
+        let doc = try JSONDecoder().decode(ThreadDocument.self, from: JSONSerialization.data(withJSONObject: payload))
+        XCTAssertEqual(doc.handoffVisitedAccountIDs, [a, b, c])
+    }
+
+    @MainActor
+    func testQueuedFollowUpsDoNotRunOnExhaustedAccountDuringAutoSwitch() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 15)])
+        defer { fixture.cleanUp() }
+
+        fixture.app.settings.autoSwitchAccountOnLimit = true
+        fixture.app.settings.autoContinueAfterLimit = false
+
+        let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Initial migration step")
+        runtime.enqueueFollowUp(text: "Then verify schema checksums", attachments: [])
+
+        session.onEvent?(.usageLimit(resetsAt: Date.now.addingTimeInterval(600)))
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached", identity: nil))
+
+        let handedOff = await fixture.eventually {
+            if case .handedOff(let dest)? = fixture.app.autoContinue.outcomes[runtime.threadID] {
+                let destRuntime = fixture.app.runtime(for: dest)
+                return destRuntime.turns.count == 1 && !destRuntime.isRunning
+            }
+            return false
+        }
+        XCTAssertTrue(handedOff)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+        XCTAssertTrue(runtime.followUps.isEmpty)
+        if case .handedOff(let destID)? = fixture.app.autoContinue.outcomes[runtime.threadID] {
+            let destRuntime = fixture.app.runtime(for: destID)
+            let userTexts = destRuntime.entries.compactMap { entry -> String? in
+                if case .user(let msg) = entry.item.content { return msg.text }
+                return nil
+            }
+            XCTAssertTrue(userTexts.joined(separator: "\n").contains("Then verify schema checksums"))
+        }
+    }
+
+    @MainActor
+    func testBackgroundLimitPreservesActiveSelectionAndSkipsHydraLeadWithRunningHeads() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 15)])
+        defer { fixture.cleanUp() }
+
+        fixture.app.settings.autoSwitchAccountOnLimit = true
+        fixture.app.settings.autoContinueAfterLimit = false
+
+        let background = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await background.codexSessionForVoice()
+        fixture.persistSession(session, runtime: background)
+
+        let activeThread = try XCTUnwrap(fixture.app.newThread(in: fixture.project, workspace: .local))
+        XCTAssertEqual(fixture.app.selectedThreadID, activeThread.id)
+
+        background.rehearseTurn("Background work item")
+        session.onEvent?(.usageLimit(resetsAt: Date.now.addingTimeInterval(600)))
+        background.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached", identity: nil))
+
+        let handedOff = await fixture.eventually {
+            if case .handedOff(let dest)? = fixture.app.autoContinue.outcomes[background.threadID] {
+                return fixture.app.runtime(for: dest).turns.count == 1 && !fixture.app.runtime(for: dest).isRunning
+            }
+            return false
+        }
+        XCTAssertTrue(handedOff)
+        XCTAssertEqual(fixture.app.selectedThreadID, activeThread.id)
+
+        // A Hydra lead with an active running head must NOT auto-switch away from its team.
+        let lead = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let leadSession = try await lead.codexSessionForVoice()
+        fixture.persistSession(leadSession, runtime: lead)
+        let runningHead = try XCTUnwrap(fixture.app.newThread(in: fixture.project, workspace: .local))
+        fixture.app.updateThread(runningHead.id) {
+            $0.parentThreadID = lead.threadID
+            $0.hydra = HydraHeadInfo(index: 0, task: "Running head", kind: .ensembyte, origin: .delegated)
+        }
+        lead.rehearseTurn("Coordinate heads")
+        fixture.app.autoContinue.noteLimit(lead.threadID, resetsAt: Date.now.addingTimeInterval(300))
+        XCTAssertFalse(fixture.app.autoContinue.turnFinished(lead.threadID, status: .failed, continues: false))
+    }
+
+    @MainActor
+    func testReconcileSkipsAutoStartWhenDestinationAccountIsDepletedAndNoteLimitAloneDoesNotCooldown() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 15)])
+        defer { fixture.cleanUp() }
+
+        fixture.app.settings.autoSwitchAccountOnLimit = true
+        fixture.app.settings.autoContinueAfterLimit = false
+
+        let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        // Simulate a non-limit completion after a transient/spurious noteLimit: must NOT poison account 0.
+        try fixture.setUsagePercent(accountIndex: 0, percent: 10)
+        runtime.rehearseTurn("Completed cleanly")
+        session.onEvent?(.usageLimit(resetsAt: Date.now.addingTimeInterval(600)))
+        runtime.rehearse(.turnCompleted(status: .completed, error: nil, identity: nil))
+        let idle1 = await fixture.eventually { !runtime.isRunning }
+        XCTAssertTrue(idle1)
+        XCTAssertFalse(fixture.app.autoContinue.isAccountLimited(fixture.accounts[0].id))
+
+        // Persist an autoStart checkpoint, then deplete destination account 1 before reconcile runs.
+        runtime.rehearseTurn("Interrupted auto-start check")
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Usage limit", identity: nil))
+        let idle2 = await fixture.eventually { !runtime.isRunning }
+        XCTAssertTrue(idle2)
+
+        let sourceTurn = try XCTUnwrap(runtime.turns.last?.id)
+        let owner = try XCTUnwrap(runtime.continuationOwner)
+        var checkpoint = ContinuationCheckpoint(
+            id: UUID(), sourceTurnID: sourceTurn, provider: .codex, accountID: owner.accountID,
+            providerSessionID: owner.providerSessionID, waitDeadline: nil, expiresAt: nil, principal: owner.principal
+        )
+        let destID = UUID()
+        let intent = try XCTUnwrap(ContinuationHandoffIntent(
+            sourceThreadID: runtime.threadID,
+            sourceCheckpointID: checkpoint.id,
+            destinationThreadID: destID,
+            destinationAccountID: fixture.accounts[1].id,
+            destinationProvider: .codex,
+            draftText: "Objective: Interrupted auto-start check",
+            autoStart: true,
+            visitedAccountIDs: [fixture.accounts[0].id]
+        ))
+        XCTAssertNotNil(checkpoint.approveHandoff(intent, expectedOwner: owner))
+        let wroteCheckpoint = await runtime.writeContinuation(checkpoint, replacing: runtime.continuationCheckpoint)
+        XCTAssertTrue(wroteCheckpoint)
+
+        try fixture.setUsagePercent(accountIndex: 1, percent: 99)
+        await fixture.app.autoContinue.reconcile([runtime.threadID])
+        let destRuntime = fixture.app.runtime(for: destID)
+        await destRuntime.ensureLoaded()
+        XCTAssertTrue(destRuntime.turns.isEmpty)
+        XCTAssertTrue(destRuntime.hasHandoffDraft)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
+    }
+
+    // MARK: - Step 5: High-Concurrency User Load Simulation
+
+    func testHighConcurrencyPolicyCooldownAndSanitizationLoadSimulation() async throws {
+        let userCount = 2_500
+        let now = Date(timeIntervalSinceReferenceDate: 20_000)
+        let sourceID = UUID()
+        let fallbackAccounts = (0..<8).map { index in
+            ProviderAccount(
+                id: UUID(),
+                provider: .codex,
+                home: "/tmp/load-\(index)",
+                name: "Account-\(index)",
+                email: "user\(index)@example.com",
+                addedAt: now
+            )
+        }
+        let principals = (0..<8).compactMap { ProviderAccountPrincipal(provider: .codex, subject: "sub-\($0)") }
+
+        let start = ContinuousClock.now
+        let completedCount = try await withThrowingTaskGroup(of: Bool.self) { group in
+            for idx in 0..<userCount {
+                group.addTask {
+                    var tracker = AccountCooldownTracker()
+                    let targetAccount = fallbackAccounts[idx % fallbackAccounts.count]
+                    tracker.markLimited(sourceID, resetsAt: now.addingTimeInterval(Double(60 + (idx % 600))), now: now)
+                    if idx % 5 == 0 {
+                        tracker.clearIfRecovered(targetAccount.id, peakPercent: 12, usageObservedAt: now.addingTimeInterval(5))
+                    }
+
+                    let candidates: [AutoSwitchCandidate] = fallbackAccounts.enumerated().map { offset, account in
+                        AutoSwitchCandidate(
+                            account: account,
+                            auth: .signedIn(account.email),
+                            peakPercent: Double((offset * 11 + idx) % 90),
+                            usageObservedAt: now,
+                            exhausted: account.id == sourceID,
+                            principal: principals[offset],
+                            reservedCount: (idx + offset) % 3
+                        )
+                    }
+                    guard let chosen = AutoSwitchPolicy.selectFallback(
+                        for: .codex,
+                        sourceAccountID: sourceID,
+                        visitedAccountIDs: [sourceID],
+                        candidates: candidates,
+                        exposesLimits: true,
+                        now: now
+                    ) else {
+                        return false
+                    }
+
+                    let objective = AutoSwitchDraftBuilder.objective(
+                        fromSourcePrompt: "Run shard \(idx) migration sk-ant-api03-secretvalue123456 AKIA1234567890ABCDEF",
+                        earlierPrompt: "Deploy service cleanly",
+                        assistantSummary: "Completed shard preparation \(idx)",
+                        threadTitle: "Load Shard \(idx)"
+                    )
+                    guard !objective.contains("sk-ant"), !objective.contains("AKIA1234567890ABCDEF") else {
+                        return false
+                    }
+                    let intent = ContinuationHandoffIntent(
+                        sourceThreadID: UUID(),
+                        sourceCheckpointID: UUID(),
+                        destinationThreadID: UUID(),
+                        destinationAccountID: chosen.id,
+                        destinationProvider: .codex,
+                        draftText: objective,
+                        autoStart: true,
+                        visitedAccountIDs: [sourceID],
+                        destinationPrincipal: principals[fallbackAccounts.firstIndex(of: chosen) ?? 0]
+                    )
+                    guard let intent else { return false }
+                    let encoded = try JSONEncoder().encode(intent.makeDestinationDocument())
+                    let decoded = try JSONDecoder().decode(ThreadDocument.self, from: encoded)
+                    return decoded.handoffDraft == intent && decoded.handoffVisitedAccountIDs == [sourceID]
+                }
+            }
+
+            var successes = 0
+            for try await ok in group {
+                if ok { successes += 1 }
+            }
+            return successes
+        }
+        let elapsed = ContinuousClock.now - start
+        XCTAssertEqual(completedCount, userCount)
+        XCTAssertLessThan(elapsed, .seconds(10))
+    }
+
+    @MainActor
+    func testConcurrentBurstFailoverSpreadsLoadAcrossHealthyAccountsAndLinearizesRefresh() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 10), ("95", 20), ("99", 30)])
+        defer { fixture.cleanUp() }
+
+        fixture.app.settings.autoSwitchAccountOnLimit = true
+        fixture.app.settings.autoContinueAfterLimit = false
+
+        let burstCount = 12
+        var sourceRuntimes: [ThreadRuntime] = []
+        sourceRuntimes.reserveCapacity(burstCount)
+        for index in 0..<burstCount {
+            let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+            let session = try await runtime.codexSessionForVoice()
+            fixture.persistSession(session, runtime: runtime)
+            runtime.rehearseTurn("Concurrent burst job #\(index)")
+            sourceRuntimes.append(runtime)
+        }
+
+        // Trigger all 12 usage-limit failures simultaneously before any await completes.
+        let reset = Date.now.addingTimeInterval(600)
+        for runtime in sourceRuntimes {
+            fixture.app.autoContinue.noteLimit(runtime.threadID, resetsAt: reset)
+            runtime.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached", identity: nil))
+        }
+
+        let allSwitchedAndCompleted = await fixture.eventually {
+            sourceRuntimes.allSatisfy { source in
+                guard case .handedOff(let destID)? = fixture.app.autoContinue.outcomes[source.threadID] else {
+                    return false
+                }
+                let dest = fixture.app.runtime(for: destID)
+                return dest.turns.count == 1 && !dest.isRunning && dest.turns.last?.status == .completed
+            }
+        }
+        XCTAssertTrue(allSwitchedAndCompleted)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+
+        let counts = [
+            try fixture.sentTurns(accountIndex: 1),
+            try fixture.sentTurns(accountIndex: 2),
+            try fixture.sentTurns(accountIndex: 3),
+        ]
+        XCTAssertEqual(counts.reduce(0, +), burstCount)
+        // Load-spreading reservation penalty ensures all 3 healthy accounts serve the concurrent burst.
+        XCTAssertTrue(counts.allSatisfy { $0 >= 1 }, "Expected load spread across all 3 accounts, got \(counts)")
+        // Linearizable sweep dedup avoids 12 full multi-account CLI sweeps during the same burst.
+        let refreshes = fixture.app.autoContinue.autoSwitchRefreshCounts[.codex, default: 0]
+        XCTAssertLessThan(refreshes, burstCount, "Expected burst refresh deduplication, got \(refreshes)")
+    }
+
     // MARK: - Multi-Account Subprocess Fixture
 
     @MainActor

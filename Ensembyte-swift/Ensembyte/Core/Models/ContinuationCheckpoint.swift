@@ -17,15 +17,17 @@ struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
     let draftText: String
     let autoStart: Bool
     let visitedAccountIDs: [UUID]
+    let destinationPrincipal: ProviderAccountPrincipal?
 
     private enum CodingKeys: String, CodingKey {
         case sourceThreadID, sourceCheckpointID, destinationThreadID, destinationAccountID
-        case destinationProvider, draftText, autoStart, visitedAccountIDs
+        case destinationProvider, draftText, autoStart, visitedAccountIDs, destinationPrincipal
     }
 
     init?(sourceThreadID: UUID, sourceCheckpointID: UUID, destinationThreadID: UUID,
           destinationAccountID: UUID, destinationProvider: ProviderKind, draftText: String,
-          autoStart: Bool = false, visitedAccountIDs: [UUID] = []) {
+          autoStart: Bool = false, visitedAccountIDs: [UUID] = [],
+          destinationPrincipal: ProviderAccountPrincipal? = nil) {
         guard destinationThreadID != sourceThreadID, destinationProvider.supportsAccounts,
               draftText.utf8.count <= 17_000,
               !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -41,12 +43,14 @@ struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
         self.draftText = draftText
         self.autoStart = autoStart
         self.visitedAccountIDs = visitedAccountIDs
+        self.destinationPrincipal = destinationPrincipal
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let autoStart = try container.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
         let visited = try container.decodeIfPresent([UUID].self, forKey: .visitedAccountIDs) ?? []
+        let principal = try container.decodeIfPresent(ProviderAccountPrincipal.self, forKey: .destinationPrincipal)
         guard let intent = try Self(
             sourceThreadID: container.decode(UUID.self, forKey: .sourceThreadID),
             sourceCheckpointID: container.decode(UUID.self, forKey: .sourceCheckpointID),
@@ -55,7 +59,8 @@ struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
             destinationProvider: container.decode(ProviderKind.self, forKey: .destinationProvider),
             draftText: container.decode(String.self, forKey: .draftText),
             autoStart: autoStart,
-            visitedAccountIDs: visited
+            visitedAccountIDs: visited,
+            destinationPrincipal: principal
         ) else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
                                                     debugDescription: "Invalid continuation handoff intent"))
@@ -77,6 +82,9 @@ struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
         if !visitedAccountIDs.isEmpty {
             try container.encode(visitedAccountIDs, forKey: .visitedAccountIDs)
         }
+        if let destinationPrincipal {
+            try container.encode(destinationPrincipal, forKey: .destinationPrincipal)
+        }
     }
 
     func makeDestinationDocument() -> ThreadDocument {
@@ -88,18 +96,28 @@ struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
         return document
     }
 
-    static func sanitized(_ text: String, excluding secrets: [String] = []) -> String {
-        let patterns: [(String, String)] = [
+    private static let sanitizationRegexRules: [(regex: NSRegularExpression, template: String)] = {
+        let specs: [(String, String)] = [
             (#"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)"#, "[redacted]"),
+            (#"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#, "[redacted]"),
+            (#"(?i)\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqps?|nats)://[^\s"'<>]+"#, "[redacted]"),
             (#"(?i)\b(?:sk-|xox[baprs]-)[A-Za-z0-9_-]{8,}"#, "[redacted]"),
-            (#"(?i)\b([A-Z0-9_.-]*(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|token|secret|password|credential|_HOME|CONFIG_DIR))["']?[^\S\r\n]*[:=][^\S\r\n]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"#, "$1: [redacted]"),
+            (#"(?i)\b([A-Z0-9_.-]*(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|token|secret|password|credential|_HOME|CONFIG_DIR)[A-Z0-9_.-]*)["']?[^\S\r\n]*[:=][^\S\r\n]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"#, "$1: [redacted]"),
             (#"(?i)["'`](?:file://|~?/)[^"'\r\n`]+["'`]|(?<![\p{L}\p{N}_./+-])(?:file://|~?/(?!/))[^\s"'<>\x60]+"#, "[redacted path]")
         ]
+        return specs.compactMap { pattern, template in
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            return (regex, template)
+        }
+    }()
+
+    static func sanitized(_ text: String, excluding secrets: [String] = []) -> String {
         let knownValuesRemoved = secrets.filter { !$0.isEmpty }.reduce(text) { result, value in
             result.replacingOccurrences(of: value, with: "[redacted]", options: .caseInsensitive)
         }
-        return patterns.reduce(GitHubError.redact(knownValuesRemoved, secrets: secrets)) { result, rule in
-            result.replacingOccurrences(of: rule.0, with: rule.1, options: .regularExpression)
+        return Self.sanitizationRegexRules.reduce(GitHubError.redact(knownValuesRemoved, secrets: secrets)) { result, rule in
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            return rule.regex.stringByReplacingMatches(in: result, range: range, withTemplate: rule.template)
         }
     }
 

@@ -1296,6 +1296,7 @@ final class AppModel {
         }
         guard await DiskWriter.shared.prepareHandoffDestination(intent), project(projectID) != nil else { return false }
         let sourceAccountID = thread(intent.sourceThreadID)?.providerAccountID
+        let sourceWasSelected = selectedThreadID == nil || selectedThreadID == intent.sourceThreadID
         if thread(intent.destinationThreadID) == nil {
             let source = intent.autoStart ? thread(intent.sourceThreadID) : nil
             var destination = ChatThread(projectID: projectID, provider: intent.destinationProvider,
@@ -1305,6 +1306,7 @@ final class AppModel {
                                          fastMode: source?.fastMode ?? false)
             destination.id = intent.destinationThreadID
             destination.providerAccountID = intent.destinationAccountID
+            destination.providerAccountPrincipal = intent.destinationPrincipal
             if let source {
                 destination.speedTier = source.speedTier
                 destination.hydraEnabled = source.hydraEnabled
@@ -1325,7 +1327,7 @@ final class AppModel {
         do {
             try await DiskWriter.shared.writeOrThrow(library, to: Storage.libraryURL)
             lastLibrarySave = .now
-            if intent.autoStart,
+            if intent.autoStart, sourceWasSelected,
                let activeID = providers.accounts.activeAccount(for: intent.destinationProvider)?.id,
                activeID == sourceAccountID {
                 providers.accounts.select(intent.destinationAccountID)
@@ -1766,7 +1768,10 @@ final class AppModel {
             // A head's copy of the checkout was Ensembyte's to make, so it always goes unless another thread shares it.
             let candidateWorktree = removeWorktree || thread.hydra?.hasOwnCopy == true ? thread.worktreePath : nil
             let worktree = candidateWorktree.flatMap { path in
-                threads.contains(where: { $0.id != id && $0.worktreePath == path }) ? nil : path
+                let canonicalTarget = Self.canonicalWorktreePath(path)
+                return threads.contains(where: { other in
+                    other.id != id && other.worktreePath.map(Self.canonicalWorktreePath) == canonicalTarget
+                }) ? nil : path
             }
             Task {
                 await git.deleteCheckpoints(thread: id)
@@ -1842,13 +1847,20 @@ final class AppModel {
         if let selectedThreadID, removed.contains(where: { $0.id == selectedThreadID }) {
             self.selectedThreadID = nil
         }
+        let removedIDs = Set(removed.map(\.id))
+        let remainingWorktrees = Set(
+            threads.filter { !removedIDs.contains($0.id) }
+                .compactMap { $0.worktreePath.map(Self.canonicalWorktreePath) }
+        )
         var cleanup: [(directory: String, threadID: UUID, copy: String?)] = []
         cleanup.reserveCapacity(removed.count)
         for thread in removed {
             preserveHydraProjectFence(for: thread.id)
             discardThreadState(thread, deletingDocument: false)
             if thread.hydra?.graphTaskID == nil, let project = project(thread.projectID) {
-                cleanup.append((project.path, thread.id, thread.hydra?.hasOwnCopy == true ? thread.worktreePath : nil))
+                let ownedCopy = thread.hydra?.hasOwnCopy == true ? thread.worktreePath : nil
+                let copy = ownedCopy.flatMap { remainingWorktrees.contains(Self.canonicalWorktreePath($0)) ? nil : $0 }
+                cleanup.append((project.path, thread.id, copy))
             }
         }
         Storage.deleteDocuments(removed.map(\.id))
@@ -1859,10 +1871,13 @@ final class AppModel {
                 if let copy = item.copy { try? await git.removeWorktree(at: copy) }
             }
         }
-        let removedIDs = Set(removed.map(\.id))
         threads.removeAll { removedIDs.contains($0.id) }
         updateDockBadge()
         scheduleSave()
+    }
+
+    private static func canonicalWorktreePath(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
     }
 
     // MARK: - Subagents

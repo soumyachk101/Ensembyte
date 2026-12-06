@@ -1018,6 +1018,41 @@ final class ThreadRuntime {
         return nil
     }
 
+    var autoSwitchEarlierPrompt: String? {
+        for entry in entries {
+            guard case .user(let message) = entry.item.content,
+                  !message.isFromHydra, !message.isHydraBrief else { continue }
+            let trimmed = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
+    }
+
+    var autoSwitchAssistantSummary: String? {
+        for entry in entries.reversed() {
+            guard case .assistant(let message) = entry.item.content else { continue }
+            let trimmed = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
+    }
+
+    var autoSwitchFollowUpsText: String? {
+        let texts = followUps.compactMap { prompt -> String? in
+            let trimmed = prompt.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        guard !texts.isEmpty else { return nil }
+        return texts.joined(separator: " | ")
+    }
+
+    func consumeFollowUpsAfterHandoff() {
+        guard !followUps.isEmpty else { return }
+        followUps.removeAll()
+        saveRevision += 1
+        saveNow()
+    }
+
     var hasSentPrompts: Bool {
         entries.contains { entry in
             if case .user(let message) = entry.item.content { return !message.isFromHydra }
@@ -3584,7 +3619,11 @@ final class ThreadRuntime {
             // the reply and a note says no heads went out, rather than the raw block
             // sitting there as if something were coming.
             if status != .completed { dropDelegationBlock(for: turnID, status: status) }
-            continues = drainFollowUps(after: status)
+            if status == .failed, let app, app.autoContinue.shouldInterceptFailedTurnForLimit(threadID) {
+                continues = false
+            } else {
+                continues = drainFollowUps(after: status)
+            }
         }
         if legacyDelegationStream?.turnID == turnID {
             if status == .completed { finishLegacyDelegationStream(for: turnID) }

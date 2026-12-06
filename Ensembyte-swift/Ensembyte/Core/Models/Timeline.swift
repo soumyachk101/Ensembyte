@@ -492,8 +492,14 @@ struct ThreadDocument: Codable, Equatable, Sendable {
         let storedDraft: ContinuationHandoffIntent? = container.value(.handoffDraft, default: nil)
         handoffDraft = storedDraft?.destinationThreadID == threadID ? storedDraft : nil
         let visited: [UUID]? = container.value(.handoffVisitedAccountIDs, default: nil)
-        if let visited, visited.count <= ContinuationHandoffIntent.maxVisitedAccounts {
-            handoffVisitedAccountIDs = visited
+        if let visited {
+            var seen = Set<UUID>()
+            let unique = visited.filter { seen.insert($0).inserted }
+            if unique.count <= ContinuationHandoffIntent.maxVisitedAccounts {
+                handoffVisitedAccountIDs = unique.isEmpty ? nil : unique
+            } else {
+                handoffVisitedAccountIDs = Array(unique.suffix(ContinuationHandoffIntent.maxVisitedAccounts))
+            }
         } else {
             handoffVisitedAccountIDs = nil
         }
