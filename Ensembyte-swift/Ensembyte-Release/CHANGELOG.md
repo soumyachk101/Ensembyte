@@ -2,6 +2,21 @@
 
 All notable changes to Ensembyte for macOS are documented here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the release tags without the `v`.
 
+## [1.1.21] - 2026-12-06
+
+### Code & Search
+- Native IDE Syntax Highlighting, Symbol Outline & Local LSP (`IDESyntaxHighlighter`, `IDECodeAnalyzer`, `LanguageServerClient`): Incremental syntax highlighting, outlines, workspace-scoped UTF-16 LSP diagnostics/definitions, and single-edit completion previews.
+- Full-Text Conversation Search & Paged Command Palette (`ConversationSearchView`, `CommandPalette`): Private SQLite search over redacted transcripts and artifacts, Page Up/Down pagination, stable selected identity, and keyboard focus restoration.
+
+### Reliability, Performance & Security
+- Interrupted Turn & Hydra Goal Recovery (`HydraGoalJournal`, `HydraMissionControlSnapshot`, `IDEEditorStore`): Reconciles interrupted runs on startup/wake, authorizes Mission Control worktree reveals, and preserves dirty IDE conflict backups.
+- Transcript Memory & Scroll Stream Pacing (`TimelineBlockCache`, `TimelineMinimap`, `RuntimeStreamPacing`, `ThreadRuntime`): Viewport-indexed anchors, `Canvas` minimap rendering, idle transcript eviction, and scroll-aware flushing with teardown/save delta preservation.
+- Process Ownership & Bounded Streams (`StdioProcess`, `Shell`, `MCPWire`, `OpenAICompatibleSession`): Fingerprinted launch-bound `OwnershipRecord` process-tree reaping and `SSELineBuffer` / HTTP error / tool accumulator bounds.
+
+### macOS Polish & Release Verification
+- Accessibility & Window Restoration (`AppModel`, `AppDelegate`, `EnsembyteApp`, `UpdateChecker`, `DiffInspector`, `ComposerView`, `TerminalPanel`, `SettingsView`): Non-mutating thread restoration, MenuBar VoiceOver status labels, Reduce Motion support, and focus restoration.
+- Release Bundle Gate (`check_swift_release_bundle.py`, `package_dmg.sh`): Pre-packaging thin-`arm64` Mach-O, symlink-free containment, pinned key/notice, and strict signature verification.
+
 ## [1.1.20] - 2026-11-14
 
 ### Multi-Agent & Turn Budgeting

@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The umbrella version tracks cross-project work. Each subproject (Ensembyte-swift,
 Ensembyte-rust) keeps its own changelog for platform-specific changes.
 
+## [1.1.21] - 2026-12-06
+
+Ensembyte 1.1.21 delivers native code navigation, local LSP integration, full-text conversation search, unified command palette paging, crash/Hydra goal recovery, scroll/stream performance optimizations, process & SSE security hardening, macOS accessibility polish, and release bundle verification for `Ensembyte-swift`.
+
+### macOS Updates (`Ensembyte-swift/`)
+- **Native IDE Syntax Highlighting, Symbol Outline & Local LSP (`IDESyntaxHighlighter`, `IDECodeAnalyzer`, `LanguageServerClient`)**: Added native incremental syntax highlighting, file outlines, UTF-16 local LSP diagnostics/definitions, and single-edit completion previews for approved project servers.
+- **Full-Text Conversation Search & Paged Command Palette (`ConversationSearchView`, `CommandPalette`, `LocalSearchIndex`)**: Added private SQLite search over redacted transcripts and workspace artifacts alongside keyboard-first Page Up/Down navigation, stable selection identity, and focus restoration across `⌘K` and search toggles.
+- **Crash & Hydra Recovery + Worktree Authorization (`HydraGoalJournal`, `HydraMissionControlSnapshot`, `IDEEditorStore`)**: Reconciles interrupted turns and orphaned recovery goals on launch and wake, binds Mission Control worktree reveals to authoritative ownership, and protects dirty IDE files during conflict overwrites.
+- **UI Rendering & Scroll Stream Performance (`TimelineBlockCache`, `TimelineMinimap`, `RuntimeStreamPacing`, `ThreadRuntime`)**: Indexed viewport scroll anchors, moved minimap ticks to `Canvas`, enabled idle hidden-transcript eviction, and held stream flushes smoothly across active scroll intervals with safe delta flushing on teardown/save.
+- **Owned Process Tree Reaping & Stream Bounds (`StdioProcess`, `Shell`, `MCPWire`, `OpenAICompatibleSession`)**: Added launch-bound `OwnershipRecord` process-tree verification, strict `16 MB` SSE/JSON framing caps (`SSELineBuffer`), `8 KB` HTTP error body caps, and bounded tool-call accumulators.
+- **Accessibility, Window Restoration & Release Gate (`AppModel`, `UpdateChecker`, `DiffInspector`, `ComposerView`, `TerminalPanel`, `check_swift_release_bundle.py`)**: Added read-only launch thread restoration, wake reconciliation, MenuBar VoiceOver live labels, Reduce Motion support, PDF page accessibility, and automated thin-`arm64` release bundle inventory & strict signature checks.
+
 ## [1.1.20] - 2026-11-14
 
 Ensembyte 1.1.20 enhances multi-agent reliability and system robustness in `Ensembyte-swift`—adding accurate dual-clock attribution for Hydra turn budgeting versus watchdog stalls, volume inode tracking for Git index rewrite detection, double-generation verification against tree walk race conditions, orphaned tool approval cleanup on provider crashes, and atomic generation guards for credit balance polling.
