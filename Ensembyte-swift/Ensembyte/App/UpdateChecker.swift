@@ -23,8 +23,14 @@ struct AvailableUpdate: Codable, Equatable, Sendable {
     /// The release page, for reading the notes in the browser.
     var pageURL: URL
     var signedManifestAvailable: Bool? = nil
+    var sha256Digest: String? = nil
 
     var hasSignedManifest: Bool { signedManifestAvailable == true }
+    var hasPublishedDigest: Bool {
+        guard let size, size > 0, let sha256Digest else { return false }
+        return ReleaseManifestVerifier.isValidSHA256Hex(sha256Digest)
+    }
+    var canInstallInline: Bool { hasSignedManifest || hasPublishedDigest }
 
     var assetAPIURL: URL? {
         guard let assetId else { return nil }
@@ -203,16 +209,56 @@ final class UpdateChecker {
         // GitHub's releases list endpoint can have cached / empty assets for newly published releases.
         // Also fetch the single latest release endpoint to ensure assets are present for the latest version.
         if let latest = try? await fetchLatestRelease() {
-            if let index = releases.firstIndex(where: { $0.tagName == latest.tagName }) {
-                if releases[index].assets.isEmpty && !latest.assets.isEmpty {
-                    releases[index] = latest
-                }
-            } else if !latest.prerelease && !latest.draft {
-                releases.insert(latest, at: 0)
-            }
+            releases = Self.mergingLatestRelease(latest, into: releases)
         }
 
         return releases
+    }
+
+    static func mergingLatestRelease(_ latest: GitHubRelease, into releases: [GitHubRelease]) -> [GitHubRelease] {
+        var merged = releases
+        if let index = merged.firstIndex(where: { $0.tagName == latest.tagName }) {
+            let existing = merged[index]
+            let existingHasSig = existing.assets.contains { $0.name.hasSuffix(".manifest.sig") && ($0.size ?? 0) == 64 }
+            let latestHasSig = latest.assets.contains { $0.name.hasSuffix(".manifest.sig") && ($0.size ?? 0) == 64 }
+            let existingHasDigest = existing.assets.contains { ReleaseManifestVerifier.normalizedSHA256Hex(fromAssetDigest: $0.digest) != nil }
+            let latestHasDigest = latest.assets.contains { ReleaseManifestVerifier.normalizedSHA256Hex(fromAssetDigest: $0.digest) != nil }
+            if (existing.assets.isEmpty && !latest.assets.isEmpty)
+                || latest.assets.count > existing.assets.count
+                || (!existingHasSig && latestHasSig)
+                || (!existingHasDigest && latestHasDigest) {
+                merged[index] = latest
+            }
+        } else if !latest.prerelease && !latest.draft {
+            merged.insert(latest, at: 0)
+        }
+        return merged
+    }
+
+    func refreshUpdate(for existing: AvailableUpdate) async throws -> AvailableUpdate {
+        let encodedTag = existing.tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? existing.tag
+        guard let url = URL(string: "https://api.github.com/repos/\(Self.repoOwner)/\(Self.repoName)/releases/tags/\(encodedTag)") else {
+            throw UpdateError.noRelease
+        }
+        var request = URLRequest(url: url)
+        request.setValue("Ensembyte/\(AppInfo.version)", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        if let token = GitHubAuth.cachedToken(), !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            if status == 404 && GitHubAuth.cachedToken() == nil {
+                throw UpdateError.needsToken
+            }
+            throw UpdateError.badResponse(status)
+        }
+        let liveRelease = try JSONDecoder().decode(GitHubRelease.self, from: data)
+        guard let live = Self.newestRelease(in: [liveRelease]) else {
+            throw UpdateError.noRelease
+        }
+        return live
     }
 
     private func fetchLatestRelease() async throws -> GitHubRelease {
@@ -245,15 +291,28 @@ final class UpdateChecker {
             }
             let published = release.assets.filter(isPublished)
             let images = published.filter(\.isDiskImageForThisMac)
+            let versionText = AppVersion.text(ofTag: release.tagName)
+            let preferredNames = [
+                "Ensembyte-\(versionText)-\(AppInfo.architecture).dmg",
+                "Ensembyte-\(versionText).dmg",
+            ]
             func hasSidecars(_ asset: GitHubRelease.Asset) -> Bool {
                 published.contains { $0.name == asset.name + ".manifest.json" && ($0.size ?? 0) > 0 }
                     && published.contains { $0.name == asset.name + ".manifest.sig" && $0.size == 64 }
             }
-            guard let asset = images.first(where: hasSidecars) ?? images.first,
+            func hasValidDigest(_ asset: GitHubRelease.Asset) -> Bool {
+                (asset.size ?? 0) > 0 && ReleaseManifestVerifier.normalizedSHA256Hex(fromAssetDigest: asset.digest) != nil
+            }
+            func priority(_ asset: GitHubRelease.Asset) -> (Int, Int) {
+                let tier = hasSidecars(asset) ? 0 : (hasValidDigest(asset) ? 1 : 2)
+                let rank = preferredNames.firstIndex(of: asset.name) ?? 2
+                return (tier, rank)
+            }
+            guard let asset = images.min(by: { priority($0) < priority($1) }),
                   let downloadURL = URL(string: asset.browserDownloadURL) else { continue }
             let pageURL = releasesURL.appending(path: "tag/" + release.tagName)
             let candidate = AvailableUpdate(
-                version: AppVersion.text(ofTag: release.tagName),
+                version: versionText,
                 tag: release.tagName,
                 downloadURL: downloadURL,
                 assetId: asset.id,
@@ -261,7 +320,8 @@ final class UpdateChecker {
                 notes: release.body ?? "",
                 releasedAt: release.publishedAt,
                 pageURL: pageURL,
-                signedManifestAvailable: hasSidecars(asset)
+                signedManifestAvailable: hasSidecars(asset),
+                sha256Digest: ReleaseManifestVerifier.normalizedSHA256Hex(fromAssetDigest: asset.digest)
             )
             if let current = best, current.0 >= version { continue }
             best = (version, candidate)
@@ -357,6 +417,7 @@ struct GitHubRelease: Decodable, Sendable {
         var name: String
         var browserDownloadURL: String
         var size: Int64?
+        var digest: String?
 
         var isDiskImage: Bool {
             let path = browserDownloadURL.lowercased()
@@ -374,7 +435,7 @@ struct GitHubRelease: Decodable, Sendable {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case id, name, size
+            case id, name, size, digest
             case browserDownloadURL = "browser_download_url"
         }
     }

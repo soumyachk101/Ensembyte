@@ -337,6 +337,88 @@ final class ReleaseUpdatePipelineTests: XCTestCase {
     }
 
     @MainActor
+    func testVerifiedDigestDownloadStagesAndRemovesTemporaryImage() async throws {
+        let fixture = ReleaseFixture()
+        let inputs = try PipelineFixture(release: fixture)
+        defer { inputs.cleanUp() }
+        let digest = SHA256.hash(data: fixture.artifact).map { String(format: "%02x", $0) }.joined()
+        var verifiedFile: URL?
+        var stages = 0
+        let result = try await ReleaseUpdatePipeline.prepareWithPublishedDigest(
+            artifactName: fixture.assetName,
+            sha256Hex: digest,
+            byteLength: Int64(fixture.artifact.count),
+            requirements: { fixture.requirements() },
+            temporaryDirectory: inputs.root,
+            download: { url, size in
+                XCTAssertEqual(size, Int64(fixture.artifact.count))
+                try fixture.artifact.write(to: url)
+            },
+            stage: { url, release in
+                stages += 1
+                XCTAssertEqual(release.version, fixture.version)
+                verifiedFile = url
+                return inputs.staged
+            }
+        )
+        XCTAssertEqual(result, inputs.staged)
+        XCTAssertEqual(stages, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(verifiedFile).path))
+        try inputs.assertInstalledFilesPreserved()
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: inputs.root.path)), ["installed", "workspace"])
+    }
+
+    @MainActor
+    func testDigestMismatchDowngradeAndWrongSizeStopBeforeStaging() async throws {
+        let fixture = ReleaseFixture()
+        let inputs = try PipelineFixture(release: fixture)
+        defer { inputs.cleanUp() }
+        let validDigest = SHA256.hash(data: fixture.artifact).map { String(format: "%02x", $0) }.joined()
+        var stagedCount = 0
+
+        // Tampered image bytes must fail digest verification before staging.
+        do {
+            _ = try await ReleaseUpdatePipeline.prepareWithPublishedDigest(
+                artifactName: fixture.assetName,
+                sha256Hex: validDigest,
+                byteLength: Int64(fixture.artifact.count),
+                requirements: { fixture.requirements() },
+                temporaryDirectory: inputs.root,
+                download: { url, _ in
+                    var tampered = fixture.artifact
+                    tampered[0] ^= 0xff
+                    try tampered.write(to: url)
+                },
+                stage: { _, _ in stagedCount += 1; return inputs.staged }
+            )
+            XCTFail("Expected digest mismatch to abort update")
+        } catch let error as ReleaseManifestVerifier.VerificationError {
+            XCTAssertEqual(error, .artifactDigestMismatch)
+        }
+
+        // Stale/downgrade version must fail before download or staging.
+        var downloadedOnStale = false
+        do {
+            _ = try await ReleaseUpdatePipeline.prepareWithPublishedDigest(
+                artifactName: fixture.assetName,
+                sha256Hex: validDigest,
+                byteLength: Int64(fixture.artifact.count),
+                requirements: { fixture.requirements(installedVersion: fixture.version) },
+                temporaryDirectory: inputs.root,
+                download: { _, _ in downloadedOnStale = true },
+                stage: { _, _ in stagedCount += 1; return inputs.staged }
+            )
+            XCTFail("Expected stale version to abort update")
+        } catch let error as ReleaseManifestVerifier.VerificationError {
+            XCTAssertEqual(error, .staleRelease)
+        }
+
+        XCTAssertFalse(downloadedOnStale)
+        XCTAssertEqual(stagedCount, 0)
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: inputs.root.path)), ["installed", "workspace"])
+    }
+
+    @MainActor
     func testInvalidSignatureStopsBeforeDownloadOrStaging() async throws {
         let inputs = try PipelineFixture()
         defer { inputs.cleanUp() }
@@ -518,8 +600,153 @@ final class ReleaseDiscoveryTests: XCTestCase {
         XCTAssertEqual(UpdateChecker.newestRelease(in: [unbound])?.hasSignedManifest, false)
     }
 
-    private func asset(_ name: String, url: String, size: Int = 1_000) -> [String: Any] {
-        ["id": 5, "name": name, "browser_download_url": url, "size": size]
+    func testInlineInstallSupportsPublishedSHA256DigestWithoutManifestSidecars() throws {
+        let root = "https://github.com/soumyachk101/Ensembyte/releases/download/v2.3.4/"
+        let name = "Ensembyte-2.3.4.dmg"
+        let validHex = String(repeating: "a", count: 64)
+
+        let digested = asset(name, url: root + name, size: 13_315_066, digest: "sha256:" + validHex.uppercased())
+        let chosen = try XCTUnwrap(UpdateChecker.newestRelease(in: [try release([digested])]))
+        XCTAssertFalse(chosen.hasSignedManifest)
+        XCTAssertTrue(chosen.hasPublishedDigest)
+        XCTAssertTrue(chosen.canInstallInline)
+        XCTAssertEqual(chosen.sha256Digest, validHex)
+
+        // Malformed digest, non-sha256 algorithm, or missing size must fail closed.
+        for badDigest in [nil, "sha1:" + String(repeating: "a", count: 40), "sha256:short", "sha256:" + String(repeating: "z", count: 64)] {
+            let bad = asset(name, url: root + name, size: 1_000, digest: badDigest)
+            let update = try XCTUnwrap(UpdateChecker.newestRelease(in: [try release([bad])]))
+            XCTAssertFalse(update.hasPublishedDigest)
+            XCTAssertFalse(update.canInstallInline)
+        }
+        let zeroSize = asset(name, url: root + name, size: 0, digest: "sha256:" + validHex)
+        let zeroUpdate = try XCTUnwrap(UpdateChecker.newestRelease(in: [try release([zeroSize])]))
+        XCTAssertFalse(zeroUpdate.hasPublishedDigest)
+        XCTAssertFalse(zeroUpdate.canInstallInline)
+
+        // When multiple images exist, prefer the digested one over a bare one.
+        let bare = asset("Ensembyte.dmg", url: root + "Ensembyte.dmg", size: 1_000, digest: nil)
+        let preferred = try XCTUnwrap(UpdateChecker.newestRelease(in: [try release([bare, digested])]))
+        XCTAssertEqual(preferred.downloadURL.lastPathComponent, name)
+        XCTAssertTrue(preferred.canInstallInline)
+
+        // When unversioned Ensembyte.dmg appears first, still prefer versioned arch-tagged Ensembyte-2.3.4-arm64.dmg.
+        let archName = "Ensembyte-2.3.4-\(AppInfo.architecture).dmg"
+        let generic = asset("Ensembyte.dmg", url: root + "Ensembyte.dmg", size: 13_315_066, digest: "sha256:" + validHex)
+        let archSpecific = asset(archName, url: root + archName, size: 13_315_066, digest: "sha256:" + validHex)
+        let orderedChoice = try XCTUnwrap(UpdateChecker.newestRelease(in: [try release([generic, digested, archSpecific])]))
+        XCTAssertEqual(orderedChoice.downloadURL.lastPathComponent, archName)
+
+        // Fresh /releases/latest asset metadata replaces stale cached release lists even when assets were non-empty.
+        let staleRelease = try release([bare])
+        let freshRelease = try release([archSpecific, asset(archName + ".manifest.json", url: root + archName + ".manifest.json"), asset(archName + ".manifest.sig", url: root + archName + ".manifest.sig", size: 64)])
+        let merged = UpdateChecker.mergingLatestRelease(freshRelease, into: [staleRelease])
+        let resolvedMerged = try XCTUnwrap(UpdateChecker.newestRelease(in: merged))
+        XCTAssertEqual(resolvedMerged.hasSignedManifest, true)
+    }
+
+    func testPublicKeyContinuityCheckRejectsMissingOrSubstitutedKey() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "EnsembyteKeyCheck-\(UUID())", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let expectedKey = dir.appending(path: "expected.txt")
+        try Data("LLC6DAIktH3Wu7QAwvt3SnpIX210F2Qzn98AJHp109U=\n".utf8).write(to: expectedKey)
+
+        let appDir = dir.appending(path: "Ensembyte.app", directoryHint: .isDirectory)
+        let resourcesDir = appDir.appending(path: "Contents/Resources", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
+        let bundledKey = resourcesDir.appending(path: "ReleaseSigningPublicKey.txt")
+
+        // Missing key in staged bundle must fail closed.
+        XCTAssertThrowsError(try AppUpdater.verifyPublicKeyContinuity(in: appDir, expectedKeyURL: expectedKey))
+
+        // Substituted key must fail closed.
+        try Data("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n".utf8).write(to: bundledKey)
+        XCTAssertThrowsError(try AppUpdater.verifyPublicKeyContinuity(in: appDir, expectedKeyURL: expectedKey))
+
+        // Exact matching key must succeed.
+        try Data("LLC6DAIktH3Wu7QAwvt3SnpIX210F2Qzn98AJHp109U=\n".utf8).write(to: bundledKey)
+        XCTAssertNoThrow(try AppUpdater.verifyPublicKeyContinuity(in: appDir, expectedKeyURL: expectedKey))
+    }
+
+    // MARK: - Step 5: High-Concurrency Updater Load Simulation
+
+    func testHighConcurrencyPublishedDigestAndDiscoveryLoadSimulation() async throws {
+        let userCount = 2_500
+        let root = FileManager.default.temporaryDirectory.appending(path: "EnsembyteUpdaterLoad-\(UUID())", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let artifact = Data(repeating: 0x5A, count: 4096)
+        let digest = SHA256.hash(data: artifact).map { String(format: "%02x", $0) }.joined()
+        let start = ContinuousClock.now
+        let passedCount = try await withThrowingTaskGroup(of: Bool.self) { group in
+            for idx in 0..<userCount {
+                group.addTask {
+                    let assetName = "Ensembyte-9.9.\(idx % 50)-\(AppInfo.architecture).dmg"
+                    let requirements = ReleaseManifestVerifier.Requirements(
+                        expectedVersion: "9.9.\(idx % 50)",
+                        installedVersion: "1.1.22",
+                        lastInstalledVersion: "1.1.22",
+                        architecture: AppInfo.architecture,
+                        artifactName: assetName,
+                        maximumArtifactBytes: 256 * 1024 * 1024
+                    )
+                    if idx % 10 == 0 {
+                        // Tampered bytes must always fail digest verification and leave no leaked temp files.
+                        do {
+                            _ = try await ReleaseUpdatePipeline.prepareWithPublishedDigest(
+                                artifactName: assetName,
+                                sha256Hex: digest,
+                                byteLength: Int64(artifact.count),
+                                requirements: { requirements },
+                                temporaryDirectory: root,
+                                download: { url, _ in
+                                    var modified = artifact
+                                    modified[0] ^= 0xff
+                                    try modified.write(to: url)
+                                },
+                                stage: { _, _ in root }
+                            )
+                            return false
+                        } catch let error as ReleaseManifestVerifier.VerificationError {
+                            return error == .artifactDigestMismatch
+                        }
+                    } else {
+                        let stagedURL = root.appending(path: "staged-\(idx)")
+                        let res = try await ReleaseUpdatePipeline.prepareWithPublishedDigest(
+                            artifactName: assetName,
+                            sha256Hex: digest,
+                            byteLength: Int64(artifact.count),
+                            requirements: { requirements },
+                            temporaryDirectory: root,
+                            download: { url, _ in try artifact.write(to: url) },
+                            stage: { image, _ in
+                                let ok = (try? Data(contentsOf: image)) == artifact
+                                return ok ? stagedURL : root.appending(path: "bad")
+                            }
+                        )
+                        return res == stagedURL
+                    }
+                }
+            }
+            var total = 0
+            for try await ok in group {
+                if ok { total += 1 }
+            }
+            return total
+        }
+        let elapsed = ContinuousClock.now - start
+        XCTAssertEqual(passedCount, userCount)
+        XCTAssertLessThan(elapsed, .seconds(15))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+    }
+
+    private func asset(_ name: String, url: String, size: Int = 1_000, digest: String? = nil) -> [String: Any] {
+        var payload: [String: Any] = ["id": 5, "name": name, "browser_download_url": url, "size": size]
+        if let digest { payload["digest"] = digest }
+        return payload
     }
 
     private func release(_ assets: [[String: Any]]) throws -> GitHubRelease {

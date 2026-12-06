@@ -592,7 +592,7 @@ private struct AboutVersionPill: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isReady: Bool {
-        checker.updateAvailable && checker.update?.hasSignedManifest == true
+        checker.updateAvailable && (checker.update?.canInstallInline == true)
             && AppUpdater.supportsInlineInstall && !progress.showsProgressUI
     }
 
@@ -788,7 +788,7 @@ struct AboutSoftwareUpdateSection: View {
                 }
             }
             ChromeCard {
-                ChromeRow(title: "Signed and notarized disk image", detail: releaseDetail(update)) {
+                ChromeRow(title: releaseCardTitle(update), detail: releaseDetail(update)) {
                     Link(destination: update.pageURL) {
                         HStack(spacing: 4) {
                             Text("Release notes")
@@ -805,6 +805,12 @@ struct AboutSoftwareUpdateSection: View {
         }
     }
 
+    private func releaseCardTitle(_ update: AvailableUpdate) -> String {
+        if update.hasSignedManifest { return "Signed release manifest" }
+        if update.hasPublishedDigest { return "Verified release disk image" }
+        return "GitHub release disk image"
+    }
+
     private func releaseDetail(_ update: AvailableUpdate) -> String {
         var parts: [String] = []
         if let date = update.releasedAt {
@@ -813,7 +819,11 @@ struct AboutSoftwareUpdateSection: View {
         if let size = update.size {
             parts.append(ByteCountFormatStyle(style: .file).format(size))
         }
-        parts.append("Update & restart installs it in place and relaunches.")
+        if update.canInstallInline && AppUpdater.supportsInlineInstall {
+            parts.append("Update & restart installs it in place and relaunches.")
+        } else {
+            parts.append("Download and install the disk image from GitHub.")
+        }
         return parts.joined(separator: " · ")
     }
 

@@ -9,7 +9,7 @@
 - AppModel+HydraPairs.swift applies configured provider pairs to chat model selection.
 - AppSettings.swift stores app preferences, automatic account-switch failover flags, bounded LRU per-project thread selections, and project-scoped verification approvals.
 - ApplicationRestartBenchmarkFixture.swift seeds and then validates an interrupted conversation, provider identity, approval, and editor draft through local startup in an isolated child.
-- AppUpdater.swift verifies and stages release artifacts before sending them to the installer.
+- AppUpdater.swift verifies signed manifests or GitHub release SHA-256 digests, enforces Developer ID / key-pin continuity, and stages release artifacts before handing off to the installer.
 - EnsembyteApp.swift selects the interactive scene or isolated XCTest host and exposes accessible aggregate session status in the menu bar.
 - DisplayedBenchmarkProviderLoad.swift feeds synthetic Codex subprocess deltas into the isolated displayed timeline while it scrolls.
 - GitHubConnection.swift coordinates GitHub credentials and connection state.
@@ -19,7 +19,7 @@
 - LegacyMigration.swift copies settings and history from the earlier app name once.
 - PersistenceRestartBenchmark.swift measures a fresh Debug child reopening a marked synthetic library and transcript.
 - Storage+Attachments.swift adds imported attachments to the SwiftUI composer binding.
-- UpdateChecker.swift discovers available stable release artifacts and delivers one update notification per version outside capture runs.
+- UpdateChecker.swift discovers available stable release artifacts, merges fresh release metadata, resolves per-asset digests/sidecars, and delivers one update notification per version outside capture runs.
 - Browser/ owns the in-app browser state and presentation.
 - Captures/ supplies app capture modes and fixtures.
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
