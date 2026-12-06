@@ -480,6 +480,10 @@ private struct GeneralSettingsPage: View {
                     SettingsSwitch(label: "Continue after a usage limit", isOn: $settings.autoContinueAfterLimit)
                 }
                 ChromeRowDivider()
+                ChromeRow(title: "Auto-switch account on usage limit", detail: "When another signed-in account of the same provider has headroom, opens a new thread on that account and continues automatically") {
+                    SettingsSwitch(label: "Auto-switch account on usage limit", isOn: $settings.autoSwitchAccountOnLimit)
+                }
+                ChromeRowDivider()
                 ChromeRow(
                     title: "Show a usage panel",
                     detail: "The plan's limits and credits in a floating panel beside every chat, for the model in use or a pair's two; the usage popover's pop-out button switches it on as well, and it keeps the corner it was last dragged to"

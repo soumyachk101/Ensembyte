@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Core message, provider, and continuation checkpoint values.
- * [OUTPUT]: Defines transcript entries, turn records, and thread records with recovery evidence and unsent handoff metadata.
+ * [OUTPUT]: Defines transcript entries, turn records, and thread records with recovery evidence, unsent handoff metadata, and visited-account chains.
  * [POS]: Supplies the conversation schema to runtime, storage, and timeline views.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -465,6 +465,7 @@ struct ThreadDocument: Codable, Equatable, Sendable {
     var continuation: ThreadContinuation? = nil
     var continuationCheckpoint: ContinuationCheckpoint? = nil
     var handoffDraft: ContinuationHandoffIntent? = nil
+    var handoffVisitedAccountIDs: [UUID]? = nil
 
     init(threadID: UUID) {
         self.threadID = threadID
@@ -490,5 +491,11 @@ struct ThreadDocument: Codable, Equatable, Sendable {
         }
         let storedDraft: ContinuationHandoffIntent? = container.value(.handoffDraft, default: nil)
         handoffDraft = storedDraft?.destinationThreadID == threadID ? storedDraft : nil
+        let visited: [UUID]? = container.value(.handoffVisitedAccountIDs, default: nil)
+        if let visited, visited.count <= ContinuationHandoffIntent.maxVisitedAccounts {
+            handoffVisitedAccountIDs = visited
+        } else {
+            handoffVisitedAccountIDs = nil
+        }
     }
 }

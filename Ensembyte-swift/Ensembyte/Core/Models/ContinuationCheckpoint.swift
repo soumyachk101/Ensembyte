@@ -7,36 +7,55 @@
 import Foundation
 
 struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
+    static let maxVisitedAccounts = 16
+
     let sourceThreadID: UUID
     let sourceCheckpointID: UUID
     let destinationThreadID: UUID
     let destinationAccountID: UUID
     let destinationProvider: ProviderKind
     let draftText: String
+    let autoStart: Bool
+    let visitedAccountIDs: [UUID]
+
+    private enum CodingKeys: String, CodingKey {
+        case sourceThreadID, sourceCheckpointID, destinationThreadID, destinationAccountID
+        case destinationProvider, draftText, autoStart, visitedAccountIDs
+    }
 
     init?(sourceThreadID: UUID, sourceCheckpointID: UUID, destinationThreadID: UUID,
-          destinationAccountID: UUID, destinationProvider: ProviderKind, draftText: String) {
+          destinationAccountID: UUID, destinationProvider: ProviderKind, draftText: String,
+          autoStart: Bool = false, visitedAccountIDs: [UUID] = []) {
         guard destinationThreadID != sourceThreadID, destinationProvider.supportsAccounts,
               draftText.utf8.count <= 17_000,
               !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              Self.sanitized(draftText) == draftText else { return nil }
+              Self.sanitized(draftText) == draftText,
+              visitedAccountIDs.count <= Self.maxVisitedAccounts,
+              Set(visitedAccountIDs).count == visitedAccountIDs.count,
+              !visitedAccountIDs.contains(destinationAccountID) else { return nil }
         self.sourceThreadID = sourceThreadID
         self.sourceCheckpointID = sourceCheckpointID
         self.destinationThreadID = destinationThreadID
         self.destinationAccountID = destinationAccountID
         self.destinationProvider = destinationProvider
         self.draftText = draftText
+        self.autoStart = autoStart
+        self.visitedAccountIDs = visitedAccountIDs
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let autoStart = try container.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
+        let visited = try container.decodeIfPresent([UUID].self, forKey: .visitedAccountIDs) ?? []
         guard let intent = try Self(
             sourceThreadID: container.decode(UUID.self, forKey: .sourceThreadID),
             sourceCheckpointID: container.decode(UUID.self, forKey: .sourceCheckpointID),
             destinationThreadID: container.decode(UUID.self, forKey: .destinationThreadID),
             destinationAccountID: container.decode(UUID.self, forKey: .destinationAccountID),
             destinationProvider: container.decode(ProviderKind.self, forKey: .destinationProvider),
-            draftText: container.decode(String.self, forKey: .draftText)
+            draftText: container.decode(String.self, forKey: .draftText),
+            autoStart: autoStart,
+            visitedAccountIDs: visited
         ) else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
                                                     debugDescription: "Invalid continuation handoff intent"))
@@ -44,9 +63,28 @@ struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
         self = intent
     }
 
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(sourceThreadID, forKey: .sourceThreadID)
+        try container.encode(sourceCheckpointID, forKey: .sourceCheckpointID)
+        try container.encode(destinationThreadID, forKey: .destinationThreadID)
+        try container.encode(destinationAccountID, forKey: .destinationAccountID)
+        try container.encode(destinationProvider, forKey: .destinationProvider)
+        try container.encode(draftText, forKey: .draftText)
+        if autoStart {
+            try container.encode(true, forKey: .autoStart)
+        }
+        if !visitedAccountIDs.isEmpty {
+            try container.encode(visitedAccountIDs, forKey: .visitedAccountIDs)
+        }
+    }
+
     func makeDestinationDocument() -> ThreadDocument {
         var document = ThreadDocument(threadID: destinationThreadID)
         document.handoffDraft = self
+        if !visitedAccountIDs.isEmpty {
+            document.handoffVisitedAccountIDs = visitedAccountIDs
+        }
         return document
     }
 

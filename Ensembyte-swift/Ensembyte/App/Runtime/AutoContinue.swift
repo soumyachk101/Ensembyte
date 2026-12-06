@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses account-bound limit events, persisted thread checkpoints, and a clock.
- * [OUTPUT]: Schedules, cancels, and reconciles continuation without replaying an uncertain send.
- * [POS]: Owns continuation timers and handoff consent in the app runtime.
+ * [INPUT]: Uses account-bound limit events, persisted thread checkpoints, live provider account status, and a clock.
+ * [OUTPUT]: Switches automatically to an unvisited signed-in account with headroom when opted in, or schedules/reconciles same-account waits without ping-pong loops.
+ * [POS]: Owns continuation timers, automatic failover selection, and handoff consent in the app runtime.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -33,29 +33,37 @@ final class AutoContinue {
     @ObservationIgnored private weak var app: AppModel?
     @ObservationIgnored private let now: () -> Date
     @ObservationIgnored private let sleep: (Duration) async throws -> Void
+    @ObservationIgnored private let refreshAccounts: (@MainActor (ProviderKind) async -> Void)?
+    @ObservationIgnored private var accountCooldowns = AccountCooldownTracker()
     @ObservationIgnored private var noted: [UUID: LimitSignal] = [:]
     @ObservationIgnored private var waits: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var waitTokens: [UUID: UUID] = [:]
     @ObservationIgnored private var reconciling = false
 
     init(app: AppModel, now: @escaping () -> Date = Date.init,
-         sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+         sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+         refreshAccounts: (@MainActor (ProviderKind) async -> Void)? = nil) {
         self.app = app
         self.now = now
         self.sleep = sleep
+        self.refreshAccounts = refreshAccounts
     }
 
     func noteLimit(_ threadID: UUID, resetsAt: Date?) {
         guard let runtime = app?.existingRuntime(for: threadID), let owner = runtime.continuationOwner,
               let turnID = runtime.continuationSourceTurnID else { return }
         let reset = resetsAt.flatMap { $0 > now() ? $0 : nil }
+        if let accountID = owner.accountID {
+            accountCooldowns.markLimited(accountID, resetsAt: reset, now: now(), margin: Self.margin)
+        }
         if let existing = noted[threadID], existing.owner == owner, existing.sourceTurnID == turnID,
            existing.reset != nil, reset == nil { return }
         noted[threadID] = LimitSignal(owner: owner, sourceTurnID: turnID, reset: reset)
     }
 
     func turnFinished(_ threadID: UUID, status: TurnStatus, continues: Bool) -> Bool {
-        guard let note = noted.removeValue(forKey: threadID), let app, app.settings.autoContinueAfterLimit,
+        guard let note = noted.removeValue(forKey: threadID), let app,
+              app.settings.autoContinueAfterLimit || app.settings.autoSwitchAccountOnLimit,
               status == .failed, !continues, let thread = app.thread(threadID),
               !thread.isHydraHead, !thread.isArchived, let runtime = app.existingRuntime(for: threadID),
               runtime.turns.last?.id == note.sourceTurnID, note.owner == runtime.continuationOwner else { return false }
@@ -65,8 +73,41 @@ final class AutoContinue {
             guard let self, let runtime else { return }
             let reset: Date?
             if let reported = note.reset { reset = reported } else { reset = await self.readResetTime(note.owner) }
-            guard self.isCurrent(threadID, token), runtime.continuationOwner == note.owner,
+            guard self.isCurrent(threadID, token), let app = self.app, runtime.continuationOwner == note.owner,
                   runtime.turns.last?.id == note.sourceTurnID, !runtime.isRunning else { return }
+            if let sourceAccountID = note.owner.accountID {
+                self.accountCooldowns.markLimited(sourceAccountID, resetsAt: reset, now: self.now(), margin: Self.margin)
+            }
+            if app.settings.autoSwitchAccountOnLimit, note.owner.provider.supportsAccounts,
+               let sourceAccountID = note.owner.accountID {
+                if await self.tryAutoSwitch(
+                    runtime: runtime, threadID: threadID, note: note, sourceAccountID: sourceAccountID, token: token
+                ) {
+                    return
+                }
+                guard self.isCurrent(threadID, token), let currentApp = self.app,
+                      runtime.continuationOwner == note.owner,
+                      runtime.turns.last?.id == note.sourceTurnID, !runtime.isRunning else { return }
+                if !currentApp.settings.autoContinueAfterLimit {
+                    let checkpoint = ContinuationCheckpoint(
+                        id: UUID(), sourceTurnID: note.sourceTurnID, provider: note.owner.provider,
+                        accountID: note.owner.accountID, providerSessionID: note.owner.providerSessionID,
+                        waitDeadline: nil, expiresAt: nil, principal: note.owner.principal
+                    )
+                    let written = await runtime.writeContinuation(checkpoint, replacing: runtime.continuationCheckpoint)
+                    guard self.isCurrent(threadID, token) else { return }
+                    guard written else {
+                        self.showRecovery(threadID, checkpoint: checkpoint, message: "The continuation wait could not be saved.")
+                        return
+                    }
+                    self.notice(threadID, .warning,
+                                "Usage limit reached. No other signed-in account has headroom for automatic switching; this session needs manual continuation.",
+                                checkpoint: checkpoint)
+                    self.notifyUsageLimit(threadID)
+                    return
+                }
+            }
+            guard self.app?.settings.autoContinueAfterLimit == true else { return }
             let supportsResume = note.owner.accountID != nil && note.owner.principal != nil && note.owner.provider == .codex
             let deadline = supportsResume ? reset.map { max($0.addingTimeInterval(Self.margin), self.now().addingTimeInterval(5)) } : nil
             let checkpoint = ContinuationCheckpoint(
@@ -113,21 +154,181 @@ final class AutoContinue {
         guard let app, let thread = app.thread(threadID), let project = app.project(thread.projectID),
               let runtime = app.existingRuntime(for: threadID), let checkpoint = runtime.continuationCheckpoint,
               !runtime.isRunning, checkpoint.id == checkpointID, checkpoint.state == .waiting else { return nil }
+        let gitState = await gitStateSummary(for: thread, project: project)
+        guard runtime.continuationCheckpoint == checkpoint, app.thread(threadID)?.projectID == thread.projectID else { return nil }
+        let completedTools = completedToolCount(in: runtime, turnID: checkpoint.sourceTurnID)
+        return LimitHandoff(sourceThreadID: threadID, checkpointID: checkpointID, provider: checkpoint.provider,
+                            sourceAccountID: checkpoint.accountID, completedTools: completedTools, gitState: gitState)
+    }
+
+    private func gitStateSummary(for thread: ChatThread, project: Project) async -> String {
         let git = Git(thread.worktreePath ?? project.path)
         let gitStatus = await git.status()
         let revision = (try? await git.output(["rev-parse", "--verify", "HEAD"]))?.trimmed
         let shortRevision = revision.flatMap { value in
             value.range(of: #"^[0-9a-f]{40,64}$"#, options: .regularExpression) == nil ? nil : String(value.prefix(12))
         }
-        guard runtime.continuationCheckpoint == checkpoint, app.thread(threadID)?.projectID == thread.projectID else { return nil }
-        let gitState = gitStatus.map { "HEAD \(shortRevision ?? "unavailable"), \($0.changedFiles) changed paths." }
+        return gitStatus.map { "HEAD \(shortRevision ?? "unavailable"), \($0.changedFiles) changed paths." }
             ?? "Git status is unavailable."
-        let completedTools = runtime.entries.count { entry in
-            guard entry.turnID == checkpoint.sourceTurnID, case .tool(let call) = entry.item.content else { return false }
+    }
+
+    private func completedToolCount(in runtime: ThreadRuntime, turnID: UUID) -> Int {
+        runtime.entries.count { entry in
+            guard entry.turnID == turnID, case .tool(let call) = entry.item.content else { return false }
             return call.status == .completed
         }
-        return LimitHandoff(sourceThreadID: threadID, checkpointID: checkpointID, provider: checkpoint.provider,
-                            sourceAccountID: checkpoint.accountID, completedTools: completedTools, gitState: gitState)
+    }
+
+    private func performAccountRefresh(_ provider: ProviderKind) async {
+        if let refreshAccounts {
+            await refreshAccounts(provider)
+        } else if let app {
+            await app.providers.refreshAccounts(provider, force: true)
+        }
+    }
+
+    private func tryAutoSwitch(
+        runtime: ThreadRuntime,
+        threadID: UUID,
+        note: LimitSignal,
+        sourceAccountID: UUID,
+        token: UUID
+    ) async -> Bool {
+        guard let app, let thread = app.thread(threadID), !thread.isHydraHead, !thread.isArchived,
+              let project = app.project(thread.projectID) else { return false }
+        let priorVisited = runtime.handoffVisitedAccountIDs
+        guard priorVisited.count < AutoSwitchPolicy.maxHopCount else { return false }
+        if case .claimed = runtime.continuationCheckpoint?.state { return false }
+
+        let gitState = await gitStateSummary(for: thread, project: project)
+        await performAccountRefresh(note.owner.provider)
+
+        guard isCurrent(threadID, token), let app = self.app, app.settings.autoSwitchAccountOnLimit,
+              let currentThread = app.thread(threadID), !currentThread.isHydraHead, !currentThread.isArchived,
+              currentThread.projectID == thread.projectID, runtime.continuationOwner == note.owner,
+              runtime.turns.last?.id == note.sourceTurnID, !runtime.isRunning,
+              runtime.continuationCheckpoint?.approvedHandoff == nil else { return false }
+        if case .claimed = runtime.continuationCheckpoint?.state { return false }
+
+        let currentNow = now()
+        accountCooldowns.pruneExpired(at: currentNow)
+        let provider = note.owner.provider
+        let providerAccounts = app.providers.accounts.accounts(for: provider)
+        let exposesLimits = PlanLimitsReader.exposesLimits(provider)
+        let candidates: [AutoSwitchCandidate] = providerAccounts.map { account in
+            let state = app.providers.accountState(account.id)
+            if account.id != sourceAccountID {
+                accountCooldowns.clearIfRecovered(
+                    account.id,
+                    peakPercent: state.peakPercent,
+                    usageObservedAt: state.usageObservedAt
+                )
+            }
+            let exhausted = (account.id == sourceAccountID) || accountCooldowns.isLimited(account.id, at: currentNow)
+            return AutoSwitchCandidate(
+                account: account,
+                auth: state.auth,
+                peakPercent: state.peakPercent,
+                usageObservedAt: state.usageObservedAt,
+                exhausted: exhausted
+            )
+        }
+        guard let fallback = AutoSwitchPolicy.selectFallback(
+            for: provider,
+            sourceAccountID: sourceAccountID,
+            visitedAccountIDs: priorVisited,
+            candidates: candidates,
+            exposesLimits: exposesLimits,
+            now: currentNow
+        ), app.providers.isLiveAccount(fallback),
+           app.providers.accountState(fallback.id).auth != .signedOut else {
+            return false
+        }
+
+        let existingCheckpoint = runtime.continuationCheckpoint
+        let baseCheckpoint: ContinuationCheckpoint
+        if let existing = existingCheckpoint,
+           existing.state == .waiting,
+           existing.owner == note.owner,
+           existing.sourceTurnID == note.sourceTurnID,
+           existing.pendingHandoff == nil,
+           existing.approvedHandoff == nil {
+            baseCheckpoint = existing
+        } else {
+            let created = ContinuationCheckpoint(
+                id: UUID(),
+                sourceTurnID: note.sourceTurnID,
+                provider: provider,
+                accountID: note.owner.accountID,
+                providerSessionID: note.owner.providerSessionID,
+                waitDeadline: nil,
+                expiresAt: nil,
+                principal: note.owner.principal
+            )
+            guard await runtime.writeContinuation(created, replacing: existingCheckpoint),
+                  let committed = runtime.continuationCheckpoint,
+                  committed.id == created.id else {
+                return false
+            }
+            baseCheckpoint = committed
+        }
+
+        guard isCurrent(threadID, token),
+              let latestApp = self.app,
+              latestApp.settings.autoSwitchAccountOnLimit,
+              latestApp.providers.isLiveAccount(fallback),
+              latestApp.providers.accountState(fallback.id).auth != .signedOut,
+              runtime.continuationOwner == note.owner,
+              runtime.turns.last?.id == note.sourceTurnID,
+              !runtime.isRunning else {
+            return false
+        }
+
+        let completedTools = completedToolCount(in: runtime, turnID: note.sourceTurnID)
+        let handoff = LimitHandoff(
+            sourceThreadID: threadID,
+            checkpointID: baseCheckpoint.id,
+            provider: provider,
+            sourceAccountID: sourceAccountID,
+            completedTools: completedTools,
+            gitState: gitState
+        )
+        let accountPaths = providerAccounts.compactMap(\.home)
+        let secrets = [note.owner.providerSessionID] + accountPaths
+        let objective = AutoSwitchDraftBuilder.objective(
+            fromSourcePrompt: runtime.autoSwitchSourcePrompt,
+            threadTitle: currentThread.title,
+            excluding: secrets
+        )
+        let remaining = AutoSwitchDraftBuilder.remainingWork(completedTools: completedTools)
+        let visited = AutoSwitchDraftBuilder.mergedVisitedAccounts(
+            sourceAccountID: sourceAccountID,
+            existing: priorVisited
+        )
+        guard let proposed = handoff.intent(
+            to: fallback.id,
+            destinationThreadID: UUID(),
+            objective: objective,
+            remaining: remaining,
+            sourceProviderSessionID: baseCheckpoint.providerSessionID,
+            accountHomePaths: accountPaths,
+            autoStart: true,
+            visitedAccountIDs: visited
+        ) else {
+            return false
+        }
+
+        var approved = baseCheckpoint
+        guard let intent = approved.approveHandoff(proposed, expectedOwner: baseCheckpoint.owner),
+              await runtime.writeContinuation(approved, replacing: baseCheckpoint),
+              let committed = runtime.continuationCheckpoint,
+              committed.approvedHandoff == intent,
+              await recoverHandoff(runtime, checkpoint: committed, intent: intent, projectID: project.id) else {
+            return false
+        }
+        notice(threadID, .info, "Usage limit reached. Switched automatically to \(fallback.title).", checkpoint: committed)
+        notifyUsageLimit(threadID)
+        return true
     }
 
     func approveHandoff(_ handoff: LimitHandoff, to accountID: UUID, objective: String, remaining: String) async -> UUID? {
@@ -157,12 +358,29 @@ final class AutoContinue {
     private func recoverHandoff(_ runtime: ThreadRuntime, checkpoint: ContinuationCheckpoint,
                                 intent: ContinuationHandoffIntent, projectID: UUID) async -> Bool {
         guard let app, intent.sourceThreadID == runtime.threadID, checkpoint.approvedHandoff == intent else { return false }
-        if checkpoint.pendingHandoff == nil { return app.thread(intent.destinationThreadID) != nil }
+        if checkpoint.pendingHandoff == nil {
+            guard app.thread(intent.destinationThreadID) != nil else { return false }
+            if intent.autoStart {
+                app.selectedThreadID = intent.destinationThreadID
+                let destination = app.runtime(for: intent.destinationThreadID)
+                await destination.ensureLoaded()
+                await destination.sendHandoffTurnIfReady()
+            }
+            return true
+        }
         guard await app.ensureHandoffDestination(intent, projectID: projectID) else { return false }
         var completed = checkpoint
         guard completed.markHandoffDraftCreated(destinationThreadID: intent.destinationThreadID) else { return false }
         let recorded = await runtime.writeContinuation(completed, replacing: checkpoint)
-        if recorded { outcomes[runtime.threadID] = .handedOff(intent.destinationThreadID) }
+        if recorded {
+            outcomes[runtime.threadID] = .handedOff(intent.destinationThreadID)
+            if intent.autoStart {
+                app.selectedThreadID = intent.destinationThreadID
+                let destination = app.runtime(for: intent.destinationThreadID)
+                await destination.ensureLoaded()
+                await destination.sendHandoffTurnIfReady()
+            }
+        }
         return recorded
     }
 
@@ -185,6 +403,16 @@ final class AutoContinue {
                 guard runtime.continuationCheckpoint == restored else { continue }
                 _ = await recoverHandoff(runtime, checkpoint: restored, intent: intent, projectID: source.projectID)
                 continue
+            }
+            if let intent = restored.approvedHandoff, intent.autoStart,
+               app.settings.autoSwitchAccountOnLimit,
+               let destThread = app.thread(intent.destinationThreadID),
+               !destThread.isArchived, destThread.lastStatus == nil {
+                let destination = app.runtime(for: intent.destinationThreadID)
+                await destination.ensureLoaded()
+                if destination.turns.isEmpty, destination.hasHandoffDraft {
+                    await destination.sendHandoffTurnIfReady()
+                }
             }
             switch restored.state {
             case .cancelled, .completed: continue

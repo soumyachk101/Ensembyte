@@ -1295,12 +1295,27 @@ final class AppModel {
             guard existing.projectID == projectID else { return false }
         }
         guard await DiskWriter.shared.prepareHandoffDestination(intent), project(projectID) != nil else { return false }
+        let sourceAccountID = thread(intent.sourceThreadID)?.providerAccountID
         if thread(intent.destinationThreadID) == nil {
+            let source = intent.autoStart ? thread(intent.sourceThreadID) : nil
             var destination = ChatThread(projectID: projectID, provider: intent.destinationProvider,
-                                         model: providers.defaultModel(for: intent.destinationProvider)?.id,
-                                         effort: nil, runtimeMode: .supervised)
+                                         model: source?.model ?? providers.defaultModel(for: intent.destinationProvider)?.id,
+                                         effort: source?.effort,
+                                         runtimeMode: source?.runtimeMode ?? .supervised,
+                                         fastMode: source?.fastMode ?? false)
             destination.id = intent.destinationThreadID
             destination.providerAccountID = intent.destinationAccountID
+            if let source {
+                destination.speedTier = source.speedTier
+                destination.hydraEnabled = source.hydraEnabled
+                destination.hydraThreadMode = source.hydraThreadMode
+                destination.singleAgentMode = source.singleAgentMode
+                if !source.isHydraHead, let worktree = source.worktreePath,
+                   FileManager.default.fileExists(atPath: worktree) {
+                    destination.worktreePath = worktree
+                    destination.branch = source.branch
+                }
+            }
             threads.append(destination)
         }
         guard thread(intent.destinationThreadID)?.projectID == projectID else { return false }
@@ -1310,6 +1325,11 @@ final class AppModel {
         do {
             try await DiskWriter.shared.writeOrThrow(library, to: Storage.libraryURL)
             lastLibrarySave = .now
+            if intent.autoStart,
+               let activeID = providers.accounts.activeAccount(for: intent.destinationProvider)?.id,
+               activeID == sourceAccountID {
+                providers.accounts.select(intent.destinationAccountID)
+            }
             return thread(intent.destinationThreadID)?.projectID == projectID
         } catch {
             return false
@@ -1743,8 +1763,11 @@ final class AppModel {
         threads.removeAll { $0.id == id }
         if thread.hydra?.graphTaskID == nil, let project = project(thread.projectID) {
             let git = Git(project.path)
-            // A head's copy of the checkout was Ensembyte's to make, so it always goes.
-            let worktree = removeWorktree || thread.hydra?.hasOwnCopy == true ? thread.worktreePath : nil
+            // A head's copy of the checkout was Ensembyte's to make, so it always goes unless another thread shares it.
+            let candidateWorktree = removeWorktree || thread.hydra?.hasOwnCopy == true ? thread.worktreePath : nil
+            let worktree = candidateWorktree.flatMap { path in
+                threads.contains(where: { $0.id != id && $0.worktreePath == path }) ? nil : path
+            }
             Task {
                 await git.deleteCheckpoints(thread: id)
                 if let worktree { try? await git.removeWorktree(at: worktree) }

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the source checkpoint identity, approved user text, and a read-only Git summary.
- * [OUTPUT]: Builds a bounded draft and binds it to the approved destination in a handoff intent.
+ * [OUTPUT]: Builds a bounded draft and binds it to the approved destination in an unsent or auto-start handoff intent.
  * [POS]: Converts the runtime handoff preview into the data Core can persist and restore.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -15,14 +15,17 @@ struct LimitHandoff: Sendable {
     let gitState: String
 
     func intent(to accountID: UUID, destinationThreadID: UUID, objective: String, remaining: String,
-                sourceProviderSessionID: String, accountHomePaths: [String] = []) -> ContinuationHandoffIntent? {
+                sourceProviderSessionID: String, accountHomePaths: [String] = [],
+                autoStart: Bool = false, visitedAccountIDs: [UUID] = []) -> ContinuationHandoffIntent? {
         guard accountID != sourceAccountID,
               !sourceProviderSessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return ContinuationHandoffIntent(sourceThreadID: sourceThreadID, sourceCheckpointID: checkpointID,
             destinationThreadID: destinationThreadID, destinationAccountID: accountID, destinationProvider: provider,
             draftText: draft(objective: objective, remaining: remaining,
-                             excluding: [sourceProviderSessionID] + accountHomePaths))
+                             excluding: [sourceProviderSessionID] + accountHomePaths),
+            autoStart: autoStart,
+            visitedAccountIDs: visitedAccountIDs)
     }
 
     func draft(objective: String, remaining: String, excluding secrets: [String] = []) -> String {

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider sessions, lifecycle gates, DiskWriter, and workspace services.
- * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, and scopes Mission Control actions to the displayed goal.
+ * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, dispatches opt-in automatic account handoffs safely, and scopes Mission Control actions to the displayed goal.
  * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -236,7 +236,9 @@ final class ThreadRuntime {
     /// (see `startTurn`), and never becomes part of the user's own message or draft.
     private(set) var continuation: ThreadContinuation?
     private(set) var continuationCheckpoint: ContinuationCheckpoint?
+    private(set) var handoffVisitedAccountIDs: [UUID] = []
     private var persistedHandoffDraft: ContinuationHandoffIntent?
+    @ObservationIgnored private var autoHandoffDispatched = false
     @ObservationIgnored private var writingContinuation = false
     @ObservationIgnored private var continuationWriteUnconfirmed = false
     private(set) var phase: RuntimePhase = .idle
@@ -762,9 +764,15 @@ final class ThreadRuntime {
         usage = usage ?? document.usage
         continuation = document.continuation ?? continuation
         continuationCheckpoint = document.continuationCheckpoint ?? continuationCheckpoint
+        if let visited = document.handoffVisitedAccountIDs {
+            handoffVisitedAccountIDs = visited
+        }
         if let handoff = document.handoffDraft, handoff.destinationThreadID == threadID,
            thread?.providerAccountID == handoff.destinationAccountID, thread?.provider == handoff.destinationProvider {
             persistedHandoffDraft = handoff
+            if !handoff.visitedAccountIDs.isEmpty {
+                handoffVisitedAccountIDs = handoff.visitedAccountIDs
+            }
             if draft.isEmpty { draft.text = handoff.draftText }
         }
         followUps = document.followUps.filter { !$0.isEmpty } + followUps
@@ -989,6 +997,25 @@ final class ThreadRuntime {
             if case .user(let message) = entry.item.content, !message.isFromHydra, !message.isHydraBrief { return message.text }
             return nil
         }
+    }
+
+    var autoSwitchSourcePrompt: String? {
+        if let turnID = turns.last?.id,
+           let turnEntry = entries.last(where: { entry in
+               guard entry.turnID == turnID, case .user(let message) = entry.item.content else { return false }
+               return !message.isFromHydra && !message.isHydraBrief
+           }),
+           case .user(let message) = turnEntry.item.content {
+            let trimmed = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        for entry in entries.reversed() {
+            guard case .user(let message) = entry.item.content,
+                  !message.isFromHydra, !message.isHydraBrief else { continue }
+            let trimmed = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
     }
 
     var hasSentPrompts: Bool {
@@ -5353,6 +5380,26 @@ final class ThreadRuntime {
         await startTurn(text: AutoContinue.continueMessage, attachments: [], continuationTurnID: id)
     }
 
+    /// Dispatches a persisted automatic-switch handoff turn once on an empty destination thread.
+    func sendHandoffTurnIfReady() async {
+        await ensureLoaded()
+        guard !autoHandoffDispatched, phase == .idle, !isReverting, !isRecoveringProviderTurn,
+              !historyWriteBlocked, turns.isEmpty, !hasSentPrompts,
+              let thread, !thread.isArchived,
+              let handoff = persistedHandoffDraft, handoff.autoStart,
+              handoff.destinationThreadID == threadID,
+              thread.providerAccountID == handoff.destinationAccountID,
+              thread.provider == handoff.destinationProvider else { return }
+        let outgoing = handoff.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !outgoing.isEmpty else { return }
+        autoHandoffDispatched = true
+        draft = ComposerDraft()
+        await startTurn(text: outgoing, attachments: [])
+        if turns.isEmpty, persistedHandoffDraft == handoff {
+            autoHandoffDispatched = false
+        }
+    }
+
     private var hydraAllowsAutomaticContinuation: Bool {
         HydraGraphHeadLifecycle.allowsAutomaticContinuation(isGraphHead: thread?.hydra?.graphTaskID != nil)
     }
@@ -5583,6 +5630,7 @@ final class ThreadRuntime {
         head.continuation = continuation
         head.continuationCheckpoint = continuationCheckpoint
         head.handoffDraft = persistedHandoffDraft
+        head.handoffVisitedAccountIDs = handoffVisitedAccountIDs.isEmpty ? nil : handoffVisitedAccountIDs
         head.followUps = followUps
         head.hydraMerges = hydraMerges
         head.saveRevision = .init(writerID: saveWriterID, sequence: saveRevision)
@@ -5596,6 +5644,7 @@ final class ThreadRuntime {
         document.turns = turns
         document.usage = usage
         document.continuation = continuation
+        document.handoffVisitedAccountIDs = handoffVisitedAccountIDs.isEmpty ? nil : handoffVisitedAccountIDs
         document.followUps = followUps
         document.hydraMerges = hydraMerges
         return document
