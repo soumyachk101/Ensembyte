@@ -3,6 +3,7 @@
 
 The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte app host. The synchronized EnsembyteCoreTests group registers Swift files with the test target.
 - AccountSessionOwnershipTests.swift checks account selection during session reuse and reset waits, new session ownership, retired startup completion, and account-bound Codex history recovery with local provider fixtures.
+- AutoSwitchAccountTests.swift checks automatic account failover selection, cooldowns, hop/ping-pong prevention, secret sanitization, duplicate-identity/stale-usage guards, follow-up preservation, multi-account failover execution, crash recovery, Hydra/worktree preservation, and 2,500-user / concurrent-burst load simulations.
 - ArtifactFilePreviewTests.swift verifies workspace boundaries, same-thread attachment evidence, file limits, keyboard/VoiceOver PDF page navigation and labels, popover focus restoration, and PDF page rendering from authorized data.
 - BoundProviderSessionTests.swift covers legacy account bindings, exact resume, and unavailable account behavior with synthetic providers.
 - CodexApprovalOwnershipTests.swift checks that Codex requests and responses stay bound to the active upstream thread and turn.

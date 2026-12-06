@@ -2,8 +2,9 @@
 > L2 | Parent: ../../../../AGENTS.md
 
 - AntiSlopPolicy.swift defines output style guidance for provider prompts.
+- AutoSwitchPolicy.swift selects eligible fallback accounts, tracks rate-limit cooldowns, and builds sanitized hop chains without ping-pong loops.
 - Browser.swift validates browser addresses and routes links to the browser panel.
-- ContinuationCheckpoint.swift records account-bound waits, claims, and authorized handoff drafts.
+- ContinuationCheckpoint.swift records account-bound waits, claims, and authorized manual or automatic handoff intents.
 - FileChangeSummary.swift counts file changes for turn summaries.
 - GitHub.swift defines GitHub resource, authentication, and redacted error models.
 - Hydra.swift defines Hydra configuration, head records, delegation briefs, and prompt admission.

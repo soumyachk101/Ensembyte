@@ -2,6 +2,15 @@
 
 All notable changes to Ensembyte for macOS are documented here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the release tags without the `v`.
 
+## [1.1.22] - 2026-12-06
+
+### Multi-Account & Continuation
+- **Opt-In Automatic Account Failover (`AppSettings`, `SettingsView`, `AutoContinue`, `ThreadRuntime`)**: Added opt-in `"Auto-switch account on usage limit"` handling that automatically selects an unvisited signed-in account with headroom, binds a sanitized handoff thread, preserves queued follow-ups, and resumes execution seamlessly—falling back to same-account wait or manual notice when exhausted.
+
+### Security, Reliability & Concurrency
+- **Anti-Loop Guards & Principal Verification (`AutoSwitchPolicy`, `AccountCooldownTracker`, `ProviderRegistry+Accounts`)**: Enforces a 4-hop cap, persistent deduplicated `visitedAccountIDs`, quota freshness and probe-failure validation, normalized email and `ProviderAccountPrincipal` deduplication, and wake/restart verification of destination account health before auto-start.
+- **Burst Failover Spread & Secret Redaction (`AutoContinue`, `ThreadRuntime`, `AppModel`, `ContinuationCheckpoint`)**: Linearizes concurrent sweeps with in-flight slot reservations to spread multi-thread failovers evenly, prevents follow-ups or Hydra leads with active children from misrouting, avoids background selection hijacking, hardens key/AWS/database-URL sanitization with pre-compiled regexes, and canonicalizes shared worktree checks on deletion.
+
 ## [1.1.21] - 2026-12-06
 
 ### Code & Search

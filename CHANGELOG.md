@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The umbrella version tracks cross-project work. Each subproject (Ensembyte-swift,
 Ensembyte-rust) keeps its own changelog for platform-specific changes.
 
+## [1.1.22] - 2026-12-06
+
+Ensembyte 1.1.22 introduces opt-in automatic multi-account failover on provider usage limits (`AutoSwitchPolicy`, `AutoContinue`, `ThreadRuntime`), preserving context safely across accounts while preventing ping-pong loops, thundering herds, and credential leakage.
+
+### macOS Updates (`Ensembyte-swift/`)
+- **Opt-In Automatic Account Switching (`AppSettings`, `SettingsView`, `AutoContinue`, `ThreadRuntime`)**: Added `"Auto-switch account on usage limit"` (disabled by default) in Settings to automatically hand off conversations cleanly to an unvisited signed-in account of the same provider with spare quota headroom and start the continuation turn automatically.
+- **Anti-Loop Policy, Freshness & Principal Binding (`AutoSwitchPolicy`, `AccountCooldownTracker`, `ProviderRegistry+Accounts`)**: Enforces a 4-hop chain limit (`visitedAccountIDs` deduplicated in `ThreadDocument`), per-account reset-bounded cooldowns with stale-probe rejection (`maxUsageAge` + `lastUsageReadFailed`), normalized email and Codex `ProviderAccountPrincipal` deduplication, and destination verification before crash/wake dispatch.
+- **Burst Serialization, Follow-Up & Worktree Safety (`AutoContinue`, `ThreadRuntime`, `AppModel`, `ContinuationCheckpoint`)**: Linearizes concurrent account sweeps and spreads load across healthy slots using in-flight reservations, prevents queued follow-ups from firing on spent accounts, preserves active background focus and running Hydra leads, hardens secret/key/URL redaction with pre-compiled regex rules, and canonicalizes shared worktree deletion guards.
+
 ## [1.1.21] - 2026-12-06
 
 Ensembyte 1.1.21 delivers native code navigation, local LSP integration, full-text conversation search, unified command palette paging, crash/Hydra goal recovery, scroll/stream performance optimizations, process & SSE security hardening, macOS accessibility polish, and release bundle verification for `Ensembyte-swift`.

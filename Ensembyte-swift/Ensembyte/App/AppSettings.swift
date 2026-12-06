@@ -145,6 +145,7 @@ final class AppSettings {
         static let menuBarSessionStatus = "showsMenuBarSessionStatus"
         static let confirmDelete = "confirmBeforeDeleting"
         static let autoContinueAfterLimit = "autoContinueAfterLimit"
+        static let autoSwitchAccountOnLimit = "autoSwitchAccountOnLimit"
         static let threadFinishAction = "threadFinishAction"
         static let settleSound = "settleSound"
         static let showReasoning = "showReasoning"
@@ -256,6 +257,12 @@ final class AppSettings {
     /// waits for the limit to reset, then tells the agent to continue where it left off.
     var autoContinueAfterLimit: Bool {
         didSet { defaults.set(autoContinueAfterLimit, forKey: Key.autoContinueAfterLimit) }
+    }
+
+    /// When another signed-in account of the same provider has quota headroom and a turn hits
+    /// a usage limit, opens a new thread on that account and carries on automatically.
+    var autoSwitchAccountOnLimit: Bool {
+        didSet { defaults.set(autoSwitchAccountOnLimit, forKey: Key.autoSwitchAccountOnLimit) }
     }
 
     /// What the check on a thread row, ⇧⌘⌫ and the palette's finish action do.
@@ -906,6 +913,7 @@ final class AppSettings {
         showsMenuBarSessionStatus = defaults.object(forKey: Key.menuBarSessionStatus) as? Bool ?? false
         confirmBeforeDeleting = defaults.object(forKey: Key.confirmDelete) as? Bool ?? true
         autoContinueAfterLimit = defaults.object(forKey: Key.autoContinueAfterLimit) as? Bool ?? false
+        autoSwitchAccountOnLimit = defaults.object(forKey: Key.autoSwitchAccountOnLimit) as? Bool ?? false
         threadFinishAction = ThreadFinishAction(rawValue: defaults.string(forKey: Key.threadFinishAction) ?? "") ?? .settle
         settleSound = defaults.object(forKey: Key.settleSound) as? Bool ?? true
         showReasoning = defaults.object(forKey: Key.showReasoning) as? Bool ?? false
