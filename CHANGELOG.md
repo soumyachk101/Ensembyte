@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The umbrella version tracks cross-project work. Each subproject (Ensembyte-swift,
 Ensembyte-rust) keeps its own changelog for platform-specific changes.
 
+## [1.1.23] - 2026-12-06
+
+Ensembyte 1.1.23 restores seamless in-app **Update & restart** for GitHub releases by verifying GitHub's immutable release SHA-256 digests and sizes alongside offline Ed25519 manifests, hardened signature continuity checks, and live metadata re-verification.
+
+### macOS Updates (`Ensembyte-swift/`)
+- **Dual-Mode Verified In-App Updater (`UpdateChecker`, `AppUpdater`, `ReleaseManifestVerifier`, `ReleaseUpdatePipeline`, `AboutUpdateViews`)**: Restored one-click **Update & restart** for standard GitHub releases using server-published SHA-256 `digest` and exact byte-length verification while retaining Ed25519 signed manifest priority when `.manifest.json`/`.manifest.sig` sidecars are present.
+- **Hardened Update Integrity & Cache Resistance (`AppUpdater`, `UpdateChecker`)**: Re-fetches release metadata live before digest installation so `UserDefaults` cannot serve stale checksums, prioritizes version- and architecture-specific `.dmg` assets cleanly, merges newer `/releases/latest` asset lists reliably, enforces strict nested code-signature validation flags (`kSecCSStrictValidate`), blocks Developer ID downgrades, and verifies `ReleaseSigningPublicKey.txt` pin continuity across upgrades.
+
 ## [1.1.22] - 2026-12-06
 
 Ensembyte 1.1.22 introduces opt-in automatic multi-account failover on provider usage limits (`AutoSwitchPolicy`, `AutoContinue`, `ThreadRuntime`), preserving context safely across accounts while preventing ping-pong loops, thundering herds, and credential leakage.

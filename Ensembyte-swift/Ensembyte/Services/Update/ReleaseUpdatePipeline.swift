@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses the release verifier and injected sidecar download, image download, and staging operations.
- * [OUTPUT]: Stages a fresh authenticated update and removes transient metadata and image files on all exits.
+ * [INPUT]: Uses the release verifier and injected sidecar/digest verification, image download, and staging operations.
+ * [OUTPUT]: Stages a fresh authenticated update via signed manifest or published GitHub asset digest and cleans up transient files.
  * [POS]: Orders the release operations before AppUpdater hands a staged bundle to the installer.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -53,13 +53,56 @@ enum ReleaseUpdatePipeline {
         stage: @MainActor (URL, ReleaseManifestVerifier.VerifiedRelease) async throws -> URL
     ) async throws -> URL {
         try Task.checkCancellation()
-        let clock = ContinuousClock()
-        let started = clock.now
         let release = try ReleaseManifestVerifier.verifyManifest(
             manifest, signature: signature, trustedPublicKey: trustedPublicKey,
             requirements: requirements, now: now
         )
+        return try await downloadVerifyAndStage(
+            release: release,
+            now: now,
+            temporaryDirectory: temporaryDirectory,
+            download: download,
+            stage: stage
+        )
+    }
 
+    @MainActor
+    static func prepareWithPublishedDigest(
+        artifactName: String,
+        sha256Hex: String?,
+        byteLength: Int64?,
+        requirements: @MainActor () -> ReleaseManifestVerifier.Requirements,
+        now: @MainActor () -> Date = { .now },
+        temporaryDirectory: URL,
+        download: @MainActor (URL, Int64) async throws -> Void,
+        stage: @MainActor (URL, ReleaseManifestVerifier.VerifiedRelease) async throws -> URL
+    ) async throws -> URL {
+        try Task.checkCancellation()
+        let release = try ReleaseManifestVerifier.verifyPublishedDigest(
+            sha256Hex,
+            byteLength: byteLength,
+            artifactName: artifactName,
+            requirements: requirements()
+        )
+        return try await downloadVerifyAndStage(
+            release: release,
+            now: now(),
+            temporaryDirectory: temporaryDirectory,
+            download: download,
+            stage: stage
+        )
+    }
+
+    @MainActor
+    private static func downloadVerifyAndStage(
+        release: ReleaseManifestVerifier.VerifiedRelease,
+        now: Date,
+        temporaryDirectory: URL,
+        download: @MainActor (URL, Int64) async throws -> Void,
+        stage: @MainActor (URL, ReleaseManifestVerifier.VerifiedRelease) async throws -> URL
+    ) async throws -> URL {
+        let clock = ContinuousClock()
+        let started = clock.now
         let attempt = temporaryDirectory.appending(path: "EnsembyteUpdate-\(UUID())", directoryHint: .isDirectory)
         let files = FileManager.default
         try files.createDirectory(at: attempt, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -71,8 +114,10 @@ enum ReleaseUpdatePipeline {
         try Task.checkCancellation()
         let elapsed = started.duration(to: clock.now).components
         let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
-        guard now.addingTimeInterval(seconds) < release.expiresAt else {
-            throw ReleaseManifestVerifier.VerificationError.invalidTimeWindow
+        if let expiresAt = release.expiresAt {
+            guard now.addingTimeInterval(seconds) < expiresAt else {
+                throw ReleaseManifestVerifier.VerificationError.invalidTimeWindow
+            }
         }
         return try await stage(image, release)
     }

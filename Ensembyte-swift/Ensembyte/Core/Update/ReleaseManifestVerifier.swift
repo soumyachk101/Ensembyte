@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses CryptoKit, the installed version floor, an embedded public key, and an update artifact.
- * [OUTPUT]: Authenticates release metadata and validates a bounded read of the actual artifact.
+ * [OUTPUT]: Authenticates signed manifests or GitHub release digests and validates bounded reads of the actual artifact.
  * [POS]: The release trust policy runs before any disk image mount or app staging.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -29,7 +29,7 @@ nonisolated enum ReleaseManifestVerifier {
         let architecture: String
         let artifactName: String
         let byteLength: Int64
-        let expiresAt: Date
+        let expiresAt: Date?
         fileprivate let sha256: String
 
         fileprivate init(manifest: Manifest, expiresAt: Date) {
@@ -39,6 +39,15 @@ nonisolated enum ReleaseManifestVerifier {
             byteLength = manifest.byteLength
             sha256 = manifest.sha256
             self.expiresAt = expiresAt
+        }
+
+        fileprivate init(version: String, architecture: String, artifactName: String, byteLength: Int64, sha256: String) {
+            self.version = version
+            self.architecture = architecture
+            self.artifactName = artifactName
+            self.byteLength = byteLength
+            self.sha256 = sha256
+            expiresAt = nil
         }
     }
 
@@ -80,6 +89,73 @@ nonisolated enum ReleaseManifestVerifier {
         }
     }
 
+    static func isValidSHA256Hex(_ value: String) -> Bool {
+        value.utf8.count == 64
+            && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    static func normalizedSHA256Hex(fromAssetDigest raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let prefix = "sha256:"
+        guard raw.count == prefix.count + 64,
+              raw.prefix(prefix.count).caseInsensitiveCompare(prefix) == .orderedSame else { return nil }
+        let hex = String(raw.dropFirst(prefix.count)).lowercased()
+        return isValidSHA256Hex(hex) ? hex : nil
+    }
+
+    @discardableResult
+    static func verifyVersionFloor(
+        expectedVersion: String,
+        installedVersion: String,
+        lastInstalledVersion: String?
+    ) throws -> AppVersion {
+        guard let version = AppVersion(expectedVersion),
+              expectedVersion == AppVersion.text(ofTag: expectedVersion) else {
+            throw VerificationError.unmatchedRelease
+        }
+        guard let installed = AppVersion(installedVersion), version > installed else {
+            throw VerificationError.staleRelease
+        }
+        if let floor = lastInstalledVersion {
+            guard let lastInstalled = AppVersion(floor), version > lastInstalled else {
+                throw VerificationError.staleRelease
+            }
+        }
+        return version
+    }
+
+    static func verifyPublishedDigest(
+        _ sha256Hex: String?,
+        byteLength: Int64?,
+        artifactName: String,
+        requirements: Requirements
+    ) throws -> VerifiedRelease {
+        guard let sha256Hex = sha256Hex?.lowercased(), isValidSHA256Hex(sha256Hex) else {
+            throw VerificationError.invalidManifest
+        }
+        guard requirements.architecture == "arm64" || requirements.architecture == "x86_64",
+              artifactName == requirements.artifactName,
+              artifactName.hasSuffix(".dmg"),
+              isPathComponent(artifactName) else {
+            throw VerificationError.unmatchedRelease
+        }
+        _ = try verifyVersionFloor(
+            expectedVersion: requirements.expectedVersion,
+            installedVersion: requirements.installedVersion,
+            lastInstalledVersion: requirements.lastInstalledVersion
+        )
+        guard let byteLength, byteLength > 0, byteLength <= requirements.maximumArtifactBytes else {
+            throw VerificationError.invalidArtifactSize
+        }
+        return VerifiedRelease(
+            version: requirements.expectedVersion,
+            architecture: requirements.architecture,
+            artifactName: artifactName,
+            byteLength: byteLength,
+            sha256: sha256Hex
+        )
+    }
+
     static func verifyManifest(
         _ payload: Data,
         signature: Data,
@@ -96,13 +172,10 @@ nonisolated enum ReleaseManifestVerifier {
 
         guard let manifest = try? JSONDecoder().decode(Manifest.self, from: payload),
             manifest.schemaVersion == 1,
-            manifest.sha256.utf8.count == 64,
-            manifest.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+            isValidSHA256Hex(manifest.sha256)
         else { throw VerificationError.invalidManifest }
 
         guard manifest.version == requirements.expectedVersion,
-            let version = AppVersion(manifest.version),
-            manifest.version == AppVersion.text(ofTag: manifest.version),
             manifest.platform == "macos",
             manifest.architecture == requirements.architecture,
             manifest.architecture == "arm64" || manifest.architecture == "x86_64",
@@ -111,14 +184,11 @@ nonisolated enum ReleaseManifestVerifier {
             isPathComponent(manifest.artifactName)
         else { throw VerificationError.unmatchedRelease }
 
-        guard let installed = AppVersion(requirements.installedVersion), version > installed else {
-            throw VerificationError.staleRelease
-        }
-        if let floor = requirements.lastInstalledVersion {
-            guard let lastInstalled = AppVersion(floor), version > lastInstalled else {
-                throw VerificationError.staleRelease
-            }
-        }
+        _ = try verifyVersionFloor(
+            expectedVersion: manifest.version,
+            installedVersion: requirements.installedVersion,
+            lastInstalledVersion: requirements.lastInstalledVersion
+        )
 
         guard manifest.byteLength > 0, manifest.byteLength <= requirements.maximumArtifactBytes else {
             throw VerificationError.invalidArtifactSize
@@ -137,6 +207,10 @@ nonisolated enum ReleaseManifestVerifier {
     /// Checks the opened descriptor before reading. A symlink, directory or special file
     /// cannot substitute for the downloaded image, and an oversized image is never read.
     static func verifyArtifact(at url: URL, release: VerifiedRelease) throws {
+        try verifyArtifact(at: url, expectedByteLength: release.byteLength, expectedSHA256: release.sha256)
+    }
+
+    static func verifyArtifact(at url: URL, expectedByteLength: Int64, expectedSHA256: String) throws {
         try Task.checkCancellation()
         guard url.isFileURL else { throw VerificationError.unreadableArtifact }
         let descriptor = url.withUnsafeFileSystemRepresentation { path in
@@ -151,9 +225,9 @@ nonisolated enum ReleaseManifestVerifier {
         guard fstat(descriptor, &information) == 0,
             (information.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG)
         else { throw VerificationError.unreadableArtifact }
-        guard information.st_size == release.byteLength else { throw VerificationError.invalidArtifactSize }
+        guard information.st_size == expectedByteLength else { throw VerificationError.invalidArtifactSize }
 
-        var remaining = release.byteLength
+        var remaining = expectedByteLength
         var hasher = SHA256()
         while remaining > 0 {
             try Task.checkCancellation()
@@ -169,7 +243,7 @@ nonisolated enum ReleaseManifestVerifier {
             throw VerificationError.invalidArtifactSize
         }
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        guard digest == release.sha256 else { throw VerificationError.artifactDigestMismatch }
+        guard digest == expectedSHA256 else { throw VerificationError.artifactDigestMismatch }
     }
 
     /// Release paths comprise bounded, single-component ASCII names.

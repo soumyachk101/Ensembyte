@@ -2,6 +2,12 @@
 
 All notable changes to Ensembyte for macOS are documented here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the release tags without the `v`.
 
+## [1.1.23] - 2026-12-06
+
+### Software Updates & Verification
+- **Dual-Mode Verified In-App Updater (`UpdateChecker`, `AppUpdater`, `ReleaseManifestVerifier`, `ReleaseUpdatePipeline`, `AboutUpdateViews`)**: Restores inline **Update & restart** for standard GitHub releases by verifying server-published SHA-256 `digest`, exact byte length, HTTPS GitHub release URLs, and anti-rollback version floors while preserving priority for Ed25519 `.manifest.json`/`.manifest.sig` sidecars when published.
+- **Signature, Key Continuity & Live Refresh Hardening (`AppUpdater`, `UpdateChecker`)**: Re-fetches release metadata directly from GitHub before digest install, prioritizes `Ensembyte-<version>-<arch>.dmg` over generic names, merges fuller `/releases/latest` asset lists, enforces strict nested `codesign` validation without legacy identifiers, prevents Developer ID downgrades, and validates `ReleaseSigningPublicKey.txt` pin continuity.
+
 ## [1.1.22] - 2026-12-06
 
 ### Multi-Account & Continuation

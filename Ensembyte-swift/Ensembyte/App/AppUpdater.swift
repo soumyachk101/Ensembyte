@@ -269,7 +269,7 @@ final class AppUpdater {
     }
 
     func install(_ update: AvailableUpdate) {
-        guard installTask == nil, Self.supportsInlineInstall, update.hasSignedManifest else { return }
+        guard installTask == nil, Self.supportsInlineInstall, update.canInstallInline else { return }
         installTask = Task { [self] in
             defer { installTask = nil }
             progress.begin()
@@ -299,41 +299,64 @@ final class AppUpdater {
         #if DEBUG
         throw UpdateInstallError("Development builds use the local development build and cannot install public updates.")
         #else
-        let assetName = update.downloadURL.lastPathComponent
+        // Always refresh metadata live from GitHub API before installing so cached UserDefaults
+        // digest/URL entries cannot bypass server-authenticated metadata.
+        let resolvedUpdate = update.hasSignedManifest ? update : try await UpdateChecker.shared.refreshUpdate(for: update)
+        guard resolvedUpdate.canInstallInline else {
+            throw UpdateInstallError("This release does not publish a signed manifest or verified SHA-256 checksum.")
+        }
+        let assetName = resolvedUpdate.downloadURL.lastPathComponent
         guard ReleaseAssetURLPolicy.isPublishedAsset(
-            update.downloadURL, repository: UpdateChecker.projectURL, tag: update.tag, name: assetName
+            resolvedUpdate.downloadURL, repository: UpdateChecker.projectURL, tag: resolvedUpdate.tag, name: assetName
         ) else { throw UpdateInstallError("The update does not point to its published release asset.") }
 
-        guard let keyURL = Bundle.main.url(forResource: "ReleaseSigningPublicKey", withExtension: "txt"),
-              let text = try? String(contentsOf: keyURL, encoding: .utf8),
-              let raw = Data(base64Encoded: text.trimmed),
-              let key = try? Curve25519.Signing.PublicKey(rawRepresentation: raw)
-        else { throw UpdateInstallError("The installed app has no trusted release signing key.") }
+        let requirements = { @MainActor in
+            ReleaseManifestVerifier.Requirements(
+                expectedVersion: resolvedUpdate.version, installedVersion: AppInfo.version,
+                lastInstalledVersion: UserDefaults.standard.string(forKey: Self.installedVersionFloorKey),
+                architecture: AppInfo.architecture, artifactName: assetName, maximumArtifactBytes: Self.maximumImageBytes
+            )
+        }
+        let downloadImage: @MainActor (URL, Int64) async throws -> Void = { destination, expectedLength in
+            let transfer = Downloader(maximumBytes: expectedLength) { fraction in
+                Task { @MainActor in UpdateInstallProgress.shared.noteDownloadProgress(fraction) }
+            }
+            try await transfer.download(resolvedUpdate.downloadURL, to: destination)
+            self.progress.beginVerification()
+        }
 
-        return try await ReleaseUpdatePipeline.prepareFetchingMetadata(
-            artifactName: assetName, trustedPublicKey: key,
-            requirements: {
-                ReleaseManifestVerifier.Requirements(
-                    expectedVersion: update.version, installedVersion: AppInfo.version,
-                    lastInstalledVersion: UserDefaults.standard.string(forKey: Self.installedVersionFloorKey),
-                    architecture: "arm64", artifactName: assetName, maximumArtifactBytes: Self.maximumImageBytes
-                )
-            },
-            temporaryDirectory: FileManager.default.temporaryDirectory,
-            downloadSidecar: { name, destination, limit in
-                let url = update.downloadURL.deletingLastPathComponent().appending(path: name)
-                guard ReleaseAssetURLPolicy.isPublishedAsset(
-                    url, repository: UpdateChecker.projectURL, tag: update.tag, name: name
-                ) else { throw UpdateInstallError("The release metadata URL is invalid.") }
-                try await Downloader(maximumBytes: limit).download(url, to: destination)
-            },
-            download: { destination, signedLength in
-                let transfer = Downloader(maximumBytes: signedLength) { fraction in
-                    Task { @MainActor in UpdateInstallProgress.shared.noteDownloadProgress(fraction) }
+        if resolvedUpdate.hasSignedManifest {
+            guard let keyURL = Bundle.main.url(forResource: "ReleaseSigningPublicKey", withExtension: "txt"),
+                  let text = try? String(contentsOf: keyURL, encoding: .utf8),
+                  let raw = Data(base64Encoded: text.trimmed),
+                  let key = try? Curve25519.Signing.PublicKey(rawRepresentation: raw)
+            else { throw UpdateInstallError("The installed app has no trusted release signing key.") }
+
+            return try await ReleaseUpdatePipeline.prepareFetchingMetadata(
+                artifactName: assetName, trustedPublicKey: key,
+                requirements: requirements,
+                temporaryDirectory: FileManager.default.temporaryDirectory,
+                downloadSidecar: { name, destination, limit in
+                    let url = resolvedUpdate.downloadURL.deletingLastPathComponent().appending(path: name)
+                    guard ReleaseAssetURLPolicy.isPublishedAsset(
+                        url, repository: UpdateChecker.projectURL, tag: resolvedUpdate.tag, name: name
+                    ) else { throw UpdateInstallError("The release metadata URL is invalid.") }
+                    try await Downloader(maximumBytes: limit).download(url, to: destination)
+                },
+                download: downloadImage,
+                stage: { image, release in
+                    try await self.stage(image: image, expectedVersion: release.version)
                 }
-                try await transfer.download(update.downloadURL, to: destination)
-                self.progress.beginVerification()
-            },
+            )
+        }
+
+        return try await ReleaseUpdatePipeline.prepareWithPublishedDigest(
+            artifactName: assetName,
+            sha256Hex: resolvedUpdate.sha256Digest,
+            byteLength: resolvedUpdate.size,
+            requirements: requirements,
+            temporaryDirectory: FileManager.default.temporaryDirectory,
+            download: downloadImage,
             stage: { image, release in
                 try await self.stage(image: image, expectedVersion: release.version)
             }
@@ -383,7 +406,15 @@ final class AppUpdater {
             throw UpdateInstallError("The update could not be copied. \(copy.failureMessage)")
         }
         try Self.verifySignature(of: staged)
+        try Self.verifyPublicKeyContinuity(
+            in: staged,
+            expectedKeyURL: Bundle.main.url(forResource: "ReleaseSigningPublicKey", withExtension: "txt")
+        )
         let bundle = Bundle(url: staged)
+        let expectedBundleID = Bundle.main.bundleIdentifier ?? "org.ensembyte.desktop"
+        if bundle?.bundleIdentifier != expectedBundleID {
+            throw UpdateInstallError("The downloaded app identifier does not match \(expectedBundleID).")
+        }
         let version = bundle?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         guard let version, let actual = AppVersion(version), let expected = AppVersion(expectedVersion), actual == expected else {
             throw UpdateInstallError("The downloaded app is version \(version ?? "unknown"), not \(expectedVersion).")
@@ -411,8 +442,20 @@ final class AppUpdater {
         return SecStaticCodeCheckValidity(code, [], req) == errSecSuccess
     }
 
-    /// The app must carry this app's identifier and a valid signature. If signed with
-    /// Developer ID, the team ID is verified; for ad-hoc / local builds, basic bundle validity is verified.
+    nonisolated static func verifyPublicKeyContinuity(in stagedApp: URL, expectedKeyURL: URL?) throws {
+        guard let expectedKeyURL,
+              let expectedData = try? Data(contentsOf: expectedKeyURL),
+              !expectedData.isEmpty else { return }
+        let stagedKeyURL = stagedApp.appending(path: "Contents/Resources/ReleaseSigningPublicKey.txt")
+        guard let stagedData = try? Data(contentsOf: stagedKeyURL),
+              stagedData == expectedData else {
+            throw UpdateInstallError("The downloaded app does not preserve the pinned release signing key.")
+        }
+    }
+
+    /// The app must carry this app's identifier and a valid signature. If the installed app or
+    /// candidate uses Developer ID, the team ID is verified strictly; ad-hoc candidates also
+    /// enforce strict nested bundle verification and exact identifier matching.
     nonisolated static func verifySignature(of appURL: URL) throws {
         let bundleID = Bundle.main.bundleIdentifier ?? "org.ensembyte.desktop"
         var staticCode: SecStaticCode?
@@ -420,33 +463,39 @@ final class AppUpdater {
             throw UpdateInstallError("The downloaded app is not signed.")
         }
 
-        if hasDeveloperIDSignature(appURL) {
+        let runningDeveloperID = hasDeveloperIDSignature(Bundle.main.bundleURL)
+        let candidateDeveloperID = hasDeveloperIDSignature(appURL)
+        if runningDeveloperID && !candidateDeveloperID {
+            throw UpdateInstallError("The downloaded app is missing the required Ensembyte developer signature.")
+        }
+
+        let strictFlags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+        if candidateDeveloperID {
             let text = """
             anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] \
             and certificate leaf[field.1.2.840.113635.100.6.1.13] \
             and certificate leaf[subject.OU] = "\(teamID)" \
-            and (identifier "\(bundleID)" or identifier "org.ensembyte.desktop" or identifier "iordv.swarmai" or identifier "iordv.swarmcode")
+            and (identifier "\(bundleID)" or identifier "org.ensembyte.desktop")
             """
             var requirement: SecRequirement?
             guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess, let requirement else {
                 throw UpdateInstallError("The signature requirement could not be built.")
             }
             var error: Unmanaged<CFError>?
-            let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
-            let status = SecStaticCodeCheckValidityWithErrors(code, flags, requirement, &error)
+            let status = SecStaticCodeCheckValidityWithErrors(code, strictFlags, requirement, &error)
             guard status == errSecSuccess else {
                 let reason = error?.takeRetainedValue().localizedDescription ?? "OSStatus \(status)"
                 throw UpdateInstallError("The downloaded app is not signed by the Ensembyte developer. \(reason)")
             }
         } else {
-            // Ad-hoc or local release: verify matching bundle ID and code signature validity
-            let text = "identifier \"\(bundleID)\" or identifier \"org.ensembyte.desktop\" or identifier \"Ensembyte\" or identifier \"Ensembyte Dev\" or identifier \"iordv.swarmcode\" or identifier \"Swarm Code\""
+            // Ad-hoc or local release: verify matching bundle ID and strict nested bundle signature validity
+            let text = "identifier \"\(bundleID)\" or identifier \"org.ensembyte.desktop\" or identifier \"Ensembyte\""
             var requirement: SecRequirement?
             guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess, let requirement else {
                 throw UpdateInstallError("The signature requirement could not be built.")
             }
             var error: Unmanaged<CFError>?
-            let status = SecStaticCodeCheckValidityWithErrors(code, [], requirement, &error)
+            let status = SecStaticCodeCheckValidityWithErrors(code, strictFlags, requirement, &error)
             guard status == errSecSuccess else {
                 let reason = error?.takeRetainedValue().localizedDescription ?? "OSStatus \(status)"
                 throw UpdateInstallError("The downloaded app signature is invalid. \(reason)")
