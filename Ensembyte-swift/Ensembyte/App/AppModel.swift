@@ -819,7 +819,8 @@ final class AppModel {
         sidebarGroupCells[id]?.value ?? nil
     }
 
-    func requestCreateSidebarGroup() {
+    func requestCreateSidebarGroup(isSettingsPresented: Bool = SettingsNavigation.shared.isPresented) {
+        guard !isSettingsPresented else { return }
         if !settings.sidebarOnlyFloats {
             sidebar.show()
         }

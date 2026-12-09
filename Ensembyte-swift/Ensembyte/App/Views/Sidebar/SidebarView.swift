@@ -122,13 +122,7 @@ struct SidebarView: View {
                             // row grows or shrinks and slides to its new place instead of being replaced.
                             ForEach(builtItems) { item in
                                 itemView(item)
-                                    .overlay {
-                                        if isListFocused && focusedItemID == item.id {
-                                            RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
-                                                .stroke(Chrome.accent.opacity(0.85), lineWidth: 1.5)
-                                                .allowsHitTesting(false)
-                                        }
-                                    }
+                                    .overlay { focusRingOverlay(itemID: item.id) }
                                     .transition(rowTransition(item))
                             }
                         } else {
@@ -323,6 +317,7 @@ struct SidebarView: View {
     }
 
     private var handlesGroupCreationRequest: Bool {
+        guard !SettingsNavigation.shared.isPresented else { return false }
         let floating = model.settings.sidebarFloats && (model.settings.sidebarOnlyFloats || !model.sidebar.isVisible)
         return inPopover == floating
     }
@@ -1150,6 +1145,15 @@ struct SidebarView: View {
     // MARK: Search
 
     @ViewBuilder
+    private func focusRingOverlay(itemID: String) -> some View {
+        if isListFocused && focusedItemID == itemID {
+            RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
+                .stroke(Chrome.accent.opacity(0.85), lineWidth: 1.5)
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
     private func searchList(helpers: [UUID: [ChatThread]]) -> some View {
         let results = searchResults(helpers: helpers)
         if results.isEmpty {
@@ -1168,7 +1172,10 @@ struct SidebarView: View {
                 if index > 0 {
                     Color.clear.frame(height: Chrome.groupGap)
                 }
+                let projectItemID = "search-project-\(result.project.id)"
                 ProjectRow(snapshot: result.project, count: result.count, togglesExpansion: false)
+                    .id(projectItemID)
+                    .overlay { focusRingOverlay(itemID: projectItemID) }
                 // Keyed like the main list, so a thread settled from here changes rows too.
                 ForEach(result.threads, id: \.sidebarItemID) { thread in
                     threadRow(
@@ -1178,6 +1185,8 @@ struct SidebarView: View {
                         hasHelpers: !thread.isSettled && !(helpers[thread.id] ?? []).isEmpty,
                         hasForks: !thread.isSettled && !model.forks(of: thread.id).isEmpty
                     )
+                    .id(thread.sidebarItemID)
+                    .overlay { focusRingOverlay(itemID: thread.sidebarItemID) }
                 }
             }
         }
@@ -1581,90 +1590,15 @@ struct SidebarView: View {
     }
 
     private func focusableRows(from items: [SidebarItem]) -> [SidebarFocusableRow] {
-        var rows: [SidebarFocusableRow] = []
-        var sectionItemID: String?
-        var settledItemID: String?
-        var parentThreadItemID: String?
-        var headGroupItemID: String?
-        var forkStack: [(depth: Int, itemID: String)] = []
-
-        for item in items {
-            switch item.kind {
-            case .gap, .header:
-                continue
-            case .userGroup(let group, _, _):
-                sectionItemID = item.id
-                settledItemID = nil
-                parentThreadItemID = nil
-                headGroupItemID = nil
-                forkStack = []
-                rows.append(.userGroup(id: group.id, itemID: item.id, isCollapsed: group.collapsed))
-            case .project(let project, _):
-                sectionItemID = item.id
-                settledItemID = nil
-                parentThreadItemID = nil
-                headGroupItemID = nil
-                forkStack = []
-                rows.append(.project(id: project.id, itemID: item.id, isExpanded: project.isExpanded, togglesExpansion: true))
-            case .settledHeader:
-                let parent = item.id.hasPrefix("settled-header-") ? sectionItemID : nil
-                settledItemID = item.id
-                parentThreadItemID = nil
-                headGroupItemID = nil
-                forkStack = []
-                rows.append(.settledHeader(parentItemID: parent, itemID: item.id, isCollapsed: model.settings.settledCollapsed))
-            case .thread(let thread, _, _, _, _, let hasHelpers, let hasForks):
-                parentThreadItemID = item.id
-                headGroupItemID = nil
-                forkStack = []
-                let live = model.thread(thread.id) ?? thread
-                let hasChildren = !live.isSettled && (hasHelpers || hasForks)
-                let collapsed = (!hasHelpers || live.foldsHelpers) && (!hasForks || live.foldsForks)
-                let enclosingParent = live.isSettled ? settledItemID : sectionItemID
-                rows.append(.thread(
-                    id: live.id,
-                    itemID: item.id,
-                    parentItemID: enclosingParent,
-                    isCollapsible: hasChildren,
-                    isCollapsed: collapsed
-                ))
-            case .headGroup(let parentID, let provider, _, _):
-                headGroupItemID = item.id
-                let collapsed = model.settings.isSidebarGroupCollapsed(parent: parentID, provider: provider)
-                rows.append(.headGroup(parentID: parentID, provider: provider, itemID: item.id, isCollapsed: collapsed))
-            case .helper(let helper, _):
-                let live = model.thread(helper.id) ?? helper
-                let parentID = (live.isHydraHead ? headGroupItemID : nil) ?? parentThreadItemID
-                let hasForks = !model.forks(of: live.id).isEmpty
-                rows.append(.helper(
-                    id: live.id,
-                    itemID: item.id,
-                    parentItemID: parentID,
-                    isCollapsible: hasForks,
-                    isCollapsed: live.foldsForks
-                ))
-                forkStack = []
-            case .helperStub(let parent, _, _):
-                rows.append(.helperStub(parentID: parent.id, itemID: item.id))
-            case .headCards(let parent, let heads, _):
-                rows.append(.headCards(parentID: parent.id, firstHeadID: heads.first?.id, itemID: item.id))
-            case .fork(let fork, _, let depth, _, let hasSubforks):
-                let live = model.thread(fork.id) ?? fork
-                while let top = forkStack.last, top.depth >= depth { forkStack.removeLast() }
-                let parentID = forkStack.last?.itemID ?? (depth == 1 ? headGroupItemID : nil) ?? parentThreadItemID
-                rows.append(.fork(
-                    id: live.id,
-                    itemID: item.id,
-                    parentItemID: parentID,
-                    isCollapsible: hasSubforks,
-                    isCollapsed: live.foldsForks
-                ))
-                forkStack.append((depth, item.id))
-            case .forkStub(let source, _, _, _, _):
-                rows.append(.forkStub(sourceID: source.id, itemID: item.id))
-            }
-        }
-        return rows
+        SidebarKeyboardNavigation.focusableRows(
+            from: items,
+            isSettledCollapsed: model.settings.settledCollapsed,
+            isGroupCollapsed: { parentID, provider in
+                model.settings.isSidebarGroupCollapsed(parent: parentID, provider: provider)
+            },
+            threadLookup: { model.thread($0) },
+            forksLookup: { model.forks(of: $0) }
+        )
     }
 }
 
@@ -2038,7 +1972,7 @@ enum SidebarHeadGrouping {
 /// One entry of the sidebar list. Thread entries use the thread's id in both layouts, and a
 /// settled thread's row is an entry of its own: the open row leaves and the settled one
 /// arrives as the list makes room for it; a reopen's ghost glides between the two.
-private struct SidebarItem: Identifiable {
+struct SidebarItem: Identifiable {
     enum Kind {
         case gap(CGFloat)
         /// A project, with what a folded one shows: its threads and their helpers.
@@ -4988,5 +4922,105 @@ enum SidebarKeyboardNavigation {
         case .forkStub(let sourceID, _):
             return .expandForks(sourceID)
         }
+    }
+
+    static func focusableRows(
+        from items: [SidebarItem],
+        isSettledCollapsed: Bool,
+        isGroupCollapsed: (UUID, ProviderKind) -> Bool,
+        threadLookup: (UUID) -> ChatThread?,
+        forksLookup: (UUID) -> [ChatThread]
+    ) -> [SidebarFocusableRow] {
+        var rows: [SidebarFocusableRow] = []
+        var sectionItemID: String?
+        var settledItemID: String?
+        var parentThreadItemID: String?
+        var headGroupItemID: String?
+        var currentHelperItemID: String?
+        var forkStack: [(depth: Int, itemID: String)] = []
+
+        for item in items {
+            switch item.kind {
+            case .gap, .header:
+                continue
+            case .userGroup(let group, _, _):
+                sectionItemID = item.id
+                settledItemID = nil
+                parentThreadItemID = nil
+                headGroupItemID = nil
+                currentHelperItemID = nil
+                forkStack = []
+                rows.append(.userGroup(id: group.id, itemID: item.id, isCollapsed: group.collapsed))
+            case .project(let project, _):
+                sectionItemID = item.id
+                settledItemID = nil
+                parentThreadItemID = nil
+                headGroupItemID = nil
+                currentHelperItemID = nil
+                forkStack = []
+                rows.append(.project(id: project.id, itemID: item.id, isExpanded: project.isExpanded, togglesExpansion: true))
+            case .settledHeader:
+                let parent = item.id.hasPrefix("settled-header-") ? sectionItemID : nil
+                settledItemID = item.id
+                parentThreadItemID = nil
+                headGroupItemID = nil
+                currentHelperItemID = nil
+                forkStack = []
+                rows.append(.settledHeader(parentItemID: parent, itemID: item.id, isCollapsed: isSettledCollapsed))
+            case .thread(let thread, _, _, _, _, let hasHelpers, let hasForks):
+                parentThreadItemID = item.id
+                headGroupItemID = nil
+                currentHelperItemID = nil
+                forkStack = []
+                let live = threadLookup(thread.id) ?? thread
+                let hasChildren = !live.isSettled && (hasHelpers || hasForks)
+                let collapsed = (!hasHelpers || live.foldsHelpers) && (!hasForks || live.foldsForks)
+                let enclosingParent = live.isSettled ? settledItemID : sectionItemID
+                rows.append(.thread(
+                    id: live.id,
+                    itemID: item.id,
+                    parentItemID: enclosingParent,
+                    isCollapsible: hasChildren,
+                    isCollapsed: collapsed
+                ))
+            case .headGroup(let parentID, let provider, _, _):
+                headGroupItemID = item.id
+                currentHelperItemID = nil
+                let collapsed = isGroupCollapsed(parentID, provider)
+                rows.append(.headGroup(parentID: parentID, provider: provider, itemID: item.id, isCollapsed: collapsed))
+            case .helper(let helper, _):
+                let live = threadLookup(helper.id) ?? helper
+                let parentID = (live.isHydraHead ? headGroupItemID : nil) ?? parentThreadItemID
+                let hasForks = !forksLookup(live.id).isEmpty
+                rows.append(.helper(
+                    id: live.id,
+                    itemID: item.id,
+                    parentItemID: parentID,
+                    isCollapsible: hasForks,
+                    isCollapsed: live.foldsForks
+                ))
+                currentHelperItemID = item.id
+                forkStack = []
+            case .helperStub(let parent, _, _):
+                rows.append(.helperStub(parentID: parent.id, itemID: item.id))
+            case .headCards(let parent, let heads, _):
+                rows.append(.headCards(parentID: parent.id, firstHeadID: heads.first?.id, itemID: item.id))
+            case .fork(let fork, _, let depth, _, let hasSubforks):
+                let live = threadLookup(fork.id) ?? fork
+                while let top = forkStack.last, top.depth >= depth { forkStack.removeLast() }
+                let parentID = forkStack.last?.itemID ?? (depth == 1 ? currentHelperItemID : nil) ?? parentThreadItemID
+                rows.append(.fork(
+                    id: live.id,
+                    itemID: item.id,
+                    parentItemID: parentID,
+                    isCollapsible: hasSubforks,
+                    isCollapsed: live.foldsForks
+                ))
+                forkStack.append((depth, item.id))
+            case .forkStub(let source, _, _, _, _):
+                rows.append(.forkStub(sourceID: source.id, itemID: item.id))
+            }
+        }
+        return rows
     }
 }

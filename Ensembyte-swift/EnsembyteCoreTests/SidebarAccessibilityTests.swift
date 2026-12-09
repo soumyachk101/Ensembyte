@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses SidebarAccessibility, SidebarKeyboardNavigation, SidebarFocusableRow, AppShortcut, ShortcutStore, AppModel, SidebarGroup, and ChatThread from Ensembyte.
- * [OUTPUT]: Verifies VoiceOver labels/values/traits, accessibility action metadata/reordering, keyboard navigation (Up/Down, Left/Right, Return, shortcut group creation), and 2,500-row scaling.
+ * [INPUT]: Uses SidebarAccessibility, SidebarKeyboardNavigation, SidebarFocusableRow, SidebarItem, AppShortcut, ShortcutStore, AppModel, SidebarGroup, and ChatThread from Ensembyte.
+ * [OUTPUT]: Verifies VoiceOver labels/values/traits, accessibility action metadata and reordering, keyboard navigation (Up/Down, Left/Right, Return, thread-mode head -> fork parenting, shortcut group creation + Settings guard), and 2,500-row scaling.
  * [POS]: Covers Step 4 sidebar VoiceOver accessibility and full keyboard navigation invariants.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -211,6 +211,36 @@ final class SidebarAccessibilityTests: XCTestCase {
             SidebarKeyboardNavigation.activateAction(for: .forkStub(sourceID: parentID, itemID: "forks-\(parentID)")),
             .expandForks(parentID)
         )
+
+        // Thread-mode Hydra head -> nested fork preserves exact parentItemID chain.
+        var parentThread = ChatThread(projectID: projectID, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        parentThread.hydraThreadMode = true
+        var head = ChatThread(projectID: projectID, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        head.parentThreadID = parentThread.id
+        var info = HydraHeadInfo(index: 0, task: "Head", kind: .ensembyte, origin: .delegated)
+        info.status = .running
+        head.hydra = info
+        var nestedFork = ChatThread(projectID: projectID, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        nestedFork.forkedFromThreadID = head.id
+
+        let items: [SidebarItem] = [
+            SidebarItem(id: parentThread.id.uuidString, kind: .thread(parentThread, projectName: nil, projectIcon: nil, peers: nil, movesInActivity: false, hasHelpers: true, hasForks: false)),
+            SidebarItem(id: "head-group-\(parentThread.id.uuidString)-codex", kind: .headGroup(parent: parentThread.id, provider: .codex, count: 1, endsConnector: false)),
+            SidebarItem(id: head.id.uuidString, kind: .helper(head, isLast: true)),
+            SidebarItem(id: nestedFork.id.uuidString, kind: .fork(nestedFork, rootParentID: parentThread.id, depth: 1, isLast: true, hasSubforks: false))
+        ]
+        let builtFocusRows = SidebarKeyboardNavigation.focusableRows(
+            from: items,
+            isSettledCollapsed: false,
+            isGroupCollapsed: { _, _ in false },
+            threadLookup: { id in [parentThread, head, nestedFork].first { $0.id == id } },
+            forksLookup: { $0 == head.id ? [nestedFork] : [] }
+        )
+        XCTAssertEqual(builtFocusRows.count, 4)
+        XCTAssertEqual(builtFocusRows[2].parentItemID, "head-group-\(parentThread.id.uuidString)-codex")
+        XCTAssertEqual(builtFocusRows[3].parentItemID, head.id.uuidString)
+        XCTAssertEqual(SidebarKeyboardNavigation.firstChildItemID(in: builtFocusRows, fromIndex: 2), nestedFork.id.uuidString)
+        XCTAssertEqual(SidebarKeyboardNavigation.horizontalAction(for: builtFocusRows[3], direction: .left), .focusParent(head.id.uuidString))
     }
 
     @MainActor
@@ -234,7 +264,11 @@ final class SidebarAccessibilityTests: XCTestCase {
         if app.sidebar.isVisible { app.sidebar.toggle() }
         XCTAssertFalse(app.sidebar.isVisible)
         XCTAssertFalse(app.createSidebarGroupRequest)
-        app.requestCreateSidebarGroup()
+        app.requestCreateSidebarGroup(isSettingsPresented: true)
+        XCTAssertFalse(app.createSidebarGroupRequest)
+        XCTAssertFalse(app.sidebar.isVisible)
+
+        app.requestCreateSidebarGroup(isSettingsPresented: false)
         XCTAssertTrue(app.createSidebarGroupRequest)
         XCTAssertTrue(app.sidebar.isVisible)
     }
@@ -264,7 +298,7 @@ final class SidebarAccessibilityTests: XCTestCase {
         XCTAssertTrue(app.moveInActivity(t2.id, to: try XCTUnwrap(activityTargets.up), placeAfter: false, among: [t1.id, t2.id]))
 
         // 2,500 visible rows keyboard navigation remains deterministic and clamps cleanly.
-        let rows: [SidebarFocusableRow] = (0..<2_500).map { index in
+        let rows: [SidebarFocusableRow] = (0..<2_500).map { _ in
             let id = UUID()
             return .thread(id: id, itemID: id.uuidString, parentItemID: "project-\(project.id)", isCollapsible: false, isCollapsed: false)
         }
