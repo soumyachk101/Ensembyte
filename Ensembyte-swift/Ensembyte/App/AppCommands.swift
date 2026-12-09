@@ -35,6 +35,8 @@ struct AppCommands: Commands {
                 .keyboardShortcut(shortcuts.keyboardShortcut(for: .newThread))
             Button("New thread in worktree") { model.newThread(workspace: .worktree) }
                 .keyboardShortcut(shortcuts.keyboardShortcut(for: .newWorktreeThread))
+            Button("New group…") { model.requestCreateSidebarGroup() }
+                .keyboardShortcut(shortcuts.keyboardShortcut(for: .newSidebarGroup))
             Divider()
             Button("Add project…") { model.chooseProjectFolder() }
                 .keyboardShortcut(shortcuts.keyboardShortcut(for: .addProject))

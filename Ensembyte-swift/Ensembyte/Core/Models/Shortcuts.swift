@@ -111,6 +111,7 @@ enum KeyNames {
 enum AppShortcut: String, CaseIterable, Identifiable {
     case newThread
     case newWorktreeThread
+    case newSidebarGroup
     case addProject
     case stopTurn
     case queueChat
@@ -174,7 +175,7 @@ enum AppShortcut: String, CaseIterable, Identifiable {
 
     var section: Section {
         switch self {
-        case .newThread, .newWorktreeThread, .addProject, .stopTurn, .queueChat, .togglePlanMode, .previousThread, .nextThread, .runScript, .finishThread, .archiveThread, .settleThread:
+        case .newThread, .newWorktreeThread, .newSidebarGroup, .addProject, .stopTurn, .queueChat, .togglePlanMode, .previousThread, .nextThread, .runScript, .finishThread, .archiveThread, .settleThread:
             .threads
         case .commandPalette, .toggleSidebar, .toggleTerminal, .toggleChanges, .toggleHydraPanel, .openHydraMissionControl, .toggleActivityView, .showMainWindow, .openSettings:
             .window
@@ -187,6 +188,7 @@ enum AppShortcut: String, CaseIterable, Identifiable {
         switch self {
         case .newThread: "New thread"
         case .newWorktreeThread: "New thread in worktree"
+        case .newSidebarGroup: "New group"
         case .addProject: "Add project"
         case .stopTurn: "Pause the running turn"
         case .queueChat: "Queue a chat"
@@ -220,6 +222,7 @@ enum AppShortcut: String, CaseIterable, Identifiable {
         switch self {
         case .newThread: "Starts a thread in the current project."
         case .newWorktreeThread: "Starts a thread in its own git worktree."
+        case .newSidebarGroup: "Creates a new group in the sidebar."
         case .addProject: "Opens a folder as a project."
         case .stopTurn: "Pauses the agent while it works so you can resume from where it stopped."
         case .queueChat: "While a turn runs, lines the draft up behind it."
@@ -253,6 +256,7 @@ enum AppShortcut: String, CaseIterable, Identifiable {
         switch self {
         case .newThread: KeyChord(keyCode: 45, modifiers: .command)
         case .newWorktreeThread: KeyChord(keyCode: 45, modifiers: [.shift, .command])
+        case .newSidebarGroup: KeyChord(keyCode: 45, modifiers: [.option, .command])
         case .addProject: KeyChord(keyCode: 31, modifiers: .command)
         case .stopTurn: KeyChord(keyCode: 47, modifiers: .command)
         case .queueChat: KeyChord(keyCode: 36, modifiers: .command)

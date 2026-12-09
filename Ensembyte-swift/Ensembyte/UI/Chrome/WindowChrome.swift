@@ -355,6 +355,11 @@ final class SidebarLayout {
         isDragging = false
     }
 
+    func show() {
+        guard !isVisible else { return }
+        toggle()
+    }
+
     func toggle() {
         let opening = !isVisible
         if opening { width = restingWidth }
