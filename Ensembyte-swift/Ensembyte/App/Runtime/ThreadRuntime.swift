@@ -655,6 +655,9 @@ final class ThreadRuntime {
     /// The turn `todos` and its remembered row were last written for, so a rewrite
     /// carrying an older turn's list is dropped instead of clobbering the running one.
     @ObservationIgnored private var todosTurnID: UUID?
+    /// Tracks the turn for which a plan-approval request already chimed mid-turn, so turn
+    /// completion does not chime `.approval` a second time for the same proposed plan.
+    @ObservationIgnored private var planApprovalAnnouncedTurnID: UUID?
     /// The row a turn's todo list lives on, so each update finds it without scanning the
     /// timeline.
     @ObservationIgnored private var todosEntryID: String?
@@ -1139,6 +1142,26 @@ final class ThreadRuntime {
 
     var lastTurnHitLimit: Bool {
         lastTurnLimitNoticeMatch.hasLimitNotice
+    }
+
+    var hasPendingProposedPlanInLastTurn: Bool {
+        guard let lastTurn = turns.last else { return false }
+        if planApprovalAnnouncedTurnID == lastTurn.id { return false }
+        if approvals.contains(where: { $0.kind == .plan }) { return true }
+        var seenLastTurn = false
+        for entry in entries.reversed() {
+            if entry.turnID == lastTurn.id {
+                seenLastTurn = true
+                if case .plan(let plan) = entry.item.content, plan.state == .proposed {
+                    return true
+                }
+            } else if seenLastTurn, entry.turnID != nil {
+                break
+            } else if entry.turnID != nil, entry.item.date < lastTurn.startedAt {
+                break
+            }
+        }
+        return false
     }
 
     func isLatestLimitNoticeEntry(_ entryID: String) -> Bool {
@@ -1726,6 +1749,7 @@ final class ThreadRuntime {
         // a late rewrite of the finished turn's list is dropped against the new owner.
         todos = .init()
         todosTurnID = nil
+        planApprovalAnnouncedTurnID = nil
         append(userItem)
         phase = .starting
         turnStartedAt = .now
@@ -3438,6 +3462,9 @@ final class ThreadRuntime {
                 break
             }
             requests.publish(request, owner: .init(generation: sessionEpoch, turnID: turnID))
+            if request.kind == .plan {
+                planApprovalAnnouncedTurnID = turnID
+            }
             app?.threadNeedsAttention(threadID)
         case .question(let request):
             requests.publish(request)
@@ -5916,6 +5943,7 @@ extension ThreadRuntime {
         // and a late rewrite of the finished turn's list is dropped against the new owner.
         todos = .init()
         todosTurnID = nil
+        planApprovalAnnouncedTurnID = nil
         hydraCurrentTurnTouchedPaths = Set(touchedPaths)
         phase = .running
         turnStartedAt = .now
@@ -5936,6 +5964,12 @@ extension ThreadRuntime {
         entryIndex[userItem.id] = entry
         saveRevision += 1
         scheduleSave()
+    }
+
+    /// Attaches a synthetic session for test rehearsal through the live event pipeline.
+    func rehearseSession(_ provider: any ProviderSession) {
+        session = provider
+        observe(provider)
     }
 
     /// One provider event, through the same path a live session's events take.

@@ -67,6 +67,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.
 - ReorderLayoutTests.swift tests index changes during reordering.
 - RuntimeLifecycleTests.swift checks terminal turn claims, live approval ownership, retirement of interrupted-turn reads and retired sessions, buffered stream preservation across teardown, scroll-aware flush non-starvation, extracted approval evidence, and stream pacing rules.
+- SoundCueTests.swift checks bounded PCM synthesis, distinct multi-event acoustic recipes, bounded cache reuse, per-cue preferences and reset persistence, coalescing cooldowns, live voice/archived/plan-dedupe/Hydra failure guards, and 2,000-task high-concurrency synthesis and playback bursts.
 - StdioFramerTests.swift tests line and length-prefixed framing, limits, and reset.
 - TestFixtureIntegrationTests.swift exercises the isolated app host, fake CLI framing, and expiry-aware HTTP requests.
 - TestFixtures.swift provides a temporary workspace, synthetic CLI, manual clock, and in-memory HTTP transport.

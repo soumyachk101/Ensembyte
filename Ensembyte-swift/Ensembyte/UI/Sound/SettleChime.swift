@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses ToneSynth and Chime.
+ * [OUTPUT]: Provides Chime.settle for thread settlement feedback.
+ * [POS]: Sibling recipe inside UI/Sound alongside FinishChime and EventChimes.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 
 extension Chime {

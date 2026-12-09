@@ -20,6 +20,10 @@ final class VoiceController {
     private static let log = Logger(subsystem: "iordv.ensembyte", category: "voice")
 
     private(set) var phase: VoicePhase = .closed
+
+    func setPhaseForTesting(_ newPhase: VoicePhase) {
+        phase = newPhase
+    }
     /// The orchestrator chat, once the call has made it.
     private(set) var threadID: UUID?
     private(set) var reason: VoiceRejection?
