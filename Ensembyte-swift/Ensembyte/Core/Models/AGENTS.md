@@ -6,7 +6,7 @@
 - Browser.swift validates browser addresses and routes links to the browser panel.
 - ContinuationCheckpoint.swift records account-bound waits, claims, and authorized manual or automatic handoff intents.
 - FileChangeSummary.swift counts file changes for turn summaries.
-- GitHub.swift defines GitHub resource, authentication, and redacted error models.
+- GitHub.swift defines GitHub resource, authentication, pre-compiled redaction rules, and safe error models.
 - Hydra.swift defines Hydra configuration, head records, delegation briefs, and prompt admission.
 - HydraCandidateVerification.swift binds locally approved commands and observed results to the exact candidate, target, and project.
 - HydraCookbook.swift defines provider and model recipes for Hydra pairs.
@@ -19,6 +19,7 @@
 - MCPCatalog.swift declares supported MCP server catalog entries.
 - MCPCustom.swift validates user-configured MCP servers.
 - MergeRequestLink.swift parses forge merge request links.
+- PausedTurnResume.swift captures paused turn context and constructs bounded, secret-free auto-resume plans from the exact stopping point.
 - Provider.swift defines provider identities, runtime modes, models, and commands.
 - ProviderAccount.swift defines provider accounts and opaque principal identity.
 - ProviderSettings.swift defines the settings interface shared by provider clients.
@@ -27,7 +28,7 @@
 - SoundCue.swift defines semantic lifecycle sound cue categories (`SoundCueKind`) with user-facing copy and icons.
 - TestReport.swift parses test reports for the thread timeline.
 - ThreadContinuation.swift defines the context carried into a continuation.
-- Timeline.swift defines conversation rows and versioned thread snapshots. Turn records retain provider recovery identity and minimal pending approval summaries.
+- Timeline.swift defines conversation rows and versioned thread snapshots. Turn records retain provider recovery identity, dispatch state (`dispatchedToProvider`), and minimal pending approval summaries, and UserMessage marks synthetic paused-resume turns.
 - TokenSpend.swift records provider-reported token usage.
 - Voice.swift defines voice roles, phases, captions, and speaker activity.
 

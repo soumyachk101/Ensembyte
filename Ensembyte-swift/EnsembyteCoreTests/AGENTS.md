@@ -53,6 +53,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - MCPProxyPolicyTests.swift checks session-scoped route authorization, revocation, expiry, and credential redirects.
 - MCPOAuthTests.swift tests OAuth token refresh decisions.
 - OrphanHydraRecoveryTests.swift checks scoped inspection, preservation, cancellation, and publication fences across ownership and checkpoint changes.
+- PausedTurnResumeTests.swift verifies pre-start prompt replay, exact mid-task resume prompt construction, secret redaction, state guards, double-tap prevention, and follow-up queue auto-continuation.
 - ProviderRecoveryDurabilityTests.swift checks turn transactions for provider dispatch, approval redaction, and restart and verifies one live approval response drains the saved evidence.
 - ProviderProcessLifecycleTests.swift exercises RPC deadlines, framing, shared stream backpressure, process fingerprint comparison, launch-bound descendant reaping, and bounded HTTP/SSE resource limits.
 - ProviderAccountUsageTests.swift checks scoped usage observations, stale reads, and bounded account history.
