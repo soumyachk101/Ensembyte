@@ -207,6 +207,12 @@ def check(app, root):
         raise InventoryError("ReleaseSigningPublicKey.txt does not match the repository copy")
     if read_regular(root / "LICENSE", root) != read_regular(resources / "LICENSE", app):
         raise InventoryError("LICENSE does not match the repository copy")
+    source_trademark = read_regular(root / "TRADEMARK.md", root)
+    if source_trademark != read_regular(resources / "TRADEMARK.md", app):
+        raise InventoryError("TRADEMARK.md does not match the repository copy")
+    mirror_trademark = root / "Ensembyte-Release" / "TRADEMARK.md"
+    if mirror_trademark.exists() and source_trademark != read_regular(mirror_trademark, root):
+        raise InventoryError("Ensembyte-Release/TRADEMARK.md does not match TRADEMARK.md")
     notice = swiftterm_notice(
         decode_utf8(read_regular(root / "THIRD_PARTY_NOTICES.md", root), "THIRD_PARTY_NOTICES.md")
     )

@@ -58,6 +58,7 @@ class ReleaseBundleInventoryTests(unittest.TestCase):
         shutil.copy(ROOT / "Ensembyte" / "Resources" / "ReleaseSigningPublicKey.txt", resources)
         shutil.copy(ROOT / "LICENSE", resources)
         shutil.copy(ROOT / "THIRD_PARTY_NOTICES.md", resources)
+        shutil.copy(ROOT / "TRADEMARK.md", resources)
 
     def copy_project_root(self):
         root = Path(tempfile.mkdtemp())
@@ -68,6 +69,7 @@ class ReleaseBundleInventoryTests(unittest.TestCase):
             "Ensembyte/Resources/ReleaseSigningPublicKey.txt",
             "LICENSE",
             "THIRD_PARTY_NOTICES.md",
+            "TRADEMARK.md",
         ):
             destination = root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -177,7 +179,7 @@ class ReleaseBundleInventoryTests(unittest.TestCase):
     def test_symlinked_ancestor_directory_fails_without_reading_outside_bundle(self):
         outside_resources = self.app.parent / "outside-resources"
         outside_resources.mkdir()
-        for name in ("ReleaseSigningPublicKey.txt", "LICENSE", "THIRD_PARTY_NOTICES.md"):
+        for name in ("ReleaseSigningPublicKey.txt", "LICENSE", "THIRD_PARTY_NOTICES.md", "TRADEMARK.md"):
             shutil.copy(self.app / "Contents" / "Resources" / name, outside_resources / name)
         shutil.rmtree(self.app / "Contents" / "Resources")
         os.symlink(outside_resources, self.app / "Contents" / "Resources")
@@ -219,6 +221,12 @@ class ReleaseBundleInventoryTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(output_dmg.exists())
+
+    def test_mismatched_trademark_notice_fails(self):
+        (self.app / "Contents" / "Resources" / "TRADEMARK.md").write_text("hi@ensembyte.app\n")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"TRADEMARK.md", result.stderr)
 
 
 if __name__ == "__main__":

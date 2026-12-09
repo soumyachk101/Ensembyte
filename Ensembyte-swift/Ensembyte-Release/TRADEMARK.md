@@ -44,5 +44,5 @@ When discussing forks or derivatives, use language like:
 
 For trademark licensing inquiries or permissions, contact:
 
-- Email: hi@ensembyte.app
-- Website: https://ensembyte.app
+- Email: contact@soumyachakraborty.dev
+- Website: https://ensembyte.vercel.app

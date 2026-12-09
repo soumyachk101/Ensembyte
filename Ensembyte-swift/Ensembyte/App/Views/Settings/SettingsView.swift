@@ -1207,23 +1207,23 @@ private struct AboutSettingsPage: View {
                     MadeByRow()
                     ChromeRowDivider()
                     ChromeRow(title: "Website", detail: "ensembyte.vercel.app") {
-                        CreditLink(title: "Open website", url: URL(string: "https://ensembyte.vercel.app")!)
+                        CreditLink(title: "Open website", url: AppContact.websiteURL)
                     }
                     ChromeRowDivider()
                     ChromeRow(title: "GitHub Profile", detail: "Soumya Chakraborty on GitHub (@soumyachk101)") {
-                        CreditLink(title: "@soumyachk101", url: URL(string: "https://github.com/soumyachk101")!)
+                        CreditLink(title: "@soumyachk101", url: AppContact.githubProfileURL)
                     }
                     ChromeRowDivider()
                     ChromeRow(title: "Source code", detail: "Ensembyte repository on GitHub.") {
-                        CreditLink(title: "soumyachk101/Ensembyte", url: URL(string: "https://github.com/soumyachk101/Ensembyte")!)
+                        CreditLink(title: "soumyachk101/Ensembyte", url: AppContact.githubRepoURL)
                     }
                     ChromeRowDivider()
                     ChromeRow(title: "Releases", detail: "Latest release builds and changelog.") {
-                        CreditLink(title: "Releases", url: URL(string: "https://github.com/soumyachk101/Ensembyte/releases")!)
+                        CreditLink(title: "Releases", url: AppContact.releasesURL)
                     }
                     ChromeRowDivider()
                     ChromeRow(title: "Working indicators", detail: "Ported by Wing, MIT License.") {
-                        CreditLink(title: "soumyachk101/Ensembyte", url: URL(string: "https://github.com/soumyachk101/Ensembyte")!)
+                        CreditLink(title: "soumyachk101/Ensembyte", url: AppContact.githubRepoURL)
                     }
                     ChromeRowDivider()
                     ChromeRow(title: "Terminal", detail: "SwiftTerm by Miguel de Icaza, MIT License.") {
@@ -1284,12 +1284,6 @@ private struct AboutSettingsPage: View {
 private struct LicensesRow: View {
     @State private var isPresented = false
 
-    private static let files: [(title: String, resource: String)] = [
-        ("Ensembyte", "LICENSE"),
-        ("Third-party notices", "THIRD_PARTY_NOTICES"),
-        ("Trademarks", "TRADEMARK"),
-    ]
-
     var body: some View {
         ChromeRow(title: "Licenses", detail: "MIT, with the notices for what the app builds on.") {
             Button("Show") { isPresented = true }
@@ -1298,14 +1292,18 @@ private struct LicensesRow: View {
                 .popover(isPresented: $isPresented, arrowEdge: .bottom) {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 18) {
-                            ForEach(Self.files, id: \.resource) { file in
+                            ForEach(LicenseNoticeStore.files, id: \.resource) { file in
+                                let document = LicenseNoticeStore.document(for: file.resource)
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text(verbatim: file.title)
                                         .font(.system(.body, weight: .semibold))
-                                    MarkdownView(text: Self.text(of: file.resource)).equatable()
+                                    MarkdownView(text: document.markdownBody).equatable()
                                         .environment(\.markdownPointSize, 12)
                                         .foregroundStyle(Chrome.secondaryText)
                                         .textSelection(.enabled)
+                                    if !document.contactActions.isEmpty {
+                                        LicenseContactButtonsRow(actions: document.contactActions)
+                                    }
                                 }
                             }
                         }
@@ -1317,17 +1315,66 @@ private struct LicensesRow: View {
                 }
         }
     }
+}
 
-    /// Read from the bundle once: the popover's body runs on every hover and scroll, and
-    /// the markdown it now renders is parsed from this text each time as it is.
-    private static let texts: [String: String] = Dictionary(uniqueKeysWithValues: files.map { file in
-        let url = Bundle.main.url(forResource: file.resource, withExtension: file.resource == "LICENSE" ? nil : "md")
-        let text = url.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "The \(file.resource) file is missing from this copy of the app."
-        return (file.resource, text)
-    })
+private struct LicenseContactButtonsRow: View {
+    @Environment(\.openURL) private var openURL
+    let actions: [LicenseContactAction]
 
-    private static func text(of resource: String) -> String {
-        texts[resource] ?? "The \(resource) file is missing from this copy of the app."
+    @State private var copiedKind: LicenseContactActionKind?
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(actions) { action in
+                let isCopied = copiedKind == action.kind
+                Button {
+                    trigger(action)
+                } label: {
+                    Label(
+                        isCopied ? "Copied" : action.title,
+                        systemImage: isCopied ? "checkmark" : action.systemImage
+                    )
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+                .help(action.tooltip)
+                .accessibilityLabel(Text(isCopied ? "Copied \(action.tooltip)" : action.accessibilityLabel))
+                .accessibilityHint(Text(action.tooltip))
+                .contextMenu {
+                    Button(action.kind.copyMenuTitle) {
+                        copyToPasteboard(action)
+                    }
+                }
+            }
+        }
+        .padding(.top, 2)
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+        }
+    }
+
+    private func trigger(_ action: LicenseContactAction) {
+        guard let safeURL = LicenseContactRouter.validatedOpenURL(action.url) else { return }
+        if NSWorkspace.shared.urlForApplication(toOpen: safeURL) != nil {
+            openURL(safeURL)
+        } else {
+            copyToPasteboard(action)
+        }
+    }
+
+    private func copyToPasteboard(_ action: LicenseContactAction) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(action.tooltip, forType: .string)
+        copiedKind = action.kind
+        resetTask?.cancel()
+        resetTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            copiedKind = nil
+        }
     }
 }
 
@@ -1351,8 +1398,8 @@ private struct MadeByRow: View {
             }
             Spacer(minLength: 12)
             HStack(spacing: 10) {
-                CreditLink(title: "Website", url: URL(string: "https://ensembyte.vercel.app")!)
-                CreditLink(title: "GitHub", url: URL(string: "https://github.com/soumyachk101")!)
+                CreditLink(title: "Website", url: AppContact.websiteURL)
+                CreditLink(title: "GitHub", url: AppContact.githubProfileURL)
             }
         }
         .padding(.leading, 16)
