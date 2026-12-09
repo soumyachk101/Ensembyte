@@ -1307,6 +1307,7 @@ final class AppModel {
             destination.id = intent.destinationThreadID
             destination.providerAccountID = intent.destinationAccountID
             destination.providerAccountPrincipal = intent.destinationPrincipal
+            destination.handoffSourceThreadID = intent.sourceThreadID
             if let source {
                 destination.speedTier = source.speedTier
                 destination.hydraEnabled = source.hydraEnabled

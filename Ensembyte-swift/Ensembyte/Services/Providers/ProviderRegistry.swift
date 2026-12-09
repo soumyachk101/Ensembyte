@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider settings, account environments, CLI and API readers, and the isolated Debug profile.
- * [OUTPUT]: Provides provider status, catalogs, limits, balances, and account observations.
+ * [OUTPUT]: Provides provider status, catalogs, limits, balances, monotonic selection sequences, and account observations.
  * [POS]: Projects the selected account's observations into provider-wide views.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -97,8 +97,18 @@ final class ProviderRegistry {
     @ObservationIgnored private var forcedLimitReads: [ProviderKind: LimitsReadScope] = [:]
     @ObservationIgnored private var limitsReadGeneration: [ProviderKind: UUID] = [:]
 
+    struct ManualAccountSelection: Equatable, Sendable {
+        let generation: UInt64
+        let accountID: UUID
+        let scopedProjectID: UUID?
+        let scopedThreadID: UUID?
+    }
+
     /// Observations and history live in memory for the lifetime of this registry.
     var accountStates: [UUID: ProviderAccountState] = [:]
+    var accountSelectionChangedAt: [ProviderKind: Date] = [:]
+    var accountSelectionGeneration: UInt64 = 0
+    var lastManualSelection: [ProviderKind: ManualAccountSelection] = [:]
     @ObservationIgnored let accountObservationNow: @MainActor () -> Date
     @ObservationIgnored var accountReads: [UUID: [ProviderAccountRead.Kind: UUID]] = [:]
     @ObservationIgnored var removingAccounts: Set<UUID> = []

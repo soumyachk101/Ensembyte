@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The umbrella version tracks cross-project work. Each subproject (Ensembyte-swift,
 Ensembyte-rust) keeps its own changelog for platform-specific changes.
 
+## [1.1.24] - 2026-12-09
+
+Ensembyte 1.1.24 fixes sticky exhausted-account routing on both automatic and manual account switches (`AutoContinue`, `ThreadRuntime`, `ProviderAccountStore`, `ProviderRegistry+Accounts`, `CodexSession`), adds one-click continuation controls with attachment preservation, isolates non-default accounts from shell auth overrides, and hardens concurrency, identity, and project scoping.
+
+### macOS Updates (`Ensembyte-swift/`)
+- **One-Click & In-Thread Account Continuation (`LimitHandoffActions`, `UsageAccountSwitcher`, `ComposerView`, `ThreadRuntime`)**: Added **Continue on…** / **Switch & continue on…** actions and manual send-triggered handoffs preserving composer attachments, while withholding session account lock-in during pre-send warmup.
+- **Workspace Credit Depletion, Shell Auth Isolation & Hydra Carry-Over (`CodexSession`, `ClaudeSession`, `ACPSession`, `ProviderAccountStore`, `AppModel+HydraMerge`)**: Detects backend `limitReached` and quota exhaustion signals, strips conflicting shell env credentials on added profiles, unblocks auto-switch on idle Hydra chats with landed unmerged files, and carries inherited head landings across handoffs cleanly.
+- **Concurrency Locks, Scoped Selection & Picker Filtering (`AutoContinue`, `ProviderRegistry+Accounts`, `ThreadRuntime`, `TimelineRows`)**: Prevents duplicate concurrent handoff threads, enforces fail-closed Codex principal probes and normalized email deduplication, isolates manual redirects via monotonic generation & project scoping, syncs cooldown/failed-read/exhausted picker filters, and supports reverse-scanned `.warning`/`.error` limit CTAs.
+
 ## [1.1.23] - 2026-12-06
 
 Ensembyte 1.1.23 restores seamless in-app **Update & restart** for GitHub releases by verifying GitHub's immutable release SHA-256 digests and sizes alongside offline Ed25519 manifests, hardened signature continuity checks, and live metadata re-verification.

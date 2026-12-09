@@ -1,15 +1,55 @@
 /**
- * [INPUT]: Reads the active limit checkpoint and account list from AppModel.
- * [OUTPUT]: Requests cancellation or explicit approval of an unsent handoff draft.
- * [POS]: Adds continuation controls to the owning timeline notice.
+ * [INPUT]: Reads the active limit checkpoint, stopped thread state, and account headroom from AppModel.
+ * [OUTPUT]: Renders one-click continuation onto healthy accounts, wait cancellation, pre-populated handoff approval, and the composer limit banner.
+ * [POS]: Adds manual account continuation controls to timeline notices and the composer.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import SwiftUI
 
+enum LimitContinueTargetResolver {
+    @MainActor
+    static func eligibleTargets(for provider: ProviderKind, excluding sourceAccountID: UUID?, in model: AppModel) -> [ProviderAccount] {
+        model.providers.accounts.accounts(for: provider).filter { account in
+            let state = model.providers.accountState(account.id)
+            guard case .signedIn = state.auth else { return false }
+            return !model.providers.sharesIdentity(account, with: sourceAccountID)
+                && !state.isLimitReached
+                && !state.isExhausted
+                && !state.lastUsageReadFailed
+                && !model.autoContinue.isAccountLimited(account.id)
+        }
+    }
+
+    @MainActor
+    static func preferredTarget(for provider: ProviderKind, excluding sourceAccountID: UUID?, in model: AppModel) -> ProviderAccount? {
+        let targets = eligibleTargets(for: provider, excluding: sourceAccountID, in: model)
+        if let active = model.providers.accounts.activeAccount(for: provider),
+           targets.contains(where: { $0.id == active.id }) {
+            let state = model.providers.accountState(active.id)
+            let exposesLimits = PlanLimitsReader.exposesLimits(provider)
+            if !exposesLimits {
+                return active
+            }
+            if let observedAt = state.usageObservedAt,
+               Date.now.timeIntervalSince(observedAt) <= AutoSwitchPolicy.maxUsageAge,
+               let peak = state.peakPercent, peak.isFinite, peak >= 0,
+               peak < AutoSwitchPolicy.maxEligiblePeakPercent {
+                return active
+            }
+        }
+        return model.providers.healthyAlternateAccount(
+            for: provider,
+            excluding: sourceAccountID,
+            coolingDown: { model.autoContinue.isAccountLimited($0) }
+        )
+    }
+}
+
 struct LimitHandoffActions: View {
     @Environment(AppModel.self) private var model
     let threadID: UUID
-    let checkpointID: UUID
+    var checkpointID: UUID? = nil
+    var showsStoppedActions: Bool = false
     @State private var preview: LimitHandoff?
     @State private var showingDraft = false
     @State private var selectedAccountID: UUID?
@@ -18,38 +58,89 @@ struct LimitHandoffActions: View {
     @State private var working = false
 
     private var checkpoint: ContinuationCheckpoint? {
-        guard let value = model.existingRuntime(for: threadID)?.continuationCheckpoint,
+        guard let checkpointID,
+              let value = model.existingRuntime(for: threadID)?.continuationCheckpoint,
               value.id == checkpointID, value.state == .waiting else { return nil }
         return value
     }
 
+    private var thread: ChatThread? { model.thread(threadID) }
+    private var runtime: ThreadRuntime? { model.existingRuntime(for: threadID) }
+
+    private var sourceAccountID: UUID? {
+        checkpoint?.accountID ?? thread?.providerAccountID
+    }
+
+    private var activeProvider: ProviderKind? {
+        checkpoint?.provider ?? thread?.provider
+    }
+
     private var targets: [ProviderAccount] {
-        guard let checkpoint else { return [] }
-        return model.providers.accounts.accounts(for: checkpoint.provider).filter {
-            $0.id != checkpoint.accountID && model.providers.accountState($0.id).auth != .signedOut
-        }
+        guard let activeProvider else { return [] }
+        return LimitContinueTargetResolver.eligibleTargets(for: activeProvider, excluding: sourceAccountID, in: model)
+    }
+
+    private var preferredTarget: ProviderAccount? {
+        guard let activeProvider else { return nil }
+        return LimitContinueTargetResolver.preferredTarget(for: activeProvider, excluding: sourceAccountID, in: model)
+    }
+
+    private var canContinueStoppedThread: Bool {
+        guard showsStoppedActions, let runtime, let thread,
+              !thread.isHydraHead, !thread.isArchived,
+              !model.autoContinue.hasActiveHydraTeam(threadID) else { return false }
+        return runtime.lastTurnHitLimit && !targets.isEmpty
     }
 
     var body: some View {
-        if checkpoint != nil {
+        if checkpoint != nil || canContinueStoppedThread {
             HStack {
-                Button("Cancel continuation") {
-                    working = true
-                    Task {
-                        if !(await model.autoContinue.cancelWait(threadID, checkpointID: checkpointID)) {
-                            model.showToast("The wait could not be cancelled. Review the thread before sending.")
+                if let checkpoint {
+                    Button("Cancel continuation") {
+                        working = true
+                        Task {
+                            if !(await model.autoContinue.cancelWait(threadID, checkpointID: checkpoint.id)) {
+                                model.showToast("The wait could not be cancelled. Review the thread before sending.")
+                            }
+                            working = false
                         }
-                        working = false
                     }
                 }
-                if !targets.isEmpty {
+                if let preferred = preferredTarget {
+                    Button("Continue on \(preferred.title)") {
+                        working = true
+                        Task {
+                            if await model.autoContinue.continueStoppedThread(threadID, on: preferred.id) == nil {
+                                model.showToast("Could not switch this chat to \(preferred.title). Review account status before retrying.")
+                            }
+                            working = false
+                        }
+                    }
+                }
+                if let checkpoint, !targets.isEmpty {
                     Button("Prepare handoff…") {
                         working = true
                         Task {
-                            preview = await model.autoContinue.previewHandoff(threadID, checkpointID: checkpointID)
-                            selectedAccountID = nil
-                            objective = ""
-                            remaining = ""
+                            preview = await model.autoContinue.previewHandoff(threadID, checkpointID: checkpoint.id)
+                            selectedAccountID = preferredTarget?.id ?? targets.first?.id
+                            if let thread, let runtime {
+                                let unmerged = model.hydraUnmergedFileCount(of: threadID)
+                                objective = AutoSwitchDraftBuilder.objective(
+                                    fromSourcePrompt: runtime.autoSwitchSourcePrompt,
+                                    earlierPrompt: runtime.autoSwitchEarlierPrompt,
+                                    assistantSummary: runtime.autoSwitchAssistantSummary,
+                                    threadTitle: thread.title,
+                                    unmergedFiles: unmerged
+                                )
+                                remaining = AutoSwitchDraftBuilder.remainingWork(
+                                    completedTools: preview?.completedTools ?? 0,
+                                    followUpText: runtime.autoSwitchFollowUpsText,
+                                    unmergedFiles: unmerged
+                                )
+                            } else {
+                                objective = ""
+                                remaining = ""
+                            }
                             showingDraft = preview != nil
                             working = false
                         }
@@ -58,7 +149,7 @@ struct LimitHandoffActions: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(working)
+            .disabled(working || model.autoContinue.isHandoffInFlight(for: threadID))
             .popover(isPresented: $showingDraft) {
                 if let preview {
                     Form {
@@ -130,5 +221,83 @@ struct LegacySessionAccountPicker: View {
                 .padding()
                 .frame(width: 300)
             }
+    }
+}
+
+struct LimitContinueBanner: View {
+    @Environment(AppModel.self) private var model
+    let thread: ChatThread
+    let runtime: ThreadRuntime
+    let sourceAccountID: UUID
+    @State private var working = false
+
+    private var sourceTitle: String {
+        model.providers.accounts.account(sourceAccountID)?.title ?? thread.provider.displayName
+    }
+
+    private var preferredTarget: ProviderAccount? {
+        LimitContinueTargetResolver.preferredTarget(
+            for: thread.provider,
+            excluding: sourceAccountID,
+            in: model
+        )
+    }
+
+    var body: some View {
+        let preferred = preferredTarget
+        let activeMatches = preferred.map { $0.id == model.providers.accounts.activeAccount(for: thread.provider)?.id } ?? false
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.left.arrow.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Chrome.warning)
+            if let preferred {
+                Text(
+                    activeMatches && runtime.manualSwitchTargetAfterLimit() == preferred.id
+                        ? "Switched to \(preferred.title) — send or click to continue from \(sourceTitle)."
+                        : "Usage limit reached on \(sourceTitle)."
+                )
+                .font(.system(.caption))
+                .foregroundStyle(Chrome.secondaryText)
+                .lineLimit(2)
+                Spacer(minLength: 8)
+                Button("Continue on \(preferred.title)") {
+                    working = true
+                    Task {
+                        let extra = runtime.draft.outgoingText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let attachments = runtime.draft.attachments
+                        let handoff = await model.autoContinue.continueStoppedThread(
+                            thread.id,
+                            on: preferred.id,
+                            userPrompt: extra.isEmpty ? nil : extra,
+                            attachments: attachments
+                        )
+                        if handoff == nil {
+                            model.showToast("Could not switch this chat to \(preferred.title). Check account status.")
+                        } else if !extra.isEmpty || !attachments.isEmpty {
+                            runtime.draft = ComposerDraft()
+                        }
+                        working = false
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(working || model.autoContinue.isHandoffInFlight(for: thread.id))
+            } else {
+                Text("Usage limit reached on \(sourceTitle). No healthy alternate account has headroom right now.")
+                    .font(.system(.caption))
+                    .foregroundStyle(Chrome.secondaryText)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Chrome.warning.opacity(0.10))
+        )
+        .task(id: thread.id) {
+            await model.providers.refreshAccounts(thread.provider, force: false)
+        }
     }
 }

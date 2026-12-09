@@ -246,6 +246,100 @@ final class AutoSwitchAccountTests: XCTestCase {
         XCTAssertTrue(reloaded.autoSwitchAccountOnLimit)
     }
 
+    func testUsageLimitSignalMatchesWorkspaceCreditsAndQuotaMessages() {
+        XCTAssertTrue(UsageLimitSignal.matches(
+            "Your workspace is out of credits. Ask your workspace owner to refill in order to continue."
+        ))
+        XCTAssertTrue(UsageLimitSignal.matches("You've reached your workspace credit limit"))
+        XCTAssertTrue(UsageLimitSignal.matches("Workspace credits depleted until billing cycle"))
+        XCTAssertTrue(UsageLimitSignal.matches("You exceeded your current quota, please check your plan"))
+        XCTAssertFalse(UsageLimitSignal.matches(""))
+        XCTAssertFalse(UsageLimitSignal.matches("The Internet connection appears to be offline."))
+        XCTAssertFalse(UsageLimitSignal.matches("Index out of bounds during workspace build"))
+    }
+
+    func testCodexPlanLimitsDetectsDisallowedUsageAndDepletedWorkspaceCredits() {
+        let depletedJSON: JSONValue = [
+            "ordinaryUsageAllowed": false,
+            "rateLimitReachedType": "workspace_member_credits_depleted",
+            "rateLimits": [
+                "limitId": "codex",
+                "planType": "team",
+                "spendControlReached": false,
+                "primary": ["usedPercent": 12, "windowDurationMins": 300, "resetsAt": 1_800_003_600],
+                "secondary": ["usedPercent": 4, "windowDurationMins": 10_080, "resetsAt": 1_800_600_000],
+            ],
+        ]
+        let depleted = CodexSession.parsePlanLimits(depletedJSON)
+        XCTAssertEqual(depleted?.limitReached, true)
+
+        let healthyJSON: JSONValue = [
+            "ordinaryUsageAllowed": true,
+            "rateLimitReachedType": .null,
+            "rateLimits": [
+                "limitId": "codex",
+                "planType": "team",
+                "spendControlReached": false,
+                "primary": ["usedPercent": 0, "windowDurationMins": 300, "resetsAt": 1_800_003_600],
+            ],
+        ]
+        let healthy = CodexSession.parsePlanLimits(healthyJSON)
+        XCTAssertEqual(healthy?.limitReached, false)
+
+        let spendCapJSON: JSONValue = [
+            "ordinaryUsageAllowed": true,
+            "rateLimits": [
+                "planType": "team",
+                "spendControlReached": true,
+                "primary": ["usedPercent": 5, "windowDurationMins": 300, "resetsAt": 1_800_003_600],
+            ],
+        ]
+        let spendCapped = CodexSession.parsePlanLimits(spendCapJSON)
+        XCTAssertEqual(spendCapped?.limitReached, true)
+    }
+
+    func testSelectFallbackRejectsLimitReachedFlagEvenWhenPeakPercentIsLow() {
+        let now = Date(timeIntervalSinceReferenceDate: 12_000)
+        let source = ProviderAccount(id: UUID(), provider: .codex, home: nil, name: "Source", email: "a@example.com", addedAt: now)
+        let depletedLowPercent = ProviderAccount(id: UUID(), provider: .codex, home: "/tmp/d1", name: "Depleted", email: "b@example.com", addedAt: now)
+        let healthy = ProviderAccount(id: UUID(), provider: .codex, home: "/tmp/d2", name: "Healthy", email: "c@example.com", addedAt: now)
+
+        let candidates: [AutoSwitchCandidate] = [
+            .init(account: source, auth: .signedIn(source.email), peakPercent: 100, usageObservedAt: now, exhausted: true),
+            .init(account: depletedLowPercent, auth: .signedIn(depletedLowPercent.email), peakPercent: 0, usageObservedAt: now, exhausted: false, limitReached: true),
+            .init(account: healthy, auth: .signedIn(healthy.email), peakPercent: 25, usageObservedAt: now, exhausted: false, limitReached: false),
+        ]
+
+        let picked = AutoSwitchPolicy.selectFallback(
+            for: .codex,
+            sourceAccountID: source.id,
+            visitedAccountIDs: [source.id],
+            candidates: candidates,
+            exposesLimits: true,
+            now: now
+        )
+        XCTAssertEqual(picked?.id, healthy.id)
+    }
+
+    func testDraftBuilderSupportsExtraPromptAndUnmergedCheckoutNoteSafely() {
+        let objective = AutoSwitchDraftBuilder.objective(
+            fromSourcePrompt: "Verify release pipeline",
+            threadTitle: "Release",
+            extraPrompt: "continue with sk-ant-api03-secretvalue12345",
+            unmergedFiles: 3
+        )
+        XCTAssertTrue(objective.contains("Verify release pipeline"))
+        XCTAssertTrue(objective.contains("Follow-up request: continue with"))
+        XCTAssertFalse(objective.contains("sk-ant-api03-secretvalue12345"))
+
+        let remaining = AutoSwitchDraftBuilder.remainingWork(
+            completedTools: 2,
+            followUpText: nil,
+            unmergedFiles: 3
+        )
+        XCTAssertTrue(remaining.contains("3 unmerged modified files"))
+    }
+
     // MARK: - Integration Tests (AutoContinue + AppModel + ThreadRuntime + Storage)
 
     @MainActor
@@ -682,6 +776,372 @@ final class AutoSwitchAccountTests: XCTestCase {
         XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
     }
 
+    // MARK: - Step 4 Hardening TDD Tests
+
+    @MainActor
+    func testConcurrentManualHandoffsForSameThreadSerializeAndAvoidDuplicates() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 0), ("95", 0)])
+        defer { fixture.cleanUp() }
+
+        let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Serialize duplicate click protection")
+        session.onEvent?(.usageLimit(resetsAt: nil))
+        runtime.rehearse(.turnCompleted(status: .failed, error: "You've hit your usage limit", identity: nil))
+        let idle = await fixture.eventually { !runtime.isRunning && runtime.lastTurnHitLimit }
+        XCTAssertTrue(idle)
+
+        let threadID = runtime.threadID
+        let target1 = fixture.accounts[1].id
+        let target2 = fixture.accounts[2].id
+        async let firstCall = fixture.app.autoContinue.continueStoppedThread(threadID, on: target1, userPrompt: "continue 1")
+        async let secondCall = fixture.app.autoContinue.continueStoppedThread(threadID, on: target2, userPrompt: "continue 2")
+        let results = await [firstCall, secondCall]
+
+        let created = results.compactMap { $0 }
+        XCTAssertEqual(created.count, 1, "Only one concurrent continueStoppedThread call may succeed, got \(results)")
+        let firstDest = try XCTUnwrap(created.first)
+        let done = await fixture.eventually {
+            let dest = fixture.app.runtime(for: firstDest)
+            return dest.turns.count == 1 && !dest.isRunning && dest.turns.last?.status == .completed
+        }
+        XCTAssertTrue(done)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1) + fixture.sentTurns(accountIndex: 2), 1)
+        XCTAssertFalse(fixture.app.autoContinue.isHandoffInFlight(for: threadID))
+    }
+
+    @MainActor
+    func testHydraUnmergedHeadsCarryOverThroughHandoffWithoutSiblingBlocking() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 0)])
+        defer { fixture.cleanUp() }
+
+        let srcFile = fixture.projectURL.appending(path: "shared-landing.txt")
+        try Data("initial\n".utf8).write(to: srcFile)
+        try await Git(fixture.projectURL.path).run(["init"])
+        try await Git(fixture.projectURL.path).run(["config", "user.email", "test@example.test"])
+        try await Git(fixture.projectURL.path).run(["config", "user.name", "Test"])
+        try await Git(fixture.projectURL.path).run(["add", "shared-landing.txt"])
+        try await Git(fixture.projectURL.path).run(["commit", "-m", "init"])
+
+        let lead = try await fixture.makeRuntime(account: fixture.accounts[0])
+        fixture.app.updateThread(lead.threadID) {
+            $0.hydraEnabled = true
+            $0.worktreePath = fixture.projectURL.path
+        }
+        let session = try await lead.codexSessionForVoice()
+        fixture.persistSession(session, runtime: lead)
+
+        // Head finished cleanly with unmerged edit on shared-landing.txt.
+        try Data("from head\n".utf8).write(to: srcFile)
+        let head = try XCTUnwrap(fixture.app.newThread(in: fixture.project, workspace: .local))
+        fixture.app.updateThread(head.id) {
+            $0.parentThreadID = lead.threadID
+            $0.lastStatus = .completed
+            var info = HydraHeadInfo(index: 0, task: "Update landing", kind: .ensembyte, origin: .delegated)
+            info.status = .completed
+            var landing = HydraLanding()
+            landing.files = [HydraLanding.File(path: "shared-landing.txt", additions: 1, deletions: 1)]
+            info.landing = landing
+            $0.hydra = info
+        }
+
+        lead.rehearseTurn("Finish integration")
+        lead.rehearse(.notice(Notice(level: .error, message: "Your workspace is out of credits.")))
+        lead.rehearse(.turnCompleted(status: .failed, error: "Your workspace is out of credits.", identity: nil))
+        let idle = await fixture.eventually { !lead.isRunning && lead.lastTurnHitLimit }
+        XCTAssertTrue(idle)
+
+        let rawDestID = await fixture.app.autoContinue.continueStoppedThread(lead.threadID, on: fixture.accounts[1].id)
+        let destID = try XCTUnwrap(rawDestID)
+        let destRuntime = fixture.app.runtime(for: destID)
+        let destDone = await fixture.eventually {
+            destRuntime.turns.count == 1 && !destRuntime.isRunning && destRuntime.turns.last?.status == .completed
+        }
+        XCTAssertTrue(destDone)
+
+        let destThread = try XCTUnwrap(fixture.app.thread(destID))
+        XCTAssertEqual(destThread.handoffSourceThreadID, lead.threadID)
+        XCTAssertGreaterThan(fixture.app.hydraUnmergedFileCount(of: destID), 0)
+
+        let ancestors = fixture.app.handoffAncestors(of: destID)
+        XCTAssertTrue(ancestors.contains(lead.threadID))
+        let work = await fixture.app.hydraWorkForTesting(of: destID)
+        XCTAssertTrue(work.paths.contains("shared-landing.txt"))
+        XCTAssertFalse(work.unverified.contains("shared-landing.txt"))
+    }
+
+    @MainActor
+    func testManualSwitchOnSendPreservesAttachmentsIncludingAttachmentOnlyDraft() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 0)])
+        defer { fixture.cleanUp() }
+
+        let samplePath = fixture.projectURL.appending(path: "spec.txt")
+        try Data("important context\n".utf8).write(to: samplePath)
+        let attachment = Attachment(name: "spec.txt", path: samplePath.path, mimeType: "text/plain")
+
+        let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Check attached file")
+        session.onEvent?(.usageLimit(resetsAt: nil))
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Your workspace is out of credits.", identity: nil))
+        let stopped = await fixture.eventually { !runtime.isRunning && runtime.lastTurnHitLimit }
+        XCTAssertTrue(stopped)
+
+        fixture.app.providers.useAccount(
+            fixture.accounts[1],
+            scopedProjectID: fixture.project.id,
+            scopedThreadID: runtime.threadID
+        )
+        runtime.draft.text = ""
+        runtime.draft.attachments = [attachment]
+        runtime.send()
+
+        let handedOff = await fixture.eventually {
+            if case .handedOff(let dest)? = fixture.app.autoContinue.outcomes[runtime.threadID] {
+                let r = fixture.app.runtime(for: dest)
+                return r.turns.count == 1 && !r.isRunning && r.turns.last?.status == .completed
+            }
+            return false
+        }
+        XCTAssertTrue(handedOff)
+        guard case .handedOff(let destID)? = fixture.app.autoContinue.outcomes[runtime.threadID] else {
+            return XCTFail("Expected attachment-only manual switch to hand off")
+        }
+        let destRuntime = fixture.app.runtime(for: destID)
+        let sentAttachments = destRuntime.entries.compactMap { entry -> [Attachment]? in
+            if case .user(let msg) = entry.item.content { return msg.attachments }
+            return nil
+        }.flatMap { $0 }
+        XCTAssertEqual(sentAttachments, [attachment])
+    }
+
+    @MainActor
+    func testManualSwitchAndHeadroomRejectSameEmailStaleUsageAndFailClosedProbe() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 0), ("95", 0)])
+        defer { fixture.cleanUp() }
+
+        // Accounts 0 and 1 share the same email; Account 2 has stale/missing usage in headroom check.
+        fixture.app.providers.accounts.noteIdentity(fixture.accounts[0].id, email: "Soumya@Example.com", plan: "team")
+        fixture.app.providers.accounts.noteIdentity(fixture.accounts[1].id, email: "  soumya@example.com ", plan: "team")
+        fixture.app.providers.accounts.noteIdentity(fixture.accounts[2].id, email: "second@example.com", plan: "team")
+
+        let read0 = try XCTUnwrap(fixture.app.providers.beginAccountRead(fixture.accounts[0], kind: .usage))
+        fixture.app.providers.recordAccountUsage(PlanLimits(planName: "team", windows: [
+            .init(id: "5h", title: "5-hour limit", percent: 100, resetsAt: nil),
+        ], limitReached: true), from: read0)
+        let read1 = try XCTUnwrap(fixture.app.providers.beginAccountRead(fixture.accounts[1], kind: .usage))
+        fixture.app.providers.recordAccountUsage(PlanLimits(planName: "team", windows: [
+            .init(id: "5h", title: "5-hour limit", percent: 0, resetsAt: nil),
+        ], limitReached: false), from: read1)
+        // Account 2 is signedIn with NO usageObservedAt yet -> healthyAlternateAccount MUST NOT synthesize 85%!
+        let auth2 = try XCTUnwrap(fixture.app.providers.beginAccountRead(fixture.accounts[2], kind: .auth))
+        fixture.app.providers.recordAccountAuth(.signedIn("second@example.com"), from: auth2)
+        let auth1 = try XCTUnwrap(fixture.app.providers.beginAccountRead(fixture.accounts[1], kind: .auth))
+        fixture.app.providers.recordAccountAuth(.signedIn("soumya@example.com"), from: auth1)
+
+        XCTAssertNil(
+            fixture.app.providers.healthyAlternateAccount(for: .codex, excluding: fixture.accounts[0].id),
+            "Same-email alternate and unmeasured usage account must both be excluded"
+        )
+
+        // Now give account 2 fresh low usage, verify same-email account 1 is still filtered in UI resolver.
+        let read2 = try XCTUnwrap(fixture.app.providers.beginAccountRead(fixture.accounts[2], kind: .usage))
+        fixture.app.providers.recordAccountUsage(PlanLimits(planName: "team", windows: [
+            .init(id: "5h", title: "5-hour limit", percent: 5, resetsAt: nil),
+        ], limitReached: false), from: read2)
+        let targets = LimitContinueTargetResolver.eligibleTargets(
+            for: .codex, excluding: fixture.accounts[0].id, in: fixture.app
+        )
+        XCTAssertEqual(targets.map(\.id), [fixture.accounts[2].id])
+
+        // Probe failure on account 2 (failing account/read) must fail closed when source had a Codex principal.
+        let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        fixture.app.updateThread(runtime.threadID) {
+            $0.providerAccountPrincipal = ProviderAccountPrincipal(provider: .codex, subject: "fixture-principal-31")
+        }
+        runtime.rehearseTurn("Fail-closed probe test")
+        session.onEvent?(.usageLimit(resetsAt: nil))
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Usage limit", identity: nil))
+        let idle = await fixture.eventually { !runtime.isRunning && runtime.lastTurnHitLimit }
+        XCTAssertTrue(idle)
+
+        let home2 = URL(fileURLWithPath: try XCTUnwrap(fixture.accounts[2].home))
+        try Data("1\n".utf8).write(to: home2.appending(path: ".fixture-fail-principal"))
+        let beforeActiveID = fixture.app.providers.accounts.activeAccount(for: .codex)?.id
+        let aborted = await fixture.app.autoContinue.continueStoppedThread(runtime.threadID, on: fixture.accounts[2].id)
+        XCTAssertNil(aborted)
+        XCTAssertEqual(fixture.app.providers.accounts.activeAccount(for: .codex)?.id, beforeActiveID)
+    }
+
+    @MainActor
+    func testManualSwitchScopesToProjectAndUsesMonotonicGeneration() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 0)])
+        defer { fixture.cleanUp() }
+
+        let projectBWorkspace = try TemporaryTestWorkspace()
+        defer { projectBWorkspace.cleanUp() }
+        let projectB = fixture.app.addProject(at: projectBWorkspace.directory)
+        defer { fixture.app.removeProject(projectB) }
+
+        let runtimeA = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let sessionA = try await runtimeA.codexSessionForVoice()
+        fixture.persistSession(sessionA, runtime: runtimeA)
+        runtimeA.rehearseTurn("Project A task")
+        sessionA.onEvent?(.usageLimit(resetsAt: nil))
+        runtimeA.rehearse(.turnCompleted(status: .failed, error: "You've hit your usage limit", identity: nil))
+        let stoppedA = await fixture.eventually { !runtimeA.isRunning && runtimeA.lastTurnHitLimit }
+        XCTAssertTrue(stoppedA)
+
+        // Switching account scoped to Project B must NOT hijack Project A's runtimeA!
+        let threadB = try XCTUnwrap(fixture.app.newThread(in: projectB, workspace: .local))
+        fixture.app.selectedThreadID = threadB.id
+        fixture.app.providers.useAccount(
+            fixture.accounts[1],
+            scopedProjectID: projectB.id,
+            scopedThreadID: threadB.id
+        )
+        XCTAssertNil(runtimeA.manualSwitchTargetAfterLimit())
+
+        // Reselect Project A's thread and switch scoped to Project A -> works via monotonic generation even if wall clock skews backward.
+        fixture.app.selectedThreadID = runtimeA.threadID
+        fixture.app.providers.useAccount(
+            fixture.accounts[1],
+            scopedProjectID: fixture.project.id,
+            scopedThreadID: runtimeA.threadID
+        )
+        XCTAssertEqual(runtimeA.manualSwitchTargetAfterLimit(), fixture.accounts[1].id)
+    }
+
+    func testIsolatedAccountEnvironmentStripsShellAuthOverridesWhileDefaultPreservesThem() {
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin",
+            "ANTHROPIC_AUTH_TOKEN": "shared-gateway-token",
+            "ANTHROPIC_API_KEY": "shared-anthropic-key",
+            "ANTHROPIC_BASE_URL": "https://proxy.example.test",
+            "CLAUDE_CODE_OAUTH_TOKEN": "shared-oauth",
+            "OPENAI_API_KEY": "shared-openai-key",
+            "CODEX_API_KEY": "shared-codex-key",
+            "OPENAI_BASE_URL": "https://openai-proxy.example.test",
+        ]
+
+        let defaultClaude = ProviderAccount(provider: .claude, home: nil)
+        var defaultClaudeEnv = baseEnv
+        ProviderAccountStore.apply(defaultClaude, to: &defaultClaudeEnv)
+        XCTAssertEqual(defaultClaudeEnv["ANTHROPIC_AUTH_TOKEN"], "shared-gateway-token")
+        XCTAssertEqual(defaultClaudeEnv["ANTHROPIC_BASE_URL"], "https://proxy.example.test")
+
+        let secondaryClaude = ProviderAccount(provider: .claude, home: "/tmp/claude-second")
+        var secondaryClaudeEnv = baseEnv
+        ProviderAccountStore.apply(secondaryClaude, to: &secondaryClaudeEnv)
+        XCTAssertEqual(secondaryClaudeEnv["CLAUDE_CONFIG_DIR"], "/tmp/claude-second")
+        for key in ProviderAccountStore.isolatedAuthEnvironmentKeys(for: .claude) {
+            XCTAssertNil(secondaryClaudeEnv[key], "Expected \(key) stripped for non-default Claude account")
+        }
+        XCTAssertEqual(secondaryClaudeEnv["OPENAI_API_KEY"], "shared-openai-key")
+
+        let secondaryCodex = ProviderAccount(provider: .codex, home: "/tmp/codex-second")
+        var secondaryCodexEnv = baseEnv
+        ProviderAccountStore.apply(secondaryCodex, to: &secondaryCodexEnv)
+        XCTAssertEqual(secondaryCodexEnv["CODEX_HOME"], "/tmp/codex-second")
+        for key in ProviderAccountStore.isolatedAuthEnvironmentKeys(for: .codex) {
+            XCTAssertNil(secondaryCodexEnv[key], "Expected \(key) stripped for non-default Codex account")
+        }
+    }
+
+    @MainActor
+    func testWarningLimitNoticeRecognizedAndDeduplicatedInLastTurnOnly() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 0)])
+        defer { fixture.cleanUp() }
+
+        let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        for index in 0..<40 {
+            runtime.rehearseTurn("Completed prior turn \(index)")
+            runtime.rehearse(.turnCompleted(status: .completed, error: nil, identity: nil))
+            let ok = await fixture.eventually { !runtime.isRunning }
+            XCTAssertTrue(ok)
+        }
+
+        runtime.rehearseTurn("Turn ending on warning rate limit")
+        runtime.rehearse(.notice(Notice(level: .warning, message: "Claude hit a usage limit. It resets at 5:00 PM.")))
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Request failed", identity: nil))
+        let idle = await fixture.eventually { !runtime.isRunning && runtime.turns.last?.status == .failed }
+        XCTAssertTrue(idle)
+        XCTAssertTrue(runtime.lastTurnHitLimit)
+
+        let warningNoticeID = try XCTUnwrap(runtime.entries.last(where: {
+            if case .notice(let n) = $0.item.content {
+                return n.level == .warning && n.message.contains("Claude hit a usage limit")
+            }
+            return false
+        })?.id)
+        XCTAssertTrue(runtime.isLatestLimitNoticeEntry(warningNoticeID))
+
+        // If both a warning limit notice and a trailing error limit notice arrive in the same failed turn,
+        // only the latest carries the CTA.
+        runtime.rehearseTurn("Second turn with warning and error limit notices")
+        runtime.rehearse(.notice(Notice(level: .warning, message: "Claude hit a usage limit. It resets at 5:00 PM.")))
+        let secondWarningID = try XCTUnwrap(runtime.entries.last?.id)
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached", identity: nil))
+        let idle2 = await fixture.eventually { !runtime.isRunning && runtime.turns.last?.status == .failed }
+        XCTAssertTrue(idle2)
+        let errorNoticeID = try XCTUnwrap(runtime.entries.last(where: {
+            if case .notice(let n) = $0.item.content {
+                return n.level == .error && n.message == "Usage limit reached"
+            }
+            return false
+        })?.id)
+        XCTAssertFalse(runtime.isLatestLimitNoticeEntry(secondWarningID))
+        XCTAssertTrue(runtime.isLatestLimitNoticeEntry(errorNoticeID))
+    }
+
+    @MainActor
+    func testPickerFiltersCooldownFailedReadAndExhaustedAccounts() throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 10), ("95", 98)])
+        defer { fixture.cleanUp() }
+
+        for (index, account) in fixture.accounts.enumerated() {
+            let auth = try XCTUnwrap(fixture.app.providers.beginAccountRead(account, kind: .auth))
+            fixture.app.providers.recordAccountAuth(.signedIn("user\(index)@example.com"), from: auth)
+        }
+        let read0 = try XCTUnwrap(fixture.app.providers.beginAccountRead(fixture.accounts[0], kind: .usage))
+        fixture.app.providers.recordAccountUsage(PlanLimits(planName: "team", windows: [
+            .init(id: "5h", title: "5-hour limit", percent: 100, resetsAt: nil),
+        ], limitReached: true), from: read0)
+        // Account 1 looks low in registry cache, yet failed latest usage read -> excluded.
+        let read1Healthy = try XCTUnwrap(fixture.app.providers.beginAccountRead(fixture.accounts[1], kind: .usage))
+        fixture.app.providers.recordAccountUsage(PlanLimits(planName: "team", windows: [
+            .init(id: "5h", title: "5-hour limit", percent: 10, resetsAt: nil),
+        ], limitReached: false), from: read1Healthy)
+        let read1Fail = try XCTUnwrap(fixture.app.providers.beginAccountRead(fixture.accounts[1], kind: .usage))
+        fixture.app.providers.recordAccountUsage(nil, from: read1Fail)
+
+        // Account 2 is >= 95% (exhausted).
+        let read2 = try XCTUnwrap(fixture.app.providers.beginAccountRead(fixture.accounts[2], kind: .usage))
+        fixture.app.providers.recordAccountUsage(PlanLimits(planName: "team", windows: [
+            .init(id: "5h", title: "5-hour limit", percent: 98, resetsAt: nil),
+        ], limitReached: false), from: read2)
+
+        XCTAssertNil(fixture.app.providers.accountWithHeadroom(for: .codex, coolingDown: { _ in false }))
+        XCTAssertTrue(LimitContinueTargetResolver.eligibleTargets(
+            for: .codex, excluding: fixture.accounts[0].id, in: fixture.app
+        ).isEmpty)
+        XCTAssertNil(LimitContinueTargetResolver.preferredTarget(
+            for: .codex, excluding: fixture.accounts[0].id, in: fixture.app
+        ))
+
+        // Recover account 1 on disk, then mark it cooled down in AutoContinue -> headroom lookup still rejects it.
+        let read1Recover = try XCTUnwrap(fixture.app.providers.beginAccountRead(fixture.accounts[1], kind: .usage))
+        fixture.app.providers.recordAccountUsage(PlanLimits(planName: "team", windows: [
+            .init(id: "5h", title: "5-hour limit", percent: 5, resetsAt: nil),
+        ], limitReached: false), from: read1Recover)
+        let limitedID = fixture.accounts[1].id
+        XCTAssertNil(fixture.app.providers.accountWithHeadroom(for: .codex, coolingDown: { $0 == limitedID }))
+    }
+
     // MARK: - Step 5: High-Concurrency User Load Simulation
 
     func testHighConcurrencyPolicyCooldownAndSanitizationLoadSimulation() async throws {
@@ -822,6 +1282,380 @@ final class AutoSwitchAccountTests: XCTestCase {
         XCTAssertLessThan(refreshes, burstCount, "Expected burst refresh deduplication, got \(refreshes)")
     }
 
+    func testHighConcurrencyManualSwitchIsolationAndDuplicateEmailLoadSimulation() async throws {
+        let userCount = 3_000
+        let now = Date(timeIntervalSinceReferenceDate: 30_000)
+        let sourceID = UUID()
+        let sameEmailID = UUID()
+        let depletedID = UUID()
+        let healthyIDs = (0..<6).map { _ in UUID() }
+
+        let source = ProviderAccount(id: sourceID, provider: .codex, home: nil, name: "Source", email: "owner@example.com", addedAt: now)
+        let sameEmail = ProviderAccount(id: sameEmailID, provider: .codex, home: "/tmp/dup", name: "Dup", email: "  OWNER@example.com ", addedAt: now)
+        let depleted = ProviderAccount(id: depletedID, provider: .codex, home: "/tmp/dep", name: "Depleted", email: "depleted@example.com", addedAt: now)
+        let healthy = healthyIDs.enumerated().map { idx, id in
+            ProviderAccount(id: id, provider: .codex, home: "/tmp/h-\(idx)", name: "H-\(idx)", email: "h\(idx)@example.com", addedAt: now)
+        }
+        let allAccounts = [source, sameEmail, depleted] + healthy
+        let sharedEnv: [String: String] = [
+            "PATH": "/usr/bin",
+            "ANTHROPIC_AUTH_TOKEN": "shell-token",
+            "ANTHROPIC_BASE_URL": "https://gateway.example.test",
+            "OPENAI_API_KEY": "shell-openai",
+            "CODEX_API_KEY": "shell-codex",
+        ]
+
+        let claudeDefault = ProviderAccount(provider: .claude, home: nil)
+        let claudeIsolated = ProviderAccount(provider: .claude, home: "/tmp/claude-iso")
+        let codexIsolated = ProviderAccount(provider: .codex, home: "/tmp/codex-iso")
+
+        let start = ContinuousClock.now
+        let passed = try await withThrowingTaskGroup(of: Bool.self) { group in
+            for idx in 0..<userCount {
+                group.addTask {
+                    var defaultEnv = sharedEnv
+                    ProviderAccountStore.apply(claudeDefault, to: &defaultEnv)
+                    guard defaultEnv["ANTHROPIC_AUTH_TOKEN"] == "shell-token" else { return false }
+
+                    var claudeEnv = sharedEnv
+                    ProviderAccountStore.apply(claudeIsolated, to: &claudeEnv)
+                    guard claudeEnv["CLAUDE_CONFIG_DIR"] == "/tmp/claude-iso",
+                          claudeEnv["ANTHROPIC_AUTH_TOKEN"] == nil,
+                          claudeEnv["ANTHROPIC_BASE_URL"] == nil else { return false }
+
+                    var codexEnv = sharedEnv
+                    ProviderAccountStore.apply(codexIsolated, to: &codexEnv)
+                    guard codexEnv["CODEX_HOME"] == "/tmp/codex-iso",
+                          codexEnv["OPENAI_API_KEY"] == nil,
+                          codexEnv["CODEX_API_KEY"] == nil else { return false }
+
+                    let candidates = allAccounts.enumerated().map { offset, account in
+                        AutoSwitchCandidate(
+                            account: account,
+                            auth: .signedIn(account.email),
+                            peakPercent: account.id == depletedID ? 2 : Double((idx + offset * 7) % 85),
+                            usageObservedAt: now,
+                            exhausted: account.id == sourceID,
+                            lastUsageReadFailed: false,
+                            principal: ProviderAccountPrincipal(provider: .codex, subject: "sub-\(account.id.uuidString.prefix(8))"),
+                            reservedCount: (idx + offset) % 2,
+                            limitReached: account.id == depletedID
+                        )
+                    }
+                    guard let chosen = AutoSwitchPolicy.selectFallback(
+                        for: .codex,
+                        sourceAccountID: sourceID,
+                        visitedAccountIDs: [sourceID],
+                        candidates: candidates,
+                        exposesLimits: true,
+                        now: now,
+                        sourceEmail: source.email
+                    ) else {
+                        return false
+                    }
+                    return chosen.id != sameEmailID && chosen.id != depletedID && chosen.id != sourceID
+                }
+            }
+            var ok = 0
+            for try await result in group {
+                if result { ok += 1 }
+            }
+            return ok
+        }
+        let elapsed = ContinuousClock.now - start
+        XCTAssertEqual(passed, userCount)
+        XCTAssertLessThan(elapsed, .seconds(10))
+    }
+
+    @MainActor
+    func testHighConcurrencyManualAndAutoFailoverContentionBurst() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 5), ("95", 10), ("99", 15)])
+        defer { fixture.cleanUp() }
+
+        let projectBWorkspace = try TemporaryTestWorkspace()
+        defer { projectBWorkspace.cleanUp() }
+        let projectB = fixture.app.addProject(at: projectBWorkspace.directory)
+        defer { fixture.app.removeProject(projectB) }
+
+        let threadCount = 12
+        var runtimes: [ThreadRuntime] = []
+        runtimes.reserveCapacity(threadCount)
+        for index in 0..<threadCount {
+            let r = try await fixture.makeRuntime(account: fixture.accounts[0])
+            let s = try await r.codexSessionForVoice()
+            fixture.persistSession(s, runtime: r)
+            r.rehearseTurn("Contention thread #\(index)")
+            r.rehearse(.notice(Notice(level: .warning, message: "Your workspace is out of credits.")))
+            r.rehearse(.turnCompleted(status: .failed, error: "Request failed", identity: nil))
+            let idle = await fixture.eventually { !r.isRunning && r.lastTurnHitLimit }
+            XCTAssertTrue(idle)
+            runtimes.append(r)
+        }
+
+        // Fire 3 colliding continuation attempts per thread simultaneously (36 concurrent manual calls across 12 threads)
+        // plus concurrent scoped projectB useAccount mutations to stress locks & scoping together.
+        let targets = [fixture.accounts[1].id, fixture.accounts[2].id, fixture.accounts[3].id]
+        let threadIDs = runtimes.map(\.threadID)
+        let app = fixture.app
+        let projectBID = projectB.id
+        let switchAccount1 = fixture.accounts[1]
+        let switchAccount2 = fixture.accounts[2]
+        let switchAccount3 = fixture.accounts[3]
+        let switchAccounts = [switchAccount1, switchAccount2, switchAccount3]
+        let tasks = threadIDs.enumerated().flatMap { index, sourceThreadID in
+            (0..<3).map { attempt -> (Int, Task<UUID?, Never>) in
+                let target = targets[(index + attempt) % targets.count]
+                let scopedAccount = switchAccounts[index % switchAccounts.count]
+                let task = Task { @MainActor in
+                    if attempt == 0 {
+                        app.providers.useAccount(
+                            scopedAccount,
+                            scopedProjectID: projectBID,
+                            scopedThreadID: nil
+                        )
+                    }
+                    return await app.autoContinue.continueStoppedThread(
+                        sourceThreadID,
+                        on: target,
+                        userPrompt: "Concurrent rescue \(index)-\(attempt)"
+                    )
+                }
+                return (index, task)
+            }
+        }
+        var resultsByThread: [Int: [UUID]] = [:]
+        for (index, task) in tasks {
+            if let dest = await task.value {
+                resultsByThread[index, default: []].append(dest)
+            }
+        }
+
+        // Every thread must spawn AT MOST 1 and EXACTLY 1 destination thread across all 3 colliding callers.
+        for index in 0..<threadCount {
+            XCTAssertEqual(resultsByThread[index]?.count, 1, "Thread \(index) spawned duplicate destinations: \(String(describing: resultsByThread[index]))")
+            XCTAssertFalse(fixture.app.autoContinue.isHandoffInFlight(for: runtimes[index].threadID))
+            // ProjectB selection must never unblock ProjectA manual send auto-redirect on runtime[index].
+            XCTAssertNil(runtimes[index].manualSwitchTargetAfterLimit())
+        }
+
+        let allDone = await fixture.eventually {
+            runtimes.enumerated().allSatisfy { index, _ in
+                guard let destID = resultsByThread[index]?.first else { return false }
+                let dest = fixture.app.runtime(for: destID)
+                return dest.turns.count == 1 && !dest.isRunning && dest.turns.last?.status == .completed
+            }
+        }
+        XCTAssertTrue(allDone)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        let totalHealthySends = try fixture.sentTurns(accountIndex: 1) + fixture.sentTurns(accountIndex: 2) + fixture.sentTurns(accountIndex: 3)
+        XCTAssertEqual(totalHealthySends, threadCount)
+    }
+
+    @MainActor
+    func testAutoSwitchProceedsForIdleHydraLeadWithUnmergedHeadWork() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 0)])
+        defer { fixture.cleanUp() }
+
+        fixture.app.settings.autoSwitchAccountOnLimit = true
+        fixture.app.settings.autoContinueAfterLimit = false
+
+        let lead = try await fixture.makeRuntime(account: fixture.accounts[0])
+        fixture.app.updateThread(lead.threadID) { $0.hydraEnabled = true }
+        let session = try await lead.codexSessionForVoice()
+        fixture.persistSession(session, runtime: lead)
+
+        // Attach a finished Hydra head whose landed file edits are not yet merged (same as real /goal runs).
+        let srcFile = fixture.projectURL.appending(path: "landing.txt")
+        try Data("head edit\n".utf8).write(to: srcFile)
+        let finishedHead = try XCTUnwrap(fixture.app.newThread(in: fixture.project, workspace: .local))
+        fixture.app.updateThread(finishedHead.id) {
+            $0.parentThreadID = lead.threadID
+            $0.lastStatus = .completed
+            var info = HydraHeadInfo(
+                index: 0,
+                task: "Finished head edit",
+                kind: .ensembyte,
+                origin: .delegated
+            )
+            info.status = .completed
+            var landing = HydraLanding()
+            landing.files = [HydraLanding.File(path: "landing.txt", additions: 1, deletions: 0)]
+            info.landing = landing
+            $0.hydra = info
+        }
+        XCTAssertGreaterThan(fixture.app.hydraUnmergedFileCount(of: lead.threadID), 0)
+        XCTAssertEqual(fixture.app.runningHydraHeads(of: lead.threadID), 0)
+
+        lead.rehearseTurn("Qualify project with finished heads")
+        session.onEvent?(.usageLimit(resetsAt: nil))
+        lead.rehearse(.turnCompleted(
+            status: .failed,
+            error: "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
+            identity: nil
+        ))
+
+        let handedOff = await fixture.eventually {
+            if case .handedOff(let dest)? = fixture.app.autoContinue.outcomes[lead.threadID] {
+                let r = fixture.app.runtime(for: dest)
+                return r.turns.count == 1 && !r.isRunning && r.turns.last?.status == .completed
+            }
+            return false
+        }
+        XCTAssertTrue(handedOff)
+        XCTAssertTrue(fixture.app.autoContinue.isAccountLimited(fixture.accounts[0].id))
+        guard case .handedOff(let destID)? = fixture.app.autoContinue.outcomes[lead.threadID] else {
+            return XCTFail("Expected auto-switch on idle Hydra lead")
+        }
+        XCTAssertEqual(fixture.app.thread(destID)?.providerAccountID, fixture.accounts[1].id)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+    }
+
+    @MainActor
+    func testWarmSessionDoesNotLockBlankThreadBeforeFirstTurnAfterManualSwitch() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 0)])
+        defer { fixture.cleanUp() }
+
+        let thread = try XCTUnwrap(fixture.app.newThread(in: fixture.project, workspace: .local))
+        fixture.app.updateThread(thread.id) {
+            $0.provider = .codex
+            $0.model = "fixture-model"
+            $0.hydraEnabled = false
+        }
+        let runtime = fixture.app.runtime(for: thread.id)
+        await runtime.ensureLoaded()
+
+        // Simulate typing preview warmup on account 0 before pressing Send.
+        runtime.warmSession()
+        let warmed = await fixture.eventually { fixture.app.thread(thread.id) != nil && runtime.hasWarmSession }
+        XCTAssertTrue(warmed)
+        XCTAssertNil(fixture.app.thread(thread.id)?.providerAccountID)
+        XCTAssertNil(fixture.app.thread(thread.id)?.providerSessionID)
+
+        // User manually switches to account 1 (0% used) before pressing Send.
+        fixture.app.providers.accounts.select(fixture.accounts[1].id)
+        runtime.draft.text = "Start task on second account"
+        runtime.send()
+
+        let sent = await fixture.eventually {
+            !runtime.isRunning && runtime.turns.count == 1 && runtime.turns.last?.status == .completed
+        }
+        XCTAssertTrue(sent)
+        XCTAssertEqual(fixture.app.thread(thread.id)?.providerAccountID, fixture.accounts[1].id)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+    }
+
+    @MainActor
+    func testManualAccountSwitchAfterLimitRescuesStoppedChatOnSendAndClick() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 0), ("95", 0)])
+        defer { fixture.cleanUp() }
+
+        fixture.app.settings.autoSwitchAccountOnLimit = false
+        fixture.app.settings.autoContinueAfterLimit = false
+
+        // Scenario A: Chat stops on workspace credit limit with NO ContinuationCheckpoint, user switches via useAccount, then types "continue".
+        let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Qualify production build")
+        session.onEvent?(.usageLimit(resetsAt: nil))
+        runtime.rehearse(.turnCompleted(
+            status: .failed,
+            error: "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
+            identity: nil
+        ))
+        let stopped = await fixture.eventually { !runtime.isRunning && runtime.turns.last?.status == .failed }
+        XCTAssertTrue(stopped)
+        XCTAssertTrue(runtime.lastTurnHitLimit)
+
+        // Manual switch via ProviderRegistry.useAccount (same as clicking in UsageAccountSwitcher or Providers Settings).
+        fixture.app.providers.useAccount(fixture.accounts[1])
+        runtime.draft.text = "continue"
+        runtime.send()
+
+        let rescuedOnAccount1 = await fixture.eventually {
+            if case .handedOff(let dest)? = fixture.app.autoContinue.outcomes[runtime.threadID] {
+                let r = fixture.app.runtime(for: dest)
+                return r.turns.count == 1 && !r.isRunning && r.turns.last?.status == .completed
+            }
+            return false
+        }
+        XCTAssertTrue(rescuedOnAccount1)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+        if case .handedOff(let destID)? = fixture.app.autoContinue.outcomes[runtime.threadID] {
+            XCTAssertEqual(fixture.app.thread(destID)?.providerAccountID, fixture.accounts[1].id)
+            XCTAssertEqual(fixture.app.selectedThreadID, destID)
+        }
+
+        // Scenario B: Direct one-click continuation from limit notice / composer button onto account 2 works without checkpoint.
+        let runtimeB = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let sessionB = try await runtimeB.codexSessionForVoice()
+        fixture.persistSession(sessionB, runtime: runtimeB)
+        runtimeB.rehearseTurn("Another stopped task")
+        runtimeB.rehearse(.notice(Notice(level: .error, message: "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.")))
+        runtimeB.rehearse(.turnCompleted(status: .failed, error: nil, identity: nil))
+        let stoppedB = await fixture.eventually { !runtimeB.isRunning && runtimeB.turns.last?.status == .failed }
+        XCTAssertTrue(stoppedB)
+        XCTAssertTrue(runtimeB.lastTurnHitLimit)
+
+        let destB = await fixture.app.autoContinue.continueStoppedThread(runtimeB.threadID, on: fixture.accounts[2].id)
+        let unwrappedDestB = try XCTUnwrap(destB)
+        let doneB = await fixture.eventually {
+            let r = fixture.app.runtime(for: unwrappedDestB)
+            return r.turns.count == 1 && !r.isRunning && r.turns.last?.status == .completed
+        }
+        XCTAssertTrue(doneB)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 2), 1)
+
+        // Scenario C: Invalid / unsafe switch targets (e.g. non-limit failed turn or signed-out account) do not hand off on send().
+        let nonLimitRuntime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let nonLimitSession = try await nonLimitRuntime.codexSessionForVoice()
+        fixture.persistSession(nonLimitSession, runtime: nonLimitRuntime)
+        nonLimitRuntime.rehearseTurn("Compile failed")
+        nonLimitRuntime.rehearse(.turnCompleted(status: .failed, error: "Syntax error near line 4", identity: nil))
+        let nonLimitIdle = await fixture.eventually { !nonLimitRuntime.isRunning }
+        XCTAssertTrue(nonLimitIdle)
+        XCTAssertFalse(nonLimitRuntime.lastTurnHitLimit)
+        fixture.app.providers.useAccount(fixture.accounts[1])
+        let badDest = await fixture.app.autoContinue.continueStoppedThread(runtimeB.threadID, on: UUID())
+        XCTAssertNil(badDest)
+    }
+
+    @MainActor
+    func testAutoSwitchSkipsWorkspaceCreditDepletedAccountEvenAtLowPercent() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 5), ("95", 0)])
+        defer { fixture.cleanUp() }
+
+        fixture.app.settings.autoSwitchAccountOnLimit = true
+        fixture.app.settings.autoContinueAfterLimit = false
+        // Account 1 reports only 5% window usage, YET backend says ordinaryUsageAllowed = false / credits depleted!
+        try fixture.setLimitReached(accountIndex: 1, limitReached: true)
+
+        let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Pick truly healthy account")
+
+        session.onEvent?(.usageLimit(resetsAt: nil))
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Your workspace is out of credits.", identity: nil))
+
+        let switched = await fixture.eventually {
+            if case .handedOff(let dest)? = fixture.app.autoContinue.outcomes[runtime.threadID] {
+                return fixture.app.runtime(for: dest).turns.last?.status == .completed
+            }
+            return false
+        }
+        XCTAssertTrue(switched)
+        guard case .handedOff(let destID)? = fixture.app.autoContinue.outcomes[runtime.threadID] else {
+            return XCTFail("Expected skip of depleted account 1 onto account 2")
+        }
+        XCTAssertEqual(fixture.app.thread(destID)?.providerAccountID, fixture.accounts[2].id)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 2), 1)
+    }
+
     // MARK: - Multi-Account Subprocess Fixture
 
     @MainActor
@@ -830,6 +1664,7 @@ final class AutoSwitchAccountTests: XCTestCase {
         let app: AppModel
         let accounts: [ProviderAccount]
         let project: Project
+        var projectURL: URL { URL(fileURLWithPath: project.path) }
         private let previousAccountID: UUID?
         private let previousBinaryPath: String
         private let previousAutoContinue: Bool
@@ -910,6 +1745,11 @@ final class AutoSwitchAccountTests: XCTestCase {
             try Data("\(percent)\n".utf8).write(to: homeURL.appending(path: ".fixture-usage"))
         }
 
+        func setLimitReached(accountIndex: Int, limitReached: Bool) throws {
+            let homeURL = URL(fileURLWithPath: try XCTUnwrap(accounts[accountIndex].home))
+            try Data("\(limitReached ? "1" : "0")\n".utf8).write(to: homeURL.appending(path: ".fixture-limit-reached"))
+        }
+
         func sentTurns(accountIndex: Int) throws -> Int {
             let homeURL = URL(fileURLWithPath: try XCTUnwrap(accounts[accountIndex].home))
             let path = homeURL.appending(path: ".fixture-sends")
@@ -947,6 +1787,8 @@ final class AutoSwitchAccountTests: XCTestCase {
         [ "$1" = app-server ] || exit 2
         IFS= read -r account < "${CODEX_HOME:?}/.fixture-owner" || exit 3
         percent=$(cat "$CODEX_HOME/.fixture-usage" 2>/dev/null || echo "0")
+        limit_flag=$(cat "$CODEX_HOME/.fixture-limit-reached" 2>/dev/null || echo "0")
+        fail_principal=$(cat "$CODEX_HOME/.fixture-fail-principal" 2>/dev/null || echo "0")
         while IFS= read -r request; do
             completes=false
             case "$request" in
@@ -958,10 +1800,18 @@ final class AutoSwitchAccountTests: XCTestCase {
                     session=$(printf '%s\n' "$request" | /usr/bin/sed -nE 's/.*"threadId":"([[:alnum:]-]+)".*/\1/p')
                     result=$(printf '{"thread":{"id":"%s"}}' "$session") ;;
                 *'"method":"account/read"'*)
-                    subject="fixture-principal-$account"
-                    result=$(printf '{"account":{"type":"chatgpt"},"userId":"%s"}' "$subject") ;;
+                    if [ "$fail_principal" = "1" ]; then
+                        result='{}'
+                    else
+                        subject="fixture-principal-$account"
+                        result=$(printf '{"account":{"type":"chatgpt"},"userId":"%s"}' "$subject")
+                    fi ;;
                 *'"method":"account/rateLimits/read"'*)
-                    result=$(printf '{"rateLimits":{"primary":{"usedPercent":%s,"windowDurationMins":300,"resetsAt":1800003600}}}' "$percent") ;;
+                    if [ "$limit_flag" = "1" ]; then
+                        result=$(printf '{"ordinaryUsageAllowed":false,"rateLimits":{"planType":"team","rateLimitReachedType":"workspace_member_credits_depleted","primary":{"usedPercent":%s,"windowDurationMins":300,"resetsAt":1800003600}}}' "$percent")
+                    else
+                        result=$(printf '{"ordinaryUsageAllowed":true,"rateLimits":{"planType":"team","primary":{"usedPercent":%s,"windowDurationMins":300,"resetsAt":1800003600}}}' "$percent")
+                    fi ;;
                 *'"method":"turn/start"'*)
                     printf 'sent\n' >> "$CODEX_HOME/.fixture-sends"
                     result=$(printf '{"turn":{"id":"fixture-turn-%s"}}' "$account")

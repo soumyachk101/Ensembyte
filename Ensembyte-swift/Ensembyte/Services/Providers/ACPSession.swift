@@ -678,6 +678,9 @@ final class ACPSession: ProviderSession {
         if cancelRequested || stopReason == "cancelled" {
             onEvent?(.turnCompleted(status: .interrupted, error: nil, identity: .client(turnID)))
         } else if let error {
+            if UsageLimitSignal.matches(error.localizedDescription) {
+                onEvent?(.usageLimit(resetsAt: UsageLimitSignal.resetTime(in: error.localizedDescription)))
+            }
             onEvent?(.turnCompleted(status: .failed, error: error.localizedDescription, identity: .client(turnID)))
         } else if stopReason == "refusal" {
             onEvent?(.turnCompleted(status: .failed, error: "The agent declined this request.", identity: .client(turnID)))

@@ -2,6 +2,18 @@
 
 All notable changes to Ensembyte for macOS are documented here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the release tags without the `v`.
 
+## [1.1.24] - 2026-12-09
+
+### Multi-Account Switching & Manual Continuation
+- **Seamless Manual & Automatic Account Failover (`AutoContinue`, `ThreadRuntime`, `UsageAccountSwitcher`, `LimitHandoffActions`, `ComposerView`)**: Prevents pre-send warmups from locking blank threads before first turn, adds one-click **Continue on…** / **Switch & continue on…** actions in notices, composer banner, and Usage popover, and hands off stopped threads (with attached files and follow-up text preserved) when you manually switch accounts and send.
+
+### Bug Fixes & Isolation
+- **Workspace Credit Depletion & Idle Hydra Unblock (`CodexSession`, `ClaudeSession`, `ACPSession`, `UsageLimitSignal`, `AutoContinue`)**: Detects backend `limitReached` (`ordinaryUsageAllowed = false`, `rateLimitReachedType`, `spendControlReached`), workspace quota signals, and ACP/Claude limit closures, stops treating idle finished Hydra heads with unmerged files as blockers to auto-switch, and carries inherited landed files safely across handoffs without sibling lock contention or false `alreadyDirty` flags.
+- **Shell Auth Override Isolation (`ProviderAccountStore`)**: Strips conflicting shell environment overrides (`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `OPENAI_BASE_URL`) from isolated non-default profiles while keeping default shell environments intact.
+
+### Security, Concurrency & Picker Hardening
+- **Reentrancy Locks, Scoped Redirects & Picker Hygiene (`AutoContinue`, `ProviderRegistry+Accounts`, `ThreadRuntime`, `TimelineRows`)**: Serializes concurrent handoffs across source threads and providers, enforces fail-closed Codex principal verification and normalized email deduplication across manual and UI paths, scopes manual redirects with monotonic selection generations (`lastManualSelection`) so other projects are never hijacked, syncs cooldown/failed-read/exhausted filtering across pickers, and scans only the latest failed turn in reverse for `.error`/`.warning` limit CTAs.
+
 ## [1.1.23] - 2026-12-06
 
 ### Software Updates & Verification

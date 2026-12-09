@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses account rows and observations from the provider registry.
- * [OUTPUT]: Renders account selection, freshness, reset times, and recent history.
+ * [INPUT]: Uses account rows, headroom lookup, and open-thread limit state from AppModel and ProviderRegistry.
+ * [OUTPUT]: Renders account selection, one-click switch-and-continue actions for stopped chats, freshness, reset times, and recent history.
  * [POS]: Adds account controls to the native plan usage panel.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -13,26 +13,94 @@ import SwiftUI
 struct UsageAccountSwitcher: View {
     @Environment(AppModel.self) private var model
     let provider: ProviderKind
+    @State private var continuing = false
+
+    private var blockedOpenThread: ChatThread? {
+        guard let thread = model.selectedThread,
+              thread.provider == provider,
+              !thread.isHydraHead, !thread.isArchived,
+              !model.autoContinue.hasActiveHydraTeam(thread.id),
+              let runtime = model.existingRuntime(for: thread.id),
+              runtime.lastTurnHitLimit else { return nil }
+        return thread
+    }
 
     var body: some View {
         let registry = model.providers
         let accounts = registry.accounts.accounts(for: provider)
         if accounts.count > 1 || accounts.contains(where: { registry.accountState($0.id).auth == .signedOut }) {
             let activeID = registry.accounts.activeAccount(for: provider)?.id
+            let blocked = blockedOpenThread
             VStack(alignment: .leading, spacing: 0) {
                 Divider().padding(.vertical, 14)
                 Text(verbatim: "Accounts")
                     .font(.system(.body))
                     .foregroundStyle(Chrome.secondaryText)
                     .padding(.bottom, 6)
-                if let better = registry.accountWithHeadroom(for: provider) {
+                if let blocked,
+                   let activeID,
+                   blocked.providerAccountID != activeID,
+                   let activeAccount = accounts.first(where: { $0.id == activeID }),
+                   !registry.sharesIdentity(activeAccount, with: blocked.providerAccountID),
+                   registry.accountState(activeID).auth != .signedOut,
+                   !registry.accountState(activeID).isLimitReached,
+                   !registry.accountState(activeID).isExhausted,
+                   !registry.accountState(activeID).lastUsageReadFailed,
+                   !model.autoContinue.isAccountLimited(activeID) {
                     Button {
-                        registry.useAccount(better)
+                        continuing = true
+                        Task {
+                            _ = await model.autoContinue.continueStoppedThread(blocked.id, on: activeAccount.id)
+                            continuing = false
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.uturn.right.circle")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(verbatim: "Continue open chat on \(activeAccount.title)")
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                        }
+                        .font(.system(.callout, weight: .medium))
+                        .foregroundStyle(Chrome.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Chrome.accent.opacity(0.12))
+                        )
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(continuing || model.autoContinue.isHandoffInFlight(for: blocked.id))
+                    .help("Open a continuation thread on \(activeAccount.title) and send where this chat stopped")
+                    .padding(.bottom, 6)
+                }
+                if let better = registry.accountWithHeadroom(
+                    for: provider,
+                    excluding: blocked?.providerAccountID,
+                    coolingDown: { model.autoContinue.isAccountLimited($0) }
+                ) {
+                    let continuesBlocked = blocked.map { !registry.sharesIdentity(better, with: $0.providerAccountID) } ?? false
+                    Button {
+                        registry.useAccount(
+                            better,
+                            scopedProjectID: model.selectedThread?.projectID,
+                            scopedThreadID: nil
+                        )
+                        if let blocked, continuesBlocked {
+                            continuing = true
+                            Task {
+                                _ = await model.autoContinue.continueStoppedThread(blocked.id, on: better.id)
+                                continuing = false
+                            }
+                        }
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "arrow.left.arrow.right")
                                 .font(.system(size: 11, weight: .semibold))
-                            Text(verbatim: "Switch to \(better.title)")
+                            Text(verbatim: continuesBlocked ? "Switch & continue on \(better.title)" : "Switch to \(better.title)")
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer(minLength: 0)
@@ -48,7 +116,8 @@ struct UsageAccountSwitcher: View {
                         .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .help("The account in use is close to its limit; this one has room")
+                    .disabled(continuing || (blocked.map { model.autoContinue.isHandoffInFlight(for: $0.id) } ?? false))
+                    .help(continuesBlocked ? "Switch to \(better.title) and continue the stopped chat right away" : "The account in use is close to its limit; this one has room")
                     .padding(.bottom, 6)
                 }
                 ForEach(accounts) { account in
@@ -98,7 +167,11 @@ private struct UsageAccountRow: View {
     private func switchButton(_ state: ProviderAccountState, canSwitch: Bool) -> some View {
         Button {
             guard canSwitch else { return }
-            model.providers.useAccount(account)
+            model.providers.useAccount(
+                account,
+                scopedProjectID: model.selectedThread?.projectID,
+                scopedThreadID: nil
+            )
         } label: {
             HStack(spacing: 10) {
                 ZStack {

@@ -699,16 +699,29 @@ final class CodexSession: ProviderSession {
                 problem: Self.plainProblem(error)
             )
         }
+        return Self.parsePlanLimits(result)
+    }
+
+    nonisolated static func parsePlanLimits(_ result: JSONValue) -> PlanLimits? {
         var snapshots: [JSONValue] = []
         if let byID = result["rateLimitsByLimitId"]?.object, !byID.isEmpty {
             snapshots = byID.keys.sorted().compactMap { byID[$0] }
         } else if let snapshot = result["rateLimits"], !snapshot.isNull {
             snapshots = [snapshot]
         }
+        let ordinaryDisallowed = result["ordinaryUsageAllowed"]?.bool == false
+        var snapshotLimitReached = false
         var plan: String?
         var windows: [PlanLimits.Window] = []
         for snapshot in snapshots {
             plan = plan ?? snapshot["planType"]?.string
+            if let reachedType = snapshot["rateLimitReachedType"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !reachedType.isEmpty {
+                snapshotLimitReached = true
+            }
+            if snapshot["spendControlReached"]?.bool == true {
+                snapshotLimitReached = true
+            }
             let name = snapshots.count > 1 ? snapshot["limitName"]?.string : nil
             for key in ["primary", "secondary"] {
                 guard let window = snapshot[key], let percent = window["usedPercent"]?.double else { continue }
@@ -722,14 +735,23 @@ final class CodexSession: ProviderSession {
                 ))
             }
         }
+        let limitReached = ordinaryDisallowed || snapshotLimitReached
+        let upsellDescription = result["rateLimitUpsell"]?["description"]?.string?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !windows.isEmpty else {
             return PlanLimits(
                 planName: PlanLimitsReader.codexPlanName(plan),
                 windows: [],
-                problem: "Codex reported no usage windows for this account."
+                problem: upsellDescription.flatMap { $0.isEmpty ? nil : $0 } ?? "Codex reported no usage windows for this account.",
+                limitReached: limitReached
             )
         }
-        return PlanLimits(planName: PlanLimitsReader.codexPlanName(plan), windows: windows, resetCredits: parseResetCredits(result["rateLimitResetCredits"] ?? result["rate_limit_reset_credits"]))
+        return PlanLimits(
+            planName: PlanLimitsReader.codexPlanName(plan),
+            windows: windows,
+            resetCredits: parseResetCredits(result["rateLimitResetCredits"] ?? result["rate_limit_reset_credits"]),
+            limitReached: limitReached
+        )
     }
 
     private static func plainProblem(_ error: Error) -> String {
@@ -741,7 +763,7 @@ final class CodexSession: ProviderSession {
     }
 
     /// The banked resets in a rate-limits answer: a count, plus the credits it described that are still spendable.
-    private static func parseResetCredits(_ raw: JSONValue?) -> PlanLimits.ResetCredits? {
+    nonisolated private static func parseResetCredits(_ raw: JSONValue?) -> PlanLimits.ResetCredits? {
         guard let raw, let count = raw["availableCount"]?.int ?? raw["available_count"]?.int else { return nil }
         let credits = (raw["credits"]?.array ?? []).compactMap { credit -> PlanLimits.ResetCredit? in
             guard let id = credit["id"]?.string, !id.isEmpty else { return nil }
@@ -758,7 +780,7 @@ final class CodexSession: ProviderSession {
     }
 
     /// Epoch seconds or milliseconds (anything above 1e10 is milliseconds), or an ISO 8601 string.
-    private static func resetDate(_ value: JSONValue?) -> Date? {
+    nonisolated private static func resetDate(_ value: JSONValue?) -> Date? {
         guard let value else { return nil }
         if let number = value.double ?? value.string.flatMap(Double.init) {
             guard number > 0 else { return nil }
