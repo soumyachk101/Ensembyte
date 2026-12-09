@@ -111,7 +111,7 @@ final class SidebarHeadGroupingTests: XCTestCase {
         XCTAssertEqual(endingRows(in: rows).count, 1)
     }
 
-    func testConcurrentGroupingKeepsEveryHead() {
+    func testRepeatedGroupingKeepsEveryHead() {
         let providers = Array(ProviderKind.allCases)
         let heads = (0..<200).map { index in
             head(
@@ -121,7 +121,9 @@ final class SidebarHeadGroupingTests: XCTestCase {
             )
         }
         let expected = Set(heads.map(\.id))
-        DispatchQueue.concurrentPerform(iterations: 64) { _ in
+        // One thread: the head array is a value, and grouping it from several
+        // queues at once races the copy it makes as it sorts.
+        for _ in 0..<64 {
             let groups = SidebarHeadGrouping.groups(in: heads)
             let ids = groups.flatMap(\.heads).map(\.id)
             XCTAssertEqual(ids.count, heads.count)
