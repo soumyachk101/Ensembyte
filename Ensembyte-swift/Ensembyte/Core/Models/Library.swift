@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation and the provider, interaction, and Hydra value models.
- * [OUTPUT]: Defines projects, the library snapshot, continuation source lineage (`handoffSourceThreadID`), fork lineage (`forkedFromThreadID`, `foldsForks`), and the ownership and approval evidence saved with turns.
+ * [OUTPUT]: Defines projects, user-defined sidebar groups, the library snapshot, continuation source lineage (`handoffSourceThreadID`), fork lineage (`forkedFromThreadID`, `foldsForks`), group membership (`groupID`), and the ownership and approval evidence saved with turns.
  * [POS]: Supplies persisted library data to Storage and project state to App.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -97,6 +97,29 @@ struct Project: Codable, Identifiable, Hashable, Sendable {
     }
 
     var url: URL { URL(fileURLWithPath: path) }
+}
+
+/// User-defined collapsible sidebar group that organizes threads independently of project folders.
+struct SidebarGroup: Codable, Identifiable, Hashable, Sendable {
+    var id: UUID
+    var name: String
+    var order: Int
+    var collapsed: Bool
+
+    init(id: UUID = UUID(), name: String, order: Int = 0, collapsed: Bool = false) {
+        self.id = id
+        self.name = name
+        self.order = order
+        self.collapsed = collapsed
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = container.value(.name, default: "Untitled group")
+        order = container.value(.order, default: 0)
+        collapsed = container.value(.collapsed, default: false)
+    }
 }
 
 struct ProjectScript: Codable, Identifiable, Hashable, Sendable {
@@ -248,6 +271,8 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
     var handoffSourceThreadID: UUID? = nil
     /// Source thread or Hydra head this thread was forked from; cleared when that source is deleted.
     var forkedFromThreadID: UUID? = nil
+    /// User-defined sidebar group membership; nil means the thread sits ungrouped.
+    var groupID: UUID? = nil
     /// Whether forked child threads under this thread render expanded in the sidebar.
     /// Defaults to true so a newly created fork appears immediately; persisted across relaunches.
     var expandsForks = true
@@ -382,6 +407,7 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
         parentThreadID = container.value(.parentThreadID, default: nil)
         handoffSourceThreadID = container.value(.handoffSourceThreadID, default: nil)
         forkedFromThreadID = container.value(.forkedFromThreadID, default: nil)
+        groupID = container.value(.groupID, default: nil)
         expandsForks = container.value(.expandsForks, default: true)
         isInPanel = container.value(.isInPanel, default: false)
         isVoiceSession = container.value(.isVoiceSession, default: false)
@@ -402,11 +428,13 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
 
 struct Library: Codable, Sendable {
     var projects: [Project] = []
+    var sidebarGroups: [SidebarGroup] = []
     var threads: [ChatThread] = []
     private(set) var hasDamagedRecords = false
 
     private enum CodingKeys: String, CodingKey {
         case projects
+        case sidebarGroups
         case threads
     }
 
@@ -423,13 +451,20 @@ struct Library: Codable, Sendable {
         let projectRecords = container.contains(.projects)
             ? try container.decode([Lenient<Project>].self, forKey: .projects)
             : []
+        let groupRecords = container.contains(.sidebarGroups)
+            ? try container.decode([Lenient<SidebarGroup>].self, forKey: .sidebarGroups)
+            : []
         let threadRecords = container.contains(.threads)
             ? try container.decode([Lenient<ChatThread>].self, forKey: .threads)
             : []
         var projectIDs = Set<UUID>()
+        var groupIDs = Set<UUID>()
         var threadIDs = Set<UUID>()
         projects = projectRecords.compactMap(\.value).filter { projectIDs.insert($0.id).inserted }
+        sidebarGroups = groupRecords.compactMap(\.value).filter { groupIDs.insert($0.id).inserted }
         threads = threadRecords.compactMap(\.value).filter { threadIDs.insert($0.id).inserted }
-        hasDamagedRecords = projects.count != projectRecords.count || threads.count != threadRecords.count
+        hasDamagedRecords = projects.count != projectRecords.count
+            || sidebarGroups.count != groupRecords.count
+            || threads.count != threadRecords.count
     }
 }
