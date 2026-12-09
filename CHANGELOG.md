@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The umbrella version tracks cross-project work. Each subproject (Ensembyte-swift,
 Ensembyte-rust) keeps its own changelog for platform-specific changes.
 
+## [1.1.28] - 2026-12-09
+
+Ensembyte 1.1.28 streamlines Settings → General sound preferences into clean automatic **Event sound effects** and **Sound when settling** toggles, refines Hydra auto-publication and remote-bound direct existing-PR merge rules with forge-default merge methods, and verifies both subsystems under Step 4 adversarial hardening and Step 5 2,500-task concurrency load suites (`SoundCue`, `AppSettings`, `SettingsView`, `Hydra`, `MergeRequestLink`, `ThreadRuntime`).
+
+### macOS Updates (`Ensembyte-swift/`)
+- **Simplified Sound Settings & Automatic Lifecycle Chimes (`SoundCue.swift`, `AppSettings.swift`, `SettingsView.swift`)**: Replaces per-event `EventSoundCueRow` toggles, **Restore defaults**, and inline `speaker.wave.2` preview buttons in `GeneralSettingsContent` and `ConversationSettingsSection` with single clean **Event sound effects** (`EventSoundSettingsCopy.default`) and **Sound when settling** switches, removes dead `resetSoundCues()`/`disabledSoundCues`/`setSoundEnabled` state, preserves independent `settleSound` behavior, and clears unforced legacy `disabledSoundCues` defaults on startup.
+- **Hydra Auto-Publish Rules, Direct Existing PR Merge Exception & Default Forge Merge Method (`Hydra.swift`, `MergeRequestLink.swift`, `ThreadRuntime.swift`)**: Extracts `HydraPrompts.prMergeRule` into `autoMergeRule` and `soloPolicy`, preserves the direct existing-PR merge exception in `delegationRequest` across `solo` and `explicitSpawn` modes, forwards `autoMerges: app.settings.hydraAutoMerge` into `HydraPrompts.reportMessage(...)` inside `ThreadRuntime.startHydraReportTurn()`, and drops hardcoded `--merge` in `MergeRequestLink.prompt` (`gh pr merge <number>`) to honor each repository's default merge method.
+- **Adversarial Hardening & 2,500-Task Concurrency Verification (`Hydra.swift`, `AppSettings.swift`, `SoundCueTests.swift`, `HydraTaskSchedulingTests.swift`)**: Guards legacy `disabledSoundCues` cleanup with `!defaults.objectIsForced(forKey:)`, enforces Git-remote origin validation and isolation from checked-out branches/unmerged team work on direct PR merges, replaces `"run one verification if it matters"` with mandatory checkout review and project tests before lead completion, inspects SwiftUI view trees for hidden per-event UI, and passes 2,500-task concurrency load suites for both sound copy/bursts and Hydra policy/merge evaluation.
+
 ## [1.1.27] - 2026-12-09
 
 Ensembyte 1.1.27 fixes false unverified-ownership pauses during Hydra merges in solo `.local` workspaces and post-turn head landings, and fixes manual **Create pull request** and automated Hydra PR creation failures across GitHub repositories (`HydraMergeOwnership`, `AppModel+Hydra`, `AppModel+HydraMerge`, `Git`, `GitHubAPI`, `Shell`).

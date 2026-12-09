@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation value types.
- * [OUTPUT]: Defines semantic lifecycle sound cue categories (`SoundCueKind`) with display metadata and Settings grouping.
+ * [OUTPUT]: Defines semantic lifecycle sound cue categories (`SoundCueKind`) and Settings presentation copy (`EventSoundSettingsCopy`).
  * [POS]: Pure Core sound cue taxonomy shared across UI sound synthesis, AppSettings, App runtime hooks, and SettingsView.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -17,7 +17,7 @@ enum SoundCueKind: String, CaseIterable, Codable, Sendable, Identifiable {
 
     var id: String { rawValue }
 
-    /// Cues governed by the master "Sound effects" switch in General settings.
+    /// Cues played automatically when the master "Event sound effects" switch in General settings is on.
     /// Settling keeps its dedicated switch under "Finished threads".
     static let eventCues: [SoundCueKind] = [
         .completed,
@@ -62,5 +62,23 @@ enum SoundCueKind: String, CaseIterable, Codable, Sendable, Identifiable {
         case .hydraUpdate: "sparkles"
         case .settle: "archivebox"
         }
+    }
+}
+
+/// Shared Settings copy so the Conversation sound preference stays a single
+/// automatic toggle without per-event customization wording.
+struct EventSoundSettingsCopy: Equatable, Sendable {
+    let title: String
+    let enabledDetail: String
+    let mutedDetail: String
+
+    static let `default` = EventSoundSettingsCopy(
+        title: "Event sound effects",
+        enabledDetail: "Distinct soft chimes play automatically for code completion, errors, approvals, quota limits, account switches, and Hydra updates",
+        mutedDetail: "All event sound effects are muted"
+    )
+
+    func detail(isEnabled: Bool) -> String {
+        isEnabled ? enabledDetail : mutedDetail
     }
 }

@@ -142,7 +142,7 @@ final class AppSettings {
         static let workspaceMode = "defaultWorkspaceMode"
         static let notify = "notifyWhenFinished"
         static let chime = "chimeWhenFinished"
-        static let disabledSoundCues = "disabledSoundCues"
+        static let legacyDisabledSoundCues = "disabledSoundCues"
         static let menuBarSessionStatus = "showsMenuBarSessionStatus"
         static let confirmDelete = "confirmBeforeDeleting"
         static let autoContinueAfterLimit = "autoContinueAfterLimit"
@@ -246,39 +246,13 @@ final class AppSettings {
         didSet { defaults.set(chimeWhenFinished, forKey: Key.chime) }
     }
 
-    /// Per-event sound cues turned off individually while keeping the master switch on.
-    var disabledSoundCues: Set<SoundCueKind> {
-        didSet {
-            let raw = disabledSoundCues.map(\.rawValue).sorted()
-            defaults.set(raw, forKey: Key.disabledSoundCues)
-        }
-    }
-
     func isSoundEnabled(for cue: SoundCueKind) -> Bool {
         switch cue {
         case .settle:
             return settleSound
-        default:
-            return chimeWhenFinished && !disabledSoundCues.contains(cue)
+        case .completed, .error, .approval, .usageLimit, .accountSwitched, .hydraUpdate:
+            return chimeWhenFinished
         }
-    }
-
-    func setSoundEnabled(_ enabled: Bool, for cue: SoundCueKind) {
-        if cue == .settle {
-            settleSound = enabled
-            return
-        }
-        if enabled {
-            disabledSoundCues.remove(cue)
-        } else {
-            disabledSoundCues.insert(cue)
-        }
-    }
-
-    func resetSoundCues() {
-        chimeWhenFinished = true
-        disabledSoundCues = []
-        settleSound = true
     }
 
     var showsMenuBarSessionStatus: Bool {
@@ -946,8 +920,10 @@ final class AppSettings {
         defaultWorkspaceMode = WorkspaceMode(rawValue: defaults.string(forKey: Key.workspaceMode) ?? "") ?? .local
         notifyWhenFinished = defaults.object(forKey: Key.notify) as? Bool ?? true
         chimeWhenFinished = defaults.object(forKey: Key.chime) as? Bool ?? true
-        let storedDisabledCues = defaults.stringArray(forKey: Key.disabledSoundCues) ?? []
-        disabledSoundCues = Set(storedDisabledCues.compactMap(SoundCueKind.init(rawValue:)))
+        if defaults.object(forKey: Key.legacyDisabledSoundCues) != nil,
+           !defaults.objectIsForced(forKey: Key.legacyDisabledSoundCues) {
+            defaults.removeObject(forKey: Key.legacyDisabledSoundCues)
+        }
         showsMenuBarSessionStatus = defaults.object(forKey: Key.menuBarSessionStatus) as? Bool ?? false
         confirmBeforeDeleting = defaults.object(forKey: Key.confirmDelete) as? Bool ?? true
         autoContinueAfterLimit = defaults.object(forKey: Key.autoContinueAfterLimit) as? Bool ?? false

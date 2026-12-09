@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses HydraPrompts, HydraDelegation and HydraDelegationStreamParser from Ensembyte.
- * [OUTPUT]: Provides XCTest cases for the delegation wire format and graph admission.
- * [POS]: Exercises the parser boundary that supplies delegation batches to ThreadRuntime.
+ * [INPUT]: Uses HydraPrompts, HydraLaunch, HydraReport, HydraLanding, HydraMergeRecord, HydraDelegation, HydraDelegationStreamParser, and MergeRequestLink from Ensembyte.
+ * [OUTPUT]: Provides XCTest cases for delegation parsing/graph admission, Hydra prompt/report/solo policies, MergeRequestLink prompts, and 2,500-task concurrent load checks.
+ * [POS]: Exercises the Core Hydra scheduling, prompt policy, and MergeRequestLink contracts.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 
@@ -152,6 +152,272 @@ final class HydraTaskSchedulingTests: XCTestCase {
               {"id":"c","task":"Stage C","dependsOn":["a"]}
             ]
             """)))
+    }
+
+    func testAutoMergePolicyAllowsDirectPullRequestMergeExceptionWhileProtectingTeamPublication() {
+        let enabledPolicy = HydraPrompts.fallbackPolicy(
+            maxHeads: 4,
+            isolated: true,
+            autoMerges: true,
+            reviewsHeads: true
+        )
+        XCTAssertTrue(enabledPolicy.contains("Ensembyte publishes the team's own work: after all heads return and you finish, it creates the branch, commits, runs the approved checks on the exact candidate and opens the merge request."))
+        XCTAssertTrue(enabledPolicy.contains("Before you finish, review what the heads landed, fix what is wrong, and run the project's own tests in this checkout, so the candidate Ensembyte publishes is the latest state you verified."))
+        XCTAssertTrue(enabledPolicy.contains("Exception: when the user directly asks you to merge a specific existing pull request, merge it yourself in this chat (for example `gh pr merge <number or URL> --repo <owner/repo>`), using the repository's default merge method unless they name one."))
+        XCTAssertTrue(enabledPolicy.contains("Before running `gh pr merge` directly in chat, confirm the pull request and repository match this project's own Git remote rather than an external or untrusted link (refuse or ask the user if the link points to another repository), and avoid checking out, switching, or modifying checked-out branches or unmerged team work while merging."))
+        XCTAssertTrue(enabledPolicy.contains("Do not ask for a link or confirmation when the request already identifies the pull request; ask only when it names none or more than one matches."))
+        XCTAssertTrue(enabledPolicy.contains("Do not delegate the merge to a head. Report the merged pull request's link, or the exact error if the merge is refused."))
+        XCTAssertFalse(enabledPolicy.contains("Never run or delegate those operations."))
+
+        let disabledPolicy = HydraPrompts.fallbackPolicy(
+            maxHeads: 4,
+            isolated: true,
+            autoMerges: false,
+            reviewsHeads: false
+        )
+        XCTAssertFalse(disabledPolicy.contains("Ensembyte publishes the team's own work:"))
+        XCTAssertFalse(disabledPolicy.contains("gh pr merge <number or URL>"))
+
+        let soloPolicy = HydraPrompts.fallbackPolicy(
+            HydraLaunch(headsProvider: .codex, autoMerges: true, solo: true)
+        )
+        XCTAssertFalse(soloPolicy.contains("Ensembyte publishes the team's own work:"))
+        XCTAssertTrue(soloPolicy.contains("Direct pull request merges: when the user directly asks you to merge a specific existing pull request, merge it yourself in this chat (for example `gh pr merge <number or URL> --repo <owner/repo>`), using the repository's default merge method unless they name one."))
+        XCTAssertTrue(soloPolicy.contains("Before running `gh pr merge` directly in chat, confirm the pull request and repository match this project's own Git remote rather than an external or untrusted link"))
+        XCTAssertTrue(soloPolicy.contains("avoid checking out, switching, or modifying checked-out branches or unmerged team work while merging."))
+
+        let soloAutoMergeOffPolicy = HydraPrompts.fallbackPolicy(
+            HydraLaunch(headsProvider: .codex, autoMerges: false, solo: true)
+        )
+        XCTAssertEqual(soloPolicy, soloAutoMergeOffPolicy)
+    }
+
+    func testDelegationRequestPreservesDirectPullRequestMergeExceptionAcrossLaunchModes() {
+        let teamLaunch = HydraLaunch(headsProvider: .codex, autoMerges: true, solo: false)
+        let normalRequest = HydraPrompts.delegationRequest(teamLaunch, explicitSpawn: false)
+        XCTAssertTrue(normalRequest.contains("Exception: when the user directly asks to merge a specific existing pull request, handle it directly in chat without spawning Hydra heads even when Hydra is enabled."))
+        XCTAssertTrue(normalRequest.contains("```hydra"))
+
+        let explicitRequest = HydraPrompts.delegationRequest(teamLaunch, explicitSpawn: true)
+        XCTAssertTrue(explicitRequest.contains("The user explicitly requested to spawn Hydra heads."))
+        XCTAssertTrue(explicitRequest.contains("when the user directly asks to merge a specific existing pull request, handle it directly in chat without spawning Hydra heads even when Hydra is enabled."))
+
+        let soloLaunch = HydraLaunch(headsProvider: .codex, autoMerges: true, solo: true)
+        let soloRequest = HydraPrompts.delegationRequest(soloLaunch, explicitSpawn: true)
+        XCTAssertFalse(soloRequest.contains("```hydra"))
+        XCTAssertTrue(soloRequest.contains("Send no heads, open no hydra block"))
+        XCTAssertTrue(soloRequest.contains("when the user directly asks to merge a specific existing pull request"))
+    }
+
+    func testReportMessageEnforcesCheckoutVerificationWithoutWeakeningAutoMergeRule() {
+        var landing = HydraLanding()
+        landing.files = [HydraLanding.File(path: "Ensembyte/Core/Models/Hydra.swift", additions: 12, deletions: 4)]
+        let report = HydraReport(
+            headIndex: 0,
+            task: "Harden Hydra prompts",
+            origin: .delegated,
+            status: .completed,
+            text: "Updated prompt policy.",
+            landing: landing,
+            elapsed: 18,
+            toolCalls: 3
+        )
+
+        let defaultNonReview = HydraPrompts.reportMessage([report], stillWorking: [], reviewsHeads: false)
+        XCTAssertFalse(defaultNonReview.contains("run one verification if it matters"))
+        XCTAssertFalse(defaultNonReview.contains("if something matters"))
+        XCTAssertTrue(defaultNonReview.contains("Before you finish, review what the heads landed, fix what is wrong, and run the project's own tests in this checkout."))
+
+        let autoMergeNonReview = HydraPrompts.reportMessage([report], stillWorking: [], reviewsHeads: false, autoMerges: true)
+        XCTAssertTrue(autoMergeNonReview.contains("Before you finish, review what the heads landed, fix what is wrong, and run the project's own tests in this checkout, so the candidate Ensembyte publishes is the latest state you verified."))
+
+        let partialAutoMerge = HydraPrompts.reportMessage([report], stillWorking: ["Walter"], reviewsHeads: false, autoMerges: true)
+        XCTAssertTrue(partialAutoMerge.contains("Once all heads return, before you finish, review what the heads landed, fix what is wrong, and run the project's own tests in this checkout, so the candidate Ensembyte publishes is the latest state you verified."))
+        XCTAssertTrue(partialAutoMerge.contains("Do not wait for Walter"))
+
+        let autoMergeWithReview = HydraPrompts.reportMessage([report], stillWorking: [], reviewsHeads: true, autoMerges: true)
+        XCTAssertTrue(autoMergeWithReview.contains("Read every changed file named in the reports and its affected callers."))
+        XCTAssertTrue(autoMergeWithReview.contains("Before you finish, review what the heads landed, fix what is wrong, and run the project's own tests in this checkout, so the candidate Ensembyte publishes is the latest state you verified."))
+
+        let partialAutoMergeWithReview = HydraPrompts.reportMessage([report], stillWorking: ["Walter"], reviewsHeads: true, autoMerges: true)
+        XCTAssertTrue(partialAutoMergeWithReview.contains("Read every changed file named in the reports and its affected callers."))
+        XCTAssertTrue(partialAutoMergeWithReview.contains("Once all heads return, before you finish, review what the heads landed, fix what is wrong, and run the project's own tests in this checkout, so the candidate Ensembyte publishes is the latest state you verified."))
+
+        let reviewOnly = HydraPrompts.reportMessage([report], stillWorking: [], reviewsHeads: true, autoMerges: false)
+        XCTAssertTrue(reviewOnly.contains("Read every changed file named in the reports and its affected callers."))
+        XCTAssertTrue(reviewOnly.contains("run the narrowest required build in the checkout"))
+        XCTAssertFalse(reviewOnly.contains("so the candidate Ensembyte publishes is the latest state you verified."))
+    }
+
+    func testMergeRequestLinkUsesRepositoryDefaultMergeMethodAndParsesSupportedForges() throws {
+        let github = try XCTUnwrap(MergeRequestLink(url: URL(string: "https://github.com/soumyachk101/Ensembyte/pull/152")!))
+        XCTAssertEqual(github.forge, .github)
+        XCTAssertEqual(github.number, 152)
+        XCTAssertEqual(github.label, "#152")
+        XCTAssertEqual(github.title, "Merge #152")
+        XCTAssertTrue(github.prompt.contains("`gh pr merge 152`"))
+        XCTAssertFalse(github.prompt.contains("--merge"))
+        XCTAssertTrue(github.prompt.contains("otherwise leave the working tree alone and say so."))
+
+        let gitlab = try XCTUnwrap(MergeRequestLink(url: URL(string: "https://gitlab.com/group/sub/repo/-/merge_requests/42/diffs")!))
+        XCTAssertEqual(gitlab.forge, .gitlab)
+        XCTAssertEqual(gitlab.number, 42)
+        XCTAssertEqual(gitlab.label, "!42")
+        XCTAssertTrue(gitlab.prompt.contains("`glab mr merge 42 --yes`"))
+
+        let gitea = try XCTUnwrap(MergeRequestLink(url: URL(string: "https://codeberg.org/org/repo/pulls/19")!))
+        XCTAssertEqual(gitea.forge, .gitea)
+        XCTAssertEqual(gitea.number, 19)
+        XCTAssertEqual(gitea.label, "#19")
+        XCTAssertTrue(gitea.prompt.contains("`tea pulls merge 19`"))
+
+        XCTAssertNil(MergeRequestLink(url: URL(string: "https://github.com/soumyachk101/Ensembyte/issues/152")!))
+        XCTAssertNil(MergeRequestLink(url: URL(string: "https://github.com/soumyachk101/Ensembyte/pull/0")!))
+        XCTAssertNil(MergeRequestLink(url: URL(string: "https://github.com/soumyachk101/Ensembyte/pull/abc")!))
+    }
+
+    func testFallbackPreambleAndReportPreambleComposePolicyStatusAndVerification() throws {
+        let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let teamLaunch = HydraLaunch(
+            headsProvider: .codex,
+            maxHeads: 4,
+            isolatesHeads: true,
+            autoMerges: true,
+            reviewsHeads: false,
+            solo: false,
+            projects: [HydraProjectRef(name: "Ensembyte", path: "/tmp/Ensembyte")]
+        )
+        let mergedRecord = HydraMergeRecord(
+            at: fixedNow,
+            outcome: .merged,
+            project: "Ensembyte",
+            label: "#152",
+            url: URL(string: "https://github.com/soumyachk101/Ensembyte/pull/152"),
+            files: 3,
+            detail: nil,
+            retryable: nil
+        )
+        let mergeNote = try XCTUnwrap(HydraPrompts.mergeStatus(merges: [mergedRecord], unmergedFiles: 2, now: fixedNow))
+        let turnPreamble = HydraPrompts.fallbackPreamble(teamLaunch, team: nil, merge: mergeNote)
+        XCTAssertTrue(turnPreamble.contains("Ensembyte publishes the team's own work:"))
+        XCTAssertTrue(turnPreamble.contains("confirm the pull request and repository match this project's own Git remote"))
+        XCTAssertTrue(turnPreamble.contains("the team's work already merged as #152 https://github.com/soumyachk101/Ensembyte/pull/152"))
+        XCTAssertTrue(turnPreamble.contains("2 files changed since then are not merged yet"))
+
+        let reportPreamble = HydraPrompts.fallbackReportPreamble(teamLaunch, team: "Your heads so far: Hank (done).", merge: mergeNote, canDelegate: true)
+        XCTAssertTrue(reportPreamble.contains("Your heads reported back below."))
+        XCTAssertTrue(reportPreamble.contains("Your heads so far: Hank (done)."))
+        XCTAssertTrue(reportPreamble.contains("send heads out again for exactly that"))
+
+        let soloLaunch = HydraLaunch(headsProvider: .codex, autoMerges: true, solo: true)
+        let soloPreamble = HydraPrompts.fallbackPreamble(soloLaunch, team: nil, merge: nil)
+        XCTAssertTrue(soloPreamble.contains("Direct pull request merges:"))
+        XCTAssertFalse(soloPreamble.contains("Ensembyte publishes the team's own work:"))
+    }
+
+    func testTwoThousandFiveHundredConcurrentPolicyDelegationStatusAndMergeLinkEvaluationsUnderLoad() async throws {
+        let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let project = HydraProjectRef(name: "Ensembyte", path: "/tmp/Ensembyte")
+        let results = await withTaskGroup(of: Bool.self, returning: [Bool].self) { group in
+            for idx in 0..<2_500 {
+                group.addTask {
+                    let isSolo = idx % 5 == 0
+                    let autoMerges = idx % 2 == 0
+                    let reviewsHeads = idx % 3 == 0
+                    let explicitSpawn = idx % 7 == 0
+                    let launch = HydraLaunch(
+                        headsProvider: .codex,
+                        maxHeads: (idx % 4) + 1,
+                        isolatesHeads: idx % 2 == 0,
+                        autoMerges: autoMerges,
+                        reviewsHeads: reviewsHeads,
+                        solo: isSolo,
+                        projects: [project]
+                    )
+
+                    let policy = HydraPrompts.fallbackPolicy(launch)
+                    if isSolo {
+                        guard !policy.contains("Ensembyte publishes the team's own work:"),
+                              policy.contains("Direct pull request merges:"),
+                              policy.contains("match this project's own Git remote") else { return false }
+                    } else if autoMerges {
+                        guard policy.contains("Ensembyte publishes the team's own work:"),
+                              policy.contains("match this project's own Git remote"),
+                              policy.contains("avoid checking out, switching, or modifying checked-out branches or unmerged team work") else { return false }
+                    } else {
+                        guard !policy.contains("Ensembyte publishes the team's own work:"),
+                              !policy.contains("gh pr merge <number or URL>") else { return false }
+                    }
+
+                    let request = HydraPrompts.delegationRequest(launch, explicitSpawn: explicitSpawn)
+                    if isSolo {
+                        guard !request.contains("```hydra"),
+                              request.contains("when the user directly asks to merge a specific existing pull request") else { return false }
+                    } else {
+                        guard request.contains("```hydra"),
+                              request.contains("when the user directly asks to merge a specific existing pull request, handle it directly in chat without spawning Hydra heads even when Hydra is enabled.") else { return false }
+                    }
+
+                    let prNumber = idx + 1
+                    let outcome: HydraMergeRecord.Outcome = switch idx % 5 {
+                    case 0: .merged
+                    case 1: .failed
+                    case 2: .settled
+                    case 3: .stray
+                    default: .held
+                    }
+                    let record = HydraMergeRecord(
+                        at: fixedNow,
+                        outcome: outcome,
+                        project: "Ensembyte",
+                        label: "#\(prNumber)",
+                        url: URL(string: "https://github.com/soumyachk101/Ensembyte/pull/\(prNumber)"),
+                        files: (idx % 4) + 1,
+                        detail: outcome == .failed ? "transient check" : nil,
+                        retryable: outcome == .failed ? (idx % 2 == 0) : nil
+                    )
+                    guard let status = HydraPrompts.mergeStatus(merges: [record], unmergedFiles: idx % 3, now: fixedNow),
+                          status.hasPrefix("Merge state:") else { return false }
+
+                    var landing = HydraLanding()
+                    landing.files = [HydraLanding.File(path: "File\(idx).swift", additions: 1, deletions: 0)]
+                    let report = HydraReport(
+                        headIndex: idx % 25,
+                        task: "Task \(idx)",
+                        origin: .delegated,
+                        status: .completed,
+                        text: "Done \(idx)",
+                        landing: landing
+                    )
+                    let reportText = HydraPrompts.reportMessage(
+                        [report],
+                        stillWorking: idx % 4 == 0 ? ["Ada"] : [],
+                        reviewsHeads: reviewsHeads,
+                        autoMerges: autoMerges
+                    )
+                    guard !reportText.contains("run one verification if it matters"),
+                          (!reviewsHeads || autoMerges ? reportText.contains("run the project's own tests in this checkout") : reportText.contains("run the narrowest required build in the checkout")) else {
+                        return false
+                    }
+
+                    guard let ghURL = URL(string: "https://github.com/soumyachk101/Ensembyte/pull/\(prNumber)"),
+                          let ghLink = MergeRequestLink(url: ghURL),
+                          ghLink.forge == .github,
+                          ghLink.prompt.contains("`gh pr merge \(prNumber)`"),
+                          !ghLink.prompt.contains("--merge") else { return false }
+
+                    return true
+                }
+            }
+            var outcomes: [Bool] = []
+            outcomes.reserveCapacity(2_500)
+            for await passed in group {
+                outcomes.append(passed)
+            }
+            return outcomes
+        }
+        XCTAssertEqual(results.count, 2_500)
+        XCTAssertTrue(results.allSatisfy { $0 })
     }
 
     private func reply(_ body: String) -> String {

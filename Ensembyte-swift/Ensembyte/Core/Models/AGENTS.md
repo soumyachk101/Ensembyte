@@ -7,7 +7,7 @@
 - ContinuationCheckpoint.swift records account-bound waits, claims, and authorized manual or automatic handoff intents.
 - FileChangeSummary.swift counts file changes for turn summaries.
 - GitHub.swift defines GitHub resource, authentication, pre-compiled redaction rules, and safe error models.
-- Hydra.swift defines Hydra configuration, head records, landing checkpoint metadata (`HydraLanding`), checkpoint/contention ownership rules (`HydraMergeOwnership`), delegation briefs, and prompt admission.
+- Hydra.swift defines Hydra configuration, head records, landing checkpoint metadata (`HydraLanding`), checkpoint/contention ownership rules (`HydraMergeOwnership`), delegation briefs, verified direct-PR merge and report prompt policies, and prompt admission.
 - HydraCandidateVerification.swift binds locally approved commands and observed results to the exact candidate, target, and project.
 - HydraCookbook.swift defines provider and model recipes for Hydra pairs.
 - HydraDelegationStream.swift decodes legacy delegation entries as they arrive.
@@ -19,14 +19,14 @@
 - MCP.swift defines MCP transport, catalog, and connection models.
 - MCPCatalog.swift declares supported MCP server catalog entries.
 - MCPCustom.swift validates user-configured MCP servers.
-- MergeRequestLink.swift parses forge merge request links.
+- MergeRequestLink.swift parses forge merge request links and builds forge-default helper merge prompts.
 - PausedTurnResume.swift captures paused turn context and constructs bounded, secret-free auto-resume plans from the exact stopping point.
 - Provider.swift defines provider identities, runtime modes, models, and commands.
 - ProviderAccount.swift defines provider accounts and opaque principal identity.
 - ProviderSettings.swift defines the settings interface shared by provider clients.
 - Requests.swift defines tool approvals and interactive questions.
 - Shortcuts.swift defines key chords and application shortcut configuration.
-- SoundCue.swift defines semantic lifecycle sound cue categories (`SoundCueKind`) with user-facing copy and icons.
+- SoundCue.swift defines semantic lifecycle sound cue categories (`SoundCueKind`) and `EventSoundSettingsCopy` for General settings.
 - TestReport.swift parses test reports for the thread timeline.
 - ThreadContinuation.swift defines the context carried into a continuation.
 - Timeline.swift defines conversation rows and versioned thread snapshots. Turn records retain provider recovery identity, dispatch state (`dispatchedToProvider`), and minimal pending approval summaries, and UserMessage marks synthetic paused-resume turns.

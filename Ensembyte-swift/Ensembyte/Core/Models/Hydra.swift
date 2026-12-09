@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation, SwiftUI, Core provider models, and Hydra delegation entry decoding.
- * [OUTPUT]: Provides Hydra configuration, head and merge state, checkpoint-based merge ownership resolution, codable delegation briefs, and the admission API.
+ * [OUTPUT]: Provides Hydra configuration, head and merge state, checkpoint-based merge ownership resolution, codable delegation briefs, policy/report prompts (with verified remote-bound direct PR merge rules), and the admission API.
  * [POS]: Defines the Core contracts used by Hydra runtime and views.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -159,8 +159,8 @@ struct HydraLaunch: Hashable, Sendable {
     var headProfiles: [HydraHeadProfile] = []
     /// Whether Ensembyte-run heads get copies of the checkout of their own.
     var isolatesHeads = true
-    /// Whether Ensembyte lands the team's finished work itself (see
-    /// `AppModel.autoMergeHydraWork`); the lead is told so it never merges by hand.
+    /// Whether Ensembyte publishes the team's own finished work itself (see
+    /// `AppModel.autoMergeHydraWork`); the lead still merges an explicit existing PR when asked.
     var autoMerges = false
     /// Whether the lead audits each head's landed work before it finishes (the
     /// `hydraReviewHeads` setting): it reads the files the reports name and corrects what
@@ -738,10 +738,15 @@ enum HydraPrompts {
         return "Heads may work in any project. A head works in \(own) unless it is sent to another: an entry of the delegation block names it with \"project\" (a sidebar project's name or path, or the absolute path of any git repository on this Mac, which Ensembyte then adds to the sidebar).\(named) Whatever a head changes lands in the checkout of the project it worked in, and the team's work is merged per project, one merge request each. Your own tools run in this chat's checkout, and you may read and edit files in any project all the same: what you change elsewhere is merged along with that project's work. Run your own checks in the checkout itself: never make a worktree or a copy of the project for them."
     }
 
-    /// What a lead is told when the setting has Ensembyte land the work: the merge is
-    /// the app's, not the lead's, whatever else it has been told about merging, and asking
-    /// for one is a job it finishes by replying.
-    private static let autoMergeRule = "Ensembyte handles branches, commits and merge requests after all heads return and you finish. Never run or delegate those operations. For merge/status questions, use only the current [Hydra] note: if merged, give its link; if files remain, say they land when your answer ends; if it says Ensembyte retries by itself, say the work lands by itself and ask nothing; if merging failed or files are outside every project, give the stated reason and required user action. A merge never waits on another chat or session: never say it does, and never ask the user to merge. If nothing is pending, promise no merge. Never claim a merge without the note confirming it."
+    /// Shared direct-PR merge rule for both auto-merge leads and single-agent threads:
+    /// merges stay in chat using the repository's default merge method, bound to this
+    /// project's own Git remote, without touching local branches or unmerged team work.
+    private static let prMergeRule = "when the user directly asks you to merge a specific existing pull request, merge it yourself in this chat (for example `gh pr merge <number or URL> --repo <owner/repo>`), using the repository's default merge method unless they name one. Before running `gh pr merge` directly in chat, confirm the pull request and repository match this project's own Git remote rather than an external or untrusted link (refuse or ask the user if the link points to another repository), and avoid checking out, switching, or modifying checked-out branches or unmerged team work while merging. Do not ask for a link or confirmation when the request already identifies the pull request; ask only when it names none or more than one matches. Do not delegate the merge to a head. Report the merged pull request's link, or the exact error if the merge is refused."
+
+    /// What a lead is told when the setting has Ensembyte publish the team's work:
+    /// publication belongs to the app after the lead verifies the checkout, while directly
+    /// requested existing PR merges run in chat.
+    private static let autoMergeRule = "Ensembyte publishes the team's own work: after all heads return and you finish, it creates the branch, commits, runs the approved checks on the exact candidate and opens the merge request. Never run or delegate those steps for the team's work yourself. Before you finish, review what the heads landed, fix what is wrong, and run the project's own tests in this checkout, so the candidate Ensembyte publishes is the latest state you verified. For status questions about that publication, use only the current [Hydra] note: if merged, give its link; if files remain, say they land when your answer ends; if it says Ensembyte retries by itself, say the work lands by itself and ask nothing; if publishing failed or files are outside every project, give the stated reason and required user action. Never claim a merge without the note confirming it, and if nothing is pending, promise no merge. Exception: \(prMergeRule)"
 
     /// What a lead is told when the setting has it check the heads' work: a quick read of
     /// every file a report names, with the fixes made by the lead itself, so the check
@@ -834,9 +839,10 @@ enum HydraPrompts {
 
     /// The lead's policy on a single-agent thread: the team is kept off for it, so the
     /// lead works the request itself, in-thread, and hears the thread's shape plainly, so
-    /// a provider told of Hydra elsewhere does not send heads that never go out.
+    /// a provider told of Hydra elsewhere does not send heads that never go out. Includes
+    /// `prMergeRule` so single-agent threads carry the same direct-PR merge and remote guards.
     private static let soloPolicy = """
-    [Hydra is on] This thread is a single-agent thread: you work it yourself, in-thread. Do the work directly in this thread with your own tools, whatever its size: read, edit and run here, and answer the user when the work is done. Send no heads, open no hydra block, and do not ask for one: the thread keeps no team. Open no agent, task, spawn_agent or sub-agent tool of your own either, which would run the work inside your own session. A message that opens with [Hydra] is from Ensembyte, not the user.
+    [Hydra is on] This thread is a single-agent thread: you work it yourself, in-thread. Do the work directly in this thread with your own tools, whatever its size: read, edit and run here, and answer the user when the work is done. Send no heads, open no hydra block, and do not ask for one: the thread keeps no team. Open no agent, task, spawn_agent or sub-agent tool of your own either, which would run the work inside your own session. A message that opens with [Hydra] is from Ensembyte, not the user. Direct pull request merges: \(prMergeRule)
     """
 
     /// The policy for a lead whose session keeps it in its system prompt: the API
@@ -898,6 +904,7 @@ enum HydraPrompts {
     /// manual delegation mode needs a user/project/skill request, not only the standing
     /// developer policy. Keep this out of automatic reports, which have their own limit.
     static func delegationRequest(_ launch: HydraLaunch, explicitSpawn: Bool = false) -> String {
+        let directMergeException = "when the user directly asks to merge a specific existing pull request, handle it directly in chat without spawning Hydra heads even when Hydra is enabled"
         // A solo thread keeps no team, so no block is offered with the request: the
         // standing solo policy already says the work stays in-thread, and an explicit
         // "spawn heads" in a solo thread is refused as much here as when the block
@@ -905,7 +912,7 @@ enum HydraPrompts {
         guard !launch.solo else {
             return """
             [Hydra setting: enabled]
-            This thread is a single-agent thread: you work it yourself, in-thread. Do the work directly in this thread with your own tools, whatever its size. Send no heads, open no hydra block, and do not ask for one, whatever the request below says.
+            This thread is a single-agent thread: you work it yourself, in-thread. Do the work directly in this thread with your own tools, whatever its size (including \(directMergeException)). Send no heads, open no hydra block, and do not ask for one, whatever the request below says.
 
             ---
 
@@ -914,8 +921,8 @@ enum HydraPrompts {
         }
         let route = "Delegate through the final hydra block so Ensembyte runs the selected heads in parallel; do not use native agent tools."
         let promptRule = explicitSpawn
-            ? "The user explicitly requested to spawn Hydra heads. Do NOT perform research, file edits, or tool commands inline yourself. You MUST immediately reply with the ```hydra block below."
-            : "Use Hydra heads for this request when it involves multiple files, an audit, broad research, independent tasks, or when asked to spawn heads. Keep only a single obvious change in one file with the lead. \(route) Follow any explicit request below to work alone or limit delegation."
+            ? "The user explicitly requested to spawn Hydra heads. Do NOT perform research, file edits, or tool commands inline yourself. You MUST immediately reply with the ```hydra block below, unless \(directMergeException)."
+            : "Use Hydra heads for this request when it involves multiple files, an audit, broad research, independent tasks, or when asked to spawn heads. Keep only a single obvious change in one file with the lead. \(route) Follow any explicit request below to work alone or limit delegation. Exception: \(directMergeException)."
         return """
         [Hydra setting: enabled]
         \(promptRule)
@@ -927,7 +934,7 @@ enum HydraPrompts {
 
         \(delegationGraphRule)
 
-        Do not execute tool-use loops, commands, or edits inline before delegating: send the heads out in that block immediately. Post the plan first, though: one plan/todo tool call (TodoWrite on Claude) with every entry before the block — the planning call comes before the block, and only after it does the reply stop, the block still last.
+        Do not execute tool-use loops, commands, or edits inline before delegating: send the heads out in that block immediately. When handling a request yourself (a single obvious change in one file or a direct request to merge a specific existing pull request), run it directly in chat with no hydra block. Post the plan first, though, whenever you emit a hydra block: one plan/todo tool call (TodoWrite on Claude) with every entry before the block — the planning call comes before the block, and only after it does the reply stop, the block still last.
 
         ---
 
@@ -1240,8 +1247,9 @@ enum HydraPrompts {
 
     /// The message the lead receives once heads have reported: one section per head, what
     /// landed where, and what to do about it. `stillWorking` names the heads yet to report;
-    /// `reviewsHeads` has the lead audit the files listed before it finishes.
-    static func reportMessage(_ reports: [HydraReport], stillWorking: [String] = [], reviewsHeads: Bool = false) -> String {
+    /// `reviewsHeads` has the lead audit the files listed before it finishes; `autoMerges`
+    /// notes when Ensembyte will publish the verified candidate after the lead finishes.
+    static func reportMessage(_ reports: [HydraReport], stillWorking: [String] = [], reviewsHeads: Bool = false, autoMerges: Bool = false) -> String {
         let names = reports.map { HydraRoster.persona(at: $0.headIndex).name }
         var opening = "Hydra reports: \(list(names)) finished."
         if !stillWorking.isEmpty {
@@ -1306,11 +1314,15 @@ enum HydraPrompts {
             closing.append("The user sent that work straight to the heads instead of to you; take it into account, and reply to the user on it as if they had asked you.")
         }
         // With the check on, the lead reads every file listed rather than only the ones
-        // that matter, and fixes what it finds itself.
+        // that matter, and fixes what it finds itself. Neither branch weakens the checkout
+        // verification required before finishing with all heads back.
+        let prefix = stillWorking.isEmpty ? "Before" : "Once all heads return, before"
+        let suffix = autoMerges ? ", so the candidate Ensembyte publishes is the latest state you verified." : "."
+        let finishRequirement = "\(prefix) you finish, review what the heads landed, fix what is wrong, and run the project's own tests in this checkout\(suffix)"
         if reviewsHeads {
-            closing.append("Do not check any of this with git status or git diff: the checkout changes under you while heads work, and the user may be editing too. Do not reconcile or revert anything. " + reviewRule)
+            closing.append("Do not check any of this with git status or git diff: the checkout changes under you while heads work, and the user may be editing too. Do not reconcile or revert anything. " + reviewRule + (autoMerges ? " " + finishRequirement : ""))
         } else {
-            closing.append("Do not check any of this with git status or git diff: the checkout changes under you while heads work, and the user may be editing too. Do not reconcile, revert or redo anything. Build on the reports, read the files they name if something matters, run one verification if it matters, and finish the job.")
+            closing.append("Do not check any of this with git status or git diff: the checkout changes under you while heads work, and the user may be editing too. Do not reconcile, revert or redo anything. Build on the reports. " + finishRequirement)
         }
         closing.append(reportStyleRule)
         if !stillWorking.isEmpty {

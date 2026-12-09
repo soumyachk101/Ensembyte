@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider sessions, lifecycle gates, DiskWriter, and workspace services.
- * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, dispatches opt-in automatic and project-scoped manual account handoffs safely (with attachments and reverse-scanned limit notice matching), and scopes Mission Control actions to the displayed goal.
+ * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, dispatches opt-in automatic and project-scoped manual account handoffs safely (with attachments and reverse-scanned limit notice matching), forwards auto-merge verification requirements into Hydra head report turns, and scopes Mission Control actions to the displayed goal.
  * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -4410,7 +4410,12 @@ final class ThreadRuntime {
         let sent = Set(reports.map(\.headIndex))
         hydraPendingReports.removeAll { sent.contains($0.headIndex) }
         let stillWorking = app.workingHydraHeadNames(of: threadID, excluding: sent)
-        let text = HydraPrompts.reportMessage(reports, stillWorking: stillWorking, reviewsHeads: app.settings.hydraReviewHeads)
+        let text = HydraPrompts.reportMessage(
+            reports,
+            stillWorking: stillWorking,
+            reviewsHeads: app.settings.hydraReviewHeads,
+            autoMerges: app.settings.hydraAutoMerge
+        )
         await ensureLoaded()
         await startTurn(text: text, attachments: [], hydraHeads: reports.map(\.headIndex))
     }

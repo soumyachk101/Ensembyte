@@ -99,7 +99,7 @@ Renderer-agnostic presentation logic. Depends on Core only.
 - **Common controls** — buttons, sliders, palette, toggles, working indicators, attachment previews, render budget.
 - **Markdown rendering** — streaming-aware markdown with tool-call plans, to-do lists, error blocks, reasoning disclosure.
 - **Theme** — 26 tinted-glass themes, including System, Catppuccin, Dracula, Claude, and Codex.
-- **Sound** — chime on completion, per-provider tone mapping.
+- **Sound** — synthesized semantic lifecycle chimes (`EventChimes`, `SoundCuePlayer`, `FinishChime`, `SettleChime`, `ToneSynth`) controlled by the `Event sound effects` and `Sound when settling` switches.
 
 #### App
 
@@ -313,7 +313,7 @@ Lead agent (your chat)
 - Heads can be queued (run one at a time) or launched in parallel.
 - The lead's floating panel shows each head's status, tool calls, and token spend.
 
-In the Swift app, the Hydra model lives in Core (`Hydra.swift`, `HydraCookbook.swift`, `HydraDelegationStream.swift`, including `HydraMergeOwnership`) and is orchestrated by `AppModel+Hydra.swift`, `AppModel+HydraPairs.swift`, and `AppModel+HydraMerge.swift`. Each clean head landing records `preLandingDirtyPaths` and a post-landing `landedCheckpoint` tree so merge verification validates candidate files against their newest authoritative checkpoint group across solo local checkouts, worktrees, and multi-repository edits, while pull request publication supports both explicit `gh` CLI invocation and verified GitHub HTTPS REST API creation with strict repo URL matching and launch-gate cancellation. The CookBook recipe resolution and delegation stream are pure support code that any layer can depend on.
+In the Swift app, the Hydra model lives in Core (`Hydra.swift`, `HydraCookbook.swift`, `HydraDelegationStream.swift`, including `HydraMergeOwnership`) and is orchestrated by `AppModel+Hydra.swift`, `AppModel+HydraPairs.swift`, and `AppModel+HydraMerge.swift`. Each clean head landing records `preLandingDirtyPaths` and a post-landing `landedCheckpoint` tree so merge verification validates candidate files against their newest authoritative checkpoint group across solo local checkouts, worktrees, and multi-repository edits, while pull request publication supports both explicit `gh` CLI invocation and verified GitHub HTTPS REST API creation with strict repo URL matching and launch-gate cancellation. `HydraPrompts` enforces checkout verification and project tests before auto-publication (wired with `autoMerges: app.settings.hydraAutoMerge` in `ThreadRuntime.startHydraReportTurn`), while preserving a remote-bound direct existing-PR merge exception in chat (`prMergeRule`) and repository-default merge methods in `MergeRequestLink.prompt`. The CookBook recipe resolution and delegation stream are pure support code that any layer can depend on.
 
 ---
 
