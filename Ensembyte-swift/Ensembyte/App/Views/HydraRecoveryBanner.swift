@@ -27,11 +27,7 @@ struct HydraRecoveryBannerSummary: Equatable, Sendable {
         }
     }
 
-    enum Severity: Equatable, Sendable {
-        case none
-        case warning
-        case error
-    }
+    enum Severity: Equatable, Sendable { case none, warning, error }
 
     struct RecoverySignature: Equatable, Hashable, Sendable {
         let recoveryIDs: [UUID]
@@ -43,36 +39,24 @@ struct HydraRecoveryBannerSummary: Equatable, Sendable {
         }
     }
 
-    let totalCount: Int
-    let checkpointCount: Int
-    let unreadableCount: Int
-    let needsReviewCheckpointCount: Int
-    let pausedCheckpointCount: Int
-    let recoveryTaskCount: Int
-    let recoveryPublicationCount: Int
+    let totalCount, checkpointCount, unreadableCount: Int
+    let needsReviewCheckpointCount, pausedCheckpointCount: Int
+    let recoveryTaskCount, recoveryPublicationCount: Int
     let inventoryFailure: String?
     let signature: RecoverySignature?
 
     let isVisible: Bool
     let severity: Severity
-    let title: String
-    let badgeText: String
-    let summaryText: String
+    let title, badgeText, summaryText: String
     let secondaryFailureText: String?
-    let primaryActionTitle: String
-    let collapsedTitle: String
+    let primaryActionTitle, collapsedTitle: String
     let collapsedCountText: String?
     let popoverSubtitle: String
-    let barAccessibilityLabel: String
-    let barAccessibilityValue: String
-    let primaryActionAccessibilityLabel: String
-    let primaryActionAccessibilityHint: String
-    let collapseAccessibilityLabel: String
-    let collapseAccessibilityHint: String
-    let collapsedPillAccessibilityLabel: String
-    let collapsedPillAccessibilityHint: String
-    let expandAccessibilityLabel: String
-    let expandAccessibilityHint: String
+    let barAccessibilityLabel, barAccessibilityValue: String
+    let primaryActionAccessibilityLabel, primaryActionAccessibilityHint: String
+    let collapseAccessibilityLabel, collapseAccessibilityHint: String
+    let collapsedPillAccessibilityLabel, collapsedPillAccessibilityHint: String
+    let expandAccessibilityLabel, expandAccessibilityHint: String
 
     init(recoveries: [Entry], inventoryFailure: String?) {
         let trimmedFailure = Self.normalizedText(inventoryFailure)
@@ -80,11 +64,7 @@ struct HydraRecoveryBannerSummary: Equatable, Sendable {
         let checkpoints = recoveries.compactMap(\.checkpoint)
         let unreadable = total - checkpoints.count
 
-        var needsReview = 0
-        var paused = 0
-        var taskCount = 0
-        var pubCount = 0
-
+        var needsReview = 0, paused = 0, taskCount = 0, pubCount = 0
         for checkpoint in checkpoints {
             if checkpoint.requiresRecovery {
                 needsReview += 1
@@ -109,15 +89,7 @@ struct HydraRecoveryBannerSummary: Equatable, Sendable {
         self.signature = visible
             ? RecoverySignature(recoveryIDs: recoveries.map(\.id), hasInventoryFailure: trimmedFailure != nil)
             : nil
-
-        if !visible {
-            self.severity = .none
-        } else if total == 0 && trimmedFailure != nil {
-            self.severity = .error
-        } else {
-            self.severity = .warning
-        }
-
+        self.severity = !visible ? .none : (total == 0 && trimmedFailure != nil ? .error : .warning)
         self.title = "Hydra recovery"
 
         if total == 0 && trimmedFailure != nil {
@@ -134,7 +106,6 @@ struct HydraRecoveryBannerSummary: Equatable, Sendable {
 
         let summary = Self.buildSummaryText(
             recoveries: recoveries,
-            checkpoints: checkpoints,
             needsReview: needsReview,
             paused: paused,
             unreadable: unreadable,
@@ -143,21 +114,8 @@ struct HydraRecoveryBannerSummary: Equatable, Sendable {
             inventoryFailure: trimmedFailure
         )
         self.summaryText = summary
-
-        self.secondaryFailureText = (total > 0 && trimmedFailure != nil)
-            ? "Inventory scan failed: \(trimmedFailure!)"
-            : nil
-
-        if total == 1 {
-            self.primaryActionTitle = "Review checkpoint"
-        } else if total > 1 {
-            self.primaryActionTitle = "Review checkpoints"
-        } else if trimmedFailure != nil {
-            self.primaryActionTitle = "Retry scan"
-        } else {
-            self.primaryActionTitle = ""
-        }
-
+        self.secondaryFailureText = (total > 0 && trimmedFailure != nil) ? "Inventory scan failed: \(trimmedFailure!)" : nil
+        self.primaryActionTitle = total == 1 ? "Review checkpoint" : (total > 1 ? "Review checkpoints" : (trimmedFailure != nil ? "Retry scan" : ""))
         self.collapsedTitle = total > 0 ? "Hydra recovery" : "Hydra error"
         self.collapsedCountText = total > 0 ? "\(total)" : nil
 
@@ -196,43 +154,32 @@ struct HydraRecoveryBannerSummary: Equatable, Sendable {
     }
 
     static func isBannerVisible(libraryBlocked: Bool, recoveries: [Entry], inventoryFailure: String?) -> Bool {
-        guard !libraryBlocked else { return false }
-        return Self(recoveries: recoveries, inventoryFailure: inventoryFailure).isVisible
+        !libraryBlocked && Self(recoveries: recoveries, inventoryFailure: inventoryFailure).isVisible
     }
 
     private static func normalizedText(_ text: String?) -> String? {
         guard let text else { return nil }
-        let collapsed = text
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+        let collapsed = text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
         return collapsed.isEmpty ? nil : collapsed
     }
 
     private static func recoveryTaskCount(in checkpoint: HydraGoalCheckpoint) -> Int {
         checkpoint.tasks.reduce(into: 0) { count, task in
-            if case .recoveryRequired = task.state {
-                count += 1
-            } else if task.retainsLandingFence {
-                count += 1
-            }
+            if case .recoveryRequired = task.state { count += 1 } else if task.retainsLandingFence { count += 1 }
         }
     }
 
     private static func recoveryPublicationCount(in checkpoint: HydraGoalCheckpoint) -> Int {
         checkpoint.publications.reduce(into: 0) { count, publication in
             switch publication.outcome {
-            case .recoveryRequired, .abandoned, .closedWithoutMerge:
-                count += 1
-            case .inProgress, .finished:
-                break
+            case .recoveryRequired, .abandoned, .closedWithoutMerge: count += 1
+            case .inProgress, .finished: break
             }
         }
     }
 
     private static func buildSummaryText(
         recoveries: [Entry],
-        checkpoints: [HydraGoalCheckpoint],
         needsReview: Int,
         paused: Int,
         unreadable: Int,
@@ -240,9 +187,7 @@ struct HydraRecoveryBannerSummary: Equatable, Sendable {
         recoveryPublications: Int,
         inventoryFailure: String?
     ) -> String {
-        if recoveries.isEmpty {
-            return inventoryFailure ?? ""
-        }
+        if recoveries.isEmpty { return inventoryFailure ?? "" }
         if recoveries.count == 1, let entry = recoveries.first {
             if let checkpoint = entry.checkpoint {
                 let objective = normalizedText(checkpoint.objective) ?? "Orphaned goal"
@@ -252,16 +197,12 @@ struct HydraRecoveryBannerSummary: Equatable, Sendable {
                     return "\(objective): \(recoveryTasks) interrupted \(taskWord) and \(recoveryPublications) \(pubWord) need review."
                 }
                 if recoveryTasks > 0 {
-                    let verb = recoveryTasks == 1 ? "needs" : "need"
-                    return "\(objective): \(recoveryTasks) interrupted \(taskWord) \(verb) review."
+                    return "\(objective): \(recoveryTasks) interrupted \(taskWord) \(recoveryTasks == 1 ? "needs" : "need") review."
                 }
                 if recoveryPublications > 0 {
-                    let verb = recoveryPublications == 1 ? "needs" : "need"
-                    return "\(objective): \(recoveryPublications) \(pubWord) \(verb) review."
+                    return "\(objective): \(recoveryPublications) \(pubWord) \(recoveryPublications == 1 ? "needs" : "need") review."
                 }
-                if checkpoint.isPaused {
-                    return "\(objective) is paused with worktrees preserved."
-                }
+                if checkpoint.isPaused { return "\(objective) is paused with worktrees preserved." }
                 return "\(objective) has an orphaned checkpoint ready to review."
             }
             return normalizedText(entry.status) ?? "1 orphaned Hydra journal could not be read."
@@ -271,23 +212,14 @@ struct HydraRecoveryBannerSummary: Equatable, Sendable {
         if needsReview > 0 {
             let cpPhrase = needsReview == 1 ? "1 checkpoint needs review" : "\(needsReview) checkpoints need review"
             if recoveryTasks > 0 {
-                let taskWord = recoveryTasks == 1 ? "task" : "tasks"
-                parts.append("\(cpPhrase) across \(recoveryTasks) \(taskWord)")
+                parts.append("\(cpPhrase) across \(recoveryTasks) \(recoveryTasks == 1 ? "task" : "tasks")")
             } else {
                 parts.append(cpPhrase)
             }
         }
-        if paused > 0 {
-            parts.append("\(paused) paused")
-        }
-        if unreadable > 0 {
-            let journalWord = unreadable == 1 ? "journal" : "journals"
-            parts.append("\(unreadable) \(journalWord) unreadable")
-        }
-        if parts.isEmpty {
-            return "Review \(recoveries.count) orphaned Hydra checkpoints."
-        }
-        return parts.joined(separator: ", ") + "."
+        if paused > 0 { parts.append("\(paused) paused") }
+        if unreadable > 0 { parts.append("\(unreadable) \(unreadable == 1 ? "journal" : "journals") unreadable") }
+        return parts.isEmpty ? "Review \(recoveries.count) orphaned Hydra checkpoints." : parts.joined(separator: ", ") + "."
     }
 }
 
@@ -301,9 +233,7 @@ struct HydraRecoveryBannerState: Equatable, Sendable {
         acknowledgedSignature = signature
     }
 
-    mutating func expand() {
-        isCollapsed = false
-    }
+    mutating func expand() { isCollapsed = false }
 
     mutating func reconcile(with signature: HydraRecoveryBannerSummary.RecoverySignature?) {
         guard let signature else {
@@ -316,8 +246,7 @@ struct HydraRecoveryBannerState: Equatable, Sendable {
             acknowledgedSignature = signature
             return
         }
-        let knownIDs = Set(acknowledged.recoveryIDs)
-        let hasNewRecovery = !Set(signature.recoveryIDs).isSubset(of: knownIDs)
+        let hasNewRecovery = !Set(signature.recoveryIDs).isSubset(of: Set(acknowledged.recoveryIDs))
         let hasNewFailure = !acknowledged.hasInventoryFailure && signature.hasInventoryFailure
         if hasNewRecovery || hasNewFailure {
             isCollapsed = false
@@ -330,13 +259,12 @@ struct HydraRecoveryBannerState: Equatable, Sendable {
 
 enum HydraRecoveryMotion {
     static func transition(reduceMotion: Bool) -> AnyTransition {
-        if reduceMotion {
-            return .opacity
-        }
-        return .asymmetric(
-            insertion: .scale(scale: 0.96, anchor: .top).combined(with: .opacity),
-            removal: .scale(scale: 0.97, anchor: .top).combined(with: .opacity)
-        )
+        reduceMotion
+            ? .opacity
+            : .asymmetric(
+                insertion: .scale(scale: 0.96, anchor: .top).combined(with: .opacity),
+                removal: .scale(scale: 0.97, anchor: .top).combined(with: .opacity)
+            )
     }
 
     static func animation(reduceMotion: Bool) -> Animation? {
@@ -351,12 +279,14 @@ enum HydraRecoveryMotion {
         hasSelectedThread ? Chrome.chromeTopPadding + Chrome.capsuleHeight + 8 : Chrome.chromeTopPadding
     }
 
-    static func leadingTrafficLightClearance(sidebarVisible: Bool, hasSelectedThread: Bool) -> CGFloat {
-        (!sidebarVisible && !hasSelectedThread) ? Chrome.trafficLightsWidth + Chrome.trafficLightClearance : 0
+    static func leadingTrafficLightClearance(sidebarHoldsTrafficLights: Bool, hasSelectedThread: Bool) -> CGFloat {
+        (!sidebarHoldsTrafficLights && !hasSelectedThread) ? Chrome.trafficLightsWidth + Chrome.trafficLightClearance : 0
     }
 
-    static func detailTopClearance(isExpandedVisible: Bool, hasSelectedThread: Bool) -> CGFloat {
-        (isExpandedVisible && !hasSelectedThread) ? 68 : 0
+    static func detailTopClearance(isExpandedVisible: Bool, hasSelectedThread: Bool, measuredBarHeight: CGFloat = 0) -> CGFloat {
+        guard isExpandedVisible && !hasSelectedThread else { return 0 }
+        let barHeight = measuredBarHeight > 0 ? measuredBarHeight.rounded(.up) : 56
+        return Chrome.chromeTopPadding + barHeight + 12
     }
 }
 
@@ -365,13 +295,14 @@ struct OrphanHydraRecoveryBanner: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("performanceMode", store: CaptureRun.defaults ?? .standard) private var performanceMode = false
 
-    let sidebarVisible: Bool
+    let sidebarHoldsTrafficLights: Bool
     var isCovered: Bool = false
-    var onCollapseChange: ((Bool) -> Void)? = nil
+    var onLayoutChange: ((Bool, CGFloat) -> Void)? = nil
 
     @State private var bannerState = HydraRecoveryBannerState()
     @State private var isShowingPopover = false
     @State private var isRetryingScan = false
+    @State private var measuredExpandedHeight: CGFloat = 0
 
     var body: some View {
         let entries = model.orphanHydraRecoveries.map(HydraRecoveryBannerSummary.Entry.init)
@@ -386,8 +317,11 @@ struct OrphanHydraRecoveryBanner: View {
                             .transition(HydraRecoveryMotion.transition(reduceMotion: reduceMotion))
                     } else {
                         expandedBar(summary)
+                            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                                if height != measuredExpandedHeight { measuredExpandedHeight = height }
+                            }
                             .padding(.leading, HydraRecoveryMotion.leadingTrafficLightClearance(
-                                sidebarVisible: sidebarVisible,
+                                sidebarHoldsTrafficLights: sidebarHoldsTrafficLights,
                                 hasSelectedThread: hasThread
                             ))
                             .transition(HydraRecoveryMotion.transition(reduceMotion: reduceMotion))
@@ -402,12 +336,15 @@ struct OrphanHydraRecoveryBanner: View {
         }
         .onChange(of: summary.signature, initial: true) { _, signature in
             bannerState.reconcile(with: signature)
-            if summary.totalCount == 0 {
-                isShowingPopover = false
-            }
+            if summary.totalCount == 0 { isShowingPopover = false }
+            if !summary.isVisible { measuredExpandedHeight = 0 }
         }
         .onChange(of: bannerState.isCollapsed, initial: true) { _, collapsed in
-            onCollapseChange?(collapsed)
+            if collapsed { measuredExpandedHeight = 0 }
+            onLayoutChange?(collapsed, collapsed ? 0 : measuredExpandedHeight)
+        }
+        .onChange(of: measuredExpandedHeight) { _, height in
+            onLayoutChange?(bannerState.isCollapsed, bannerState.isCollapsed ? 0 : height)
         }
         .onChange(of: isCovered) { _, covered in
             if covered { isShowingPopover = false }
@@ -421,19 +358,7 @@ struct OrphanHydraRecoveryBanner: View {
     private func expandedBar(_ summary: HydraRecoveryBannerSummary) -> some View {
         let accent = accentColor(for: summary)
         return HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(accent.opacity(0.14))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(accent.opacity(0.28), lineWidth: 0.75)
-                    }
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(accent)
-            }
-            .frame(width: 28, height: 28)
-            .accessibilityHidden(true)
+            HydraRecoveryBadgeIcon(accent: accent)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 7) {
@@ -448,14 +373,8 @@ struct OrphanHydraRecoveryBanner: View {
                             .foregroundStyle(accent)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(accent.opacity(0.14))
-                            )
-                            .overlay {
-                                Capsule(style: .continuous)
-                                    .strokeBorder(accent.opacity(0.24), lineWidth: 0.5)
-                            }
+                            .background(Capsule(style: .continuous).fill(accent.opacity(0.14)))
+                            .overlay { Capsule(style: .continuous).strokeBorder(accent.opacity(0.24), lineWidth: 0.5) }
                     }
                 }
 
@@ -496,39 +415,17 @@ struct OrphanHydraRecoveryBanner: View {
         .accessibilityElement(children: .contain)
     }
 
-    @ViewBuilder
     private func primaryActionButton(_ summary: HydraRecoveryBannerSummary) -> some View {
-        let action: () -> Void = {
-            if summary.totalCount > 0 {
-                isShowingPopover = true
-            } else {
-                rescanInventory()
-            }
+        Button(summary.primaryActionTitle) {
+            if summary.totalCount > 0 { isShowingPopover = true } else { rescanInventory() }
         }
-        if performanceMode {
-            Button(summary.primaryActionTitle, action: action)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(summary.totalCount == 0 && isRetryingScan)
-                .accessibilityLabel(summary.primaryActionAccessibilityLabel)
-                .accessibilityHint(summary.primaryActionAccessibilityHint)
-                .popover(isPresented: $isShowingPopover, arrowEdge: .bottom) {
-                    OrphanHydraRecoveryPopover(summary: summary) {
-                        isShowingPopover = false
-                    }
-                }
-        } else {
-            Button(summary.primaryActionTitle, action: action)
-                .buttonStyle(.glassProminent)
-                .controlSize(.small)
-                .disabled(summary.totalCount == 0 && isRetryingScan)
-                .accessibilityLabel(summary.primaryActionAccessibilityLabel)
-                .accessibilityHint(summary.primaryActionAccessibilityHint)
-                .popover(isPresented: $isShowingPopover, arrowEdge: .bottom) {
-                    OrphanHydraRecoveryPopover(summary: summary) {
-                        isShowingPopover = false
-                    }
-                }
+        .modifier(HydraProminentButtonStyleModifier(performanceMode: performanceMode))
+        .controlSize(.small)
+        .disabled(summary.totalCount == 0 && isRetryingScan)
+        .accessibilityLabel(summary.primaryActionAccessibilityLabel)
+        .accessibilityHint(summary.primaryActionAccessibilityHint)
+        .popover(isPresented: $isShowingPopover, arrowEdge: .bottom) {
+            OrphanHydraRecoveryPopover(summary: summary) { isShowingPopover = false }
         }
     }
 
@@ -554,11 +451,7 @@ struct OrphanHydraRecoveryBanner: View {
         let accent = accentColor(for: summary)
         return ChromeCapsule {
             Button {
-                if summary.totalCount > 0 {
-                    isShowingPopover = true
-                } else {
-                    rescanInventory()
-                }
+                if summary.totalCount > 0 { isShowingPopover = true } else { rescanInventory() }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -574,10 +467,7 @@ struct OrphanHydraRecoveryBanner: View {
                             .foregroundStyle(accent)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(accent.opacity(0.16))
-                            )
+                            .background(Capsule(style: .continuous).fill(accent.opacity(0.16)))
                     }
                 }
                 .padding(.horizontal, 9)
@@ -590,17 +480,13 @@ struct OrphanHydraRecoveryBanner: View {
             .accessibilityLabel(summary.collapsedPillAccessibilityLabel)
             .accessibilityHint(summary.collapsedPillAccessibilityHint)
             .popover(isPresented: $isShowingPopover, arrowEdge: .bottom) {
-                OrphanHydraRecoveryPopover(summary: summary) {
-                    isShowingPopover = false
-                }
+                OrphanHydraRecoveryPopover(summary: summary) { isShowingPopover = false }
             }
 
             ChromeDivider()
 
             Button {
-                withAnimation(HydraRecoveryMotion.animation(reduceMotion: reduceMotion)) {
-                    bannerState.expand()
-                }
+                withAnimation(HydraRecoveryMotion.animation(reduceMotion: reduceMotion)) { bannerState.expand() }
             } label: {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10.5, weight: .semibold))
@@ -625,6 +511,25 @@ struct OrphanHydraRecoveryBanner: View {
     }
 }
 
+@MainActor
+struct OrphanHydraRecoveryActions {
+    let cancel: @MainActor (HydraGoalCheckpoint) -> Void
+    let verifyPublication: @MainActor (HydraGoalCheckpoint, UUID, URL?) async -> Bool
+    let inspect: @MainActor (HydraGoalCheckpoint) async -> Bool
+    let preserve: @MainActor (HydraGoalCheckpoint) -> Void
+    let refresh: @MainActor (UUID) -> Void
+
+    init(model: AppModel) {
+        self.cancel = { checkpoint in Task { await model.cancelOrphanHydraGoal(checkpoint) } }
+        self.verifyPublication = { checkpoint, operationID, requestURL in
+            await model.reconcileOrphanHydraPublication(checkpoint, operationID: operationID, requestURL: requestURL)
+        }
+        self.inspect = { checkpoint in await model.inspectOrphanHydraGoal(checkpoint) }
+        self.preserve = { checkpoint in Task { await model.preserveOrphanHydraGoal(checkpoint) } }
+        self.refresh = { id in Task { await model.refreshOrphanHydraGoal(id) } }
+    }
+}
+
 struct OrphanHydraRecoveryPopover: View {
     @Environment(AppModel.self) private var model
     let summary: HydraRecoveryBannerSummary
@@ -632,23 +537,22 @@ struct OrphanHydraRecoveryPopover: View {
 
     @State private var isRescanning = false
 
-    private static let width: CGFloat = 480
+    static let width: CGFloat = 480
 
     var body: some View {
+        let recoveries = model.orphanHydraRecoveries
+        let inProgress = model.orphanHydraActionsInProgress
+        let actions = OrphanHydraRecoveryActions(model: model)
         VStack(spacing: 0) {
             header
             Divider()
-            PopoverScroll(maxHeight: 440, minHeight: 110) {
-                VStack(alignment: .leading, spacing: 10) {
-                    if let failure = summary.secondaryFailureText {
-                        inventoryFailureStrip(failure)
-                    }
-                    ForEach(model.orphanHydraRecoveries) { recovery in
-                        recoveryRow(recovery)
-                    }
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            PopoverScroll(maxHeight: 440, minHeight: 110, width: Self.width) {
+                OrphanHydraRecoveryListContent(
+                    summary: summary,
+                    recoveries: recoveries,
+                    actionsInProgress: inProgress,
+                    actions: actions
+                )
             }
         }
         .frame(width: Self.width)
@@ -658,19 +562,7 @@ struct OrphanHydraRecoveryPopover: View {
     private var header: some View {
         let accent = summary.severity == .error ? Chrome.danger : Chrome.warning
         return HStack(alignment: .center, spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(accent.opacity(0.14))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(accent.opacity(0.28), lineWidth: 0.75)
-                    }
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(accent)
-            }
-            .frame(width: 28, height: 28)
-            .accessibilityHidden(true)
+            HydraRecoveryBadgeIcon(accent: accent)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -684,10 +576,7 @@ struct OrphanHydraRecoveryPopover: View {
                             .foregroundStyle(accent)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(accent.opacity(0.14))
-                            )
+                            .background(Capsule(style: .continuous).fill(accent.opacity(0.14)))
                     }
                 }
                 if !summary.popoverSubtitle.isEmpty {
@@ -726,6 +615,26 @@ struct OrphanHydraRecoveryPopover: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
     }
+}
+
+struct OrphanHydraRecoveryListContent: View {
+    let summary: HydraRecoveryBannerSummary
+    let recoveries: [AppModel.OrphanHydraRecovery]
+    let actionsInProgress: Set<UUID>
+    let actions: OrphanHydraRecoveryActions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let failure = summary.secondaryFailureText {
+                inventoryFailureStrip(failure)
+            }
+            ForEach(recoveries) { recovery in
+                recoveryRow(recovery)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
     private func inventoryFailureStrip(_ message: String) -> some View {
         HStack(spacing: 8) {
@@ -740,29 +649,23 @@ struct OrphanHydraRecoveryPopover: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Chrome.danger.opacity(0.10))
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Chrome.danger.opacity(0.24), lineWidth: 0.75)
-        }
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Chrome.danger.opacity(0.10)))
+        .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Chrome.danger.opacity(0.24), lineWidth: 0.75) }
         .accessibilityElement(children: .combine)
     }
 
     private func recoveryRow(_ recovery: AppModel.OrphanHydraRecovery) -> some View {
-        let isWorking = model.orphanHydraActionsInProgress.contains(recovery.id)
+        let isWorking = actionsInProgress.contains(recovery.id)
         return VStack(alignment: .leading, spacing: 6) {
             if let checkpoint = recovery.checkpoint {
                 HydraGoalRecoveryView(
                     checkpoint: checkpoint,
-                    onCancel: { Task { await model.cancelOrphanHydraGoal(checkpoint) } },
+                    onCancel: { actions.cancel(checkpoint) },
                     onVerifyPublication: { operationID, requestURL in
-                        await model.reconcileOrphanHydraPublication(checkpoint, operationID: operationID, requestURL: requestURL)
+                        await actions.verifyPublication(checkpoint, operationID, requestURL)
                     },
-                    onInspect: { await model.inspectOrphanHydraGoal(checkpoint) },
-                    onPreserve: { Task { await model.preserveOrphanHydraGoal(checkpoint) } },
+                    onInspect: { await actions.inspect(checkpoint) },
+                    onPreserve: { actions.preserve(checkpoint) },
                     isWorking: isWorking,
                     surface: .embedded
                 )
@@ -814,29 +717,53 @@ struct OrphanHydraRecoveryPopover: View {
 
             HStack {
                 if isWorking {
-                    ProgressView("Reading Hydra journal")
-                        .controlSize(.small)
+                    ProgressView("Reading Hydra journal").controlSize(.small)
                 } else {
-                    Button("Refresh checkpoint") {
-                        Task { await model.refreshOrphanHydraGoal(recovery.id) }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .accessibilityHint("Reloads this orphaned Hydra journal from disk.")
+                    Button("Refresh checkpoint") { actions.refresh(recovery.id) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityHint("Reloads this orphaned Hydra journal from disk.")
                 }
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Chrome.overlay(0.04))
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Chrome.warning.opacity(0.24), lineWidth: 1)
-        }
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Chrome.overlay(0.04)))
+        .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Chrome.warning.opacity(0.24), lineWidth: 1) }
         .accessibilityElement(children: .contain)
+    }
+}
+
+private struct HydraRecoveryBadgeIcon: View {
+    let accent: Color
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(accent.opacity(0.14))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(accent.opacity(0.28), lineWidth: 0.75)
+                }
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(accent)
+        }
+        .frame(width: 28, height: 28)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct HydraProminentButtonStyleModifier: ViewModifier {
+    let performanceMode: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if performanceMode {
+            content.buttonStyle(.borderedProminent)
+        } else {
+            content.buttonStyle(.glassProminent)
+        }
     }
 }
 
@@ -847,10 +774,7 @@ private struct HydraRecoveryPressButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background {
-                if isHovered {
-                    Capsule(style: .continuous)
-                        .fill(Chrome.overlay(0.07))
-                }
+                if isHovered { Capsule(style: .continuous).fill(Chrome.overlay(0.07)) }
             }
             .scaleEffect(HydraRecoveryMotion.pressScale(isPressed: configuration.isPressed, reduceMotion: reduceMotion))
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)

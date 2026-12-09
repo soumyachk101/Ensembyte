@@ -214,15 +214,42 @@ final class HydraRecoveryBannerTests: XCTestCase {
         XCTAssertEqual(HydraRecoveryMotion.topInset(hasSelectedThread: false), Chrome.chromeTopPadding)
 
         XCTAssertEqual(
-            HydraRecoveryMotion.leadingTrafficLightClearance(sidebarVisible: false, hasSelectedThread: false),
+            HydraRecoveryMotion.leadingTrafficLightClearance(sidebarHoldsTrafficLights: false, hasSelectedThread: false),
             Chrome.trafficLightsWidth + Chrome.trafficLightClearance
         )
-        XCTAssertEqual(HydraRecoveryMotion.leadingTrafficLightClearance(sidebarVisible: true, hasSelectedThread: false), 0)
-        XCTAssertEqual(HydraRecoveryMotion.leadingTrafficLightClearance(sidebarVisible: false, hasSelectedThread: true), 0)
+        XCTAssertEqual(HydraRecoveryMotion.leadingTrafficLightClearance(sidebarHoldsTrafficLights: true, hasSelectedThread: false), 0)
+        XCTAssertEqual(HydraRecoveryMotion.leadingTrafficLightClearance(sidebarHoldsTrafficLights: false, hasSelectedThread: true), 0)
 
-        XCTAssertGreaterThan(HydraRecoveryMotion.detailTopClearance(isExpandedVisible: true, hasSelectedThread: false), 0)
-        XCTAssertEqual(HydraRecoveryMotion.detailTopClearance(isExpandedVisible: false, hasSelectedThread: false), 0)
-        XCTAssertEqual(HydraRecoveryMotion.detailTopClearance(isExpandedVisible: true, hasSelectedThread: true), 0)
+        let sidebar = SidebarLayout()
+        sidebar.noteLaidOutWidth(0)
+        XCTAssertFalse(sidebar.holdsTrafficLights)
+        XCTAssertEqual(
+            HydraRecoveryMotion.leadingTrafficLightClearance(
+                sidebarHoldsTrafficLights: sidebar.holdsTrafficLights,
+                hasSelectedThread: false
+            ),
+            Chrome.trafficLightsWidth + Chrome.trafficLightClearance
+        )
+        sidebar.noteLaidOutWidth(SidebarLayout.trafficLightsFitWidth)
+        XCTAssertTrue(sidebar.holdsTrafficLights)
+        XCTAssertEqual(
+            HydraRecoveryMotion.leadingTrafficLightClearance(
+                sidebarHoldsTrafficLights: sidebar.holdsTrafficLights,
+                hasSelectedThread: false
+            ),
+            0
+        )
+
+        XCTAssertEqual(
+            HydraRecoveryMotion.detailTopClearance(isExpandedVisible: true, hasSelectedThread: false),
+            Chrome.chromeTopPadding + 56 + 12
+        )
+        XCTAssertEqual(
+            HydraRecoveryMotion.detailTopClearance(isExpandedVisible: true, hasSelectedThread: false, measuredBarHeight: 96),
+            Chrome.chromeTopPadding + 96 + 12
+        )
+        XCTAssertEqual(HydraRecoveryMotion.detailTopClearance(isExpandedVisible: false, hasSelectedThread: false, measuredBarHeight: 96), 0)
+        XCTAssertEqual(HydraRecoveryMotion.detailTopClearance(isExpandedVisible: true, hasSelectedThread: true, measuredBarHeight: 96), 0)
     }
 
     func testIntegrationWithAppModelReconcileAndSwiftUIHostingViews() async throws {
@@ -262,17 +289,28 @@ final class HydraRecoveryBannerTests: XCTestCase {
         XCTAssertGreaterThan(cardHost.fittingSize.height, 0)
 
         let bannerHost = NSHostingView(
-            rootView: OrphanHydraRecoveryBanner(sidebarVisible: true)
+            rootView: OrphanHydraRecoveryBanner(sidebarHoldsTrafficLights: true)
                 .environment(app)
                 .frame(width: 720, height: 180)
         )
         XCTAssertGreaterThan(bannerHost.fittingSize.width, 0)
 
+        let premeasuredScroll = PopoverScroll(maxHeight: 440, minHeight: 110, width: OrphanHydraRecoveryPopover.width) {
+            OrphanHydraRecoveryListContent(
+                summary: summary,
+                recoveries: app.orphanHydraRecoveries,
+                actionsInProgress: app.orphanHydraActionsInProgress,
+                actions: OrphanHydraRecoveryActions(model: app)
+            )
+        }
+        let scrollHost = NSHostingView(rootView: premeasuredScroll.frame(width: OrphanHydraRecoveryPopover.width))
+        XCTAssertGreaterThan(scrollHost.fittingSize.height, 110)
+
         let popoverHost = NSHostingView(
             rootView: OrphanHydraRecoveryPopover(summary: summary, dismiss: {})
                 .environment(app)
         )
-        XCTAssertGreaterThan(popoverHost.fittingSize.height, 0)
+        XCTAssertGreaterThan(popoverHost.fittingSize.height, 110)
     }
 
     private func makeGoal(objective: String, taskCount: Int) throws -> HydraGoalCheckpoint {

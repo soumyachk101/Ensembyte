@@ -354,6 +354,7 @@ struct RootView: View {
     @State private var voiceReveal: CGFloat = 0
     @State private var voiceStageShown = false
     @State private var isOrphanHydraBannerCollapsed = false
+    @State private var orphanHydraBannerHeight: CGFloat = 0
 
     var body: some View {
         @Bindable var model = model
@@ -370,7 +371,8 @@ struct RootView: View {
         )
         let detailTopClearance = HydraRecoveryMotion.detailTopClearance(
             isExpandedVisible: hasOrphanHydraRecovery && !isOrphanHydraBannerCollapsed && !settingsShown,
-            hasSelectedThread: model.selectedThreadID != nil
+            hasSelectedThread: model.selectedThreadID != nil,
+            measuredBarHeight: orphanHydraBannerHeight
         )
         // With the sidebar floating, the collapsed column hands its list to a panel over
         // the chat rather than the toolbar popover; only-floating drops the column altogether.
@@ -431,8 +433,12 @@ struct RootView: View {
                     .onGeometryChange(for: CGSize.self, of: { $0.size }) { detailSize = $0 }
                     .overlay(alignment: .top) {
                         if model.libraryRecovery == nil && model.libraryStartupError == nil {
-                            OrphanHydraRecoveryBanner(sidebarVisible: sidebar.isVisible, isCovered: settingsShown) { collapsed in
+                            OrphanHydraRecoveryBanner(
+                                sidebarHoldsTrafficLights: sidebar.holdsTrafficLights,
+                                isCovered: settingsShown
+                            ) { collapsed, height in
                                 isOrphanHydraBannerCollapsed = collapsed
+                                orphanHydraBannerHeight = height
                             }
                             .opacity(settingsShown ? 0 : 1)
                             .allowsHitTesting(!settingsShown)
