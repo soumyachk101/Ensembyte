@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Reads preferences from UserDefaults through the CaptureRun suite when active.
- * [OUTPUT]: Provides observable preferences, recent project chat selections, and project-scoped Hydra verification approvals.
+ * [OUTPUT]: Provides observable preferences, recent project chat selections, bounded sidebar provider-group folds, and project-scoped Hydra verification approvals.
  * [POS]: Stores app-wide preferences for settings views and runtime consumers.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -158,6 +158,7 @@ final class AppSettings {
         static let codexVoice = "codexVoice"
         static let activityThreadStyle = "activityThreadStyle"
         static let settledCollapsed = "settledSectionCollapsed"
+        static let collapsedSidebarGroups = "collapsedSidebarGroups"
         static let appTheme = "appTheme"
         static let backdropOpacity = "backdropOpacity"
         static let appearance = "appearance"
@@ -217,6 +218,12 @@ final class AppSettings {
     }
 
     static let modelListLimit = 15
+    /// Folded provider groups remembered for the sidebar. Past this, folding one
+    /// more drops another folded group rather than growing the list without bound.
+    static let collapsedSidebarGroupLimit = 512
+    /// A stored fold list larger than this is dropped. The list is a few dozen
+    /// bytes a group, so anything bigger is not a sidebar the app wrote.
+    static let collapsedSidebarGroupBytes = 64 * 1024
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var hydraPublicationGates: [ObjectIdentifier: HydraPublicationLaunchGate] = [:]
@@ -343,6 +350,39 @@ final class AppSettings {
     /// The sidebar's Settled section is folded away. Expanded by default.
     var settledCollapsed: Bool {
         didSet { defaults.set(settledCollapsed, forKey: Key.settledCollapsed) }
+    }
+
+    /// Hydra head groups folded away in the sidebar, one entry per parent thread and
+    /// provider (`"<parent uuid>|<provider>"`). A group with no entry is open. The
+    /// keys that are stored stay folded across relaunch. The list is bounded, and a
+    /// stored entry that is not that shape is dropped.
+    var collapsedSidebarGroups: Set<String> {
+        didSet { store(collapsedSidebarGroups.sorted(), forKey: Key.collapsedSidebarGroups) }
+    }
+
+    /// The stored key for one parent thread's heads on one provider.
+    static func sidebarGroupKey(parent: UUID, provider: ProviderKind) -> String {
+        "\(parent.uuidString)|\(provider.rawValue)"
+    }
+
+    func isSidebarGroupCollapsed(parent: UUID, provider: ProviderKind) -> Bool {
+        collapsedSidebarGroups.contains(Self.sidebarGroupKey(parent: parent, provider: provider))
+    }
+
+    /// Folds that provider's heads away, or opens them. At the cap, folding one more
+    /// group lets another folded group go rather than storing an unbounded list.
+    func toggleSidebarGroupCollapsed(parent: UUID, provider: ProviderKind) {
+        let key = Self.sidebarGroupKey(parent: parent, provider: provider)
+        var next = collapsedSidebarGroups
+        if next.contains(key) {
+            next.remove(key)
+        } else {
+            next.insert(key)
+            if next.count > Self.collapsedSidebarGroupLimit, let extra = next.sorted().first(where: { $0 != key }) {
+                next.remove(extra)
+            }
+        }
+        collapsedSidebarGroups = next
     }
 
     var theme: AppTheme {
@@ -939,6 +979,8 @@ final class AppSettings {
         codexVoice = defaults.string(forKey: Key.codexVoice)
         activityThreadStyle = ActivityThreadStyle(rawValue: defaults.string(forKey: Key.activityThreadStyle) ?? "") ?? .icon
         settledCollapsed = defaults.object(forKey: Key.settledCollapsed) as? Bool ?? true
+        let loadedHeadGroups = Self.loadCollapsedSidebarGroups(from: defaults)
+        collapsedSidebarGroups = loadedHeadGroups.groups
         backdropOpacity = defaults.object(forKey: Key.backdropOpacity) as? Double ?? Self.defaultBackdropOpacity
         performanceMode = defaults.bool(forKey: Key.performanceMode)
         // The old System/Light/Dark choice maps straight onto the same themes.
@@ -1030,6 +1072,45 @@ final class AppSettings {
         browserSectionWidth = defaults.object(forKey: Key.browserSectionWidth).flatMap { $0 as? Double }.map { CGFloat($0) } ?? 440
         ideSectionWidth = defaults.object(forKey: Key.ideSectionWidth).flatMap { $0 as? Double }.map { CGFloat($0) } ?? 440
         hydraPairs = Self.load([Lenient<HydraPair>].self, forKey: Key.hydraPairs, defaults: defaults)?.compactMap(\.value) ?? []
+        // The property's own setter does not run from here, so a list that had to be
+        // trimmed is written back once the rest of the settings exist.
+        if loadedHeadGroups.rewritten {
+            store(loadedHeadGroups.groups.sorted(), forKey: Key.collapsedSidebarGroups)
+        }
+    }
+
+    /// Reads the folded provider groups, keeping only real parent-and-provider keys
+    /// and only up to the cap. `rewritten` means the stored blob was larger, shaped
+    /// wrong, or held keys that are not a parent and a provider: the caller stores
+    /// the kept list in its place.
+    private static func loadCollapsedSidebarGroups(from defaults: UserDefaults) -> (groups: Set<String>, rewritten: Bool) {
+        guard let data = defaults.data(forKey: Key.collapsedSidebarGroups) else {
+            return (groups: Set<String>(), rewritten: false)
+        }
+        guard data.count <= collapsedSidebarGroupBytes,
+              let stored = try? JSONDecoder().decode([String].self, from: data) else {
+            return (groups: Set<String>(), rewritten: true)
+        }
+        var kept: [String] = []
+        var seen = Set<String>()
+        kept.reserveCapacity(min(stored.count, collapsedSidebarGroupLimit))
+        for raw in stored {
+            guard kept.count < collapsedSidebarGroupLimit,
+                  let key = normalizedSidebarGroupKey(raw),
+                  seen.insert(key).inserted else { continue }
+            kept.append(key)
+        }
+        return (groups: Set(kept), rewritten: kept != stored)
+    }
+
+    /// `"<parent uuid>|<provider raw>"`, with the uuid in the form the app writes.
+    /// Anything else — a missing half, an unknown provider — is not a group.
+    private static func normalizedSidebarGroupKey(_ raw: String) -> String? {
+        let parts = raw.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let parent = UUID(uuidString: String(parts[0])),
+              let provider = ProviderKind(rawValue: String(parts[1])) else { return nil }
+        return sidebarGroupKey(parent: parent, provider: provider)
     }
 
     // MARK: - Hydra pairs

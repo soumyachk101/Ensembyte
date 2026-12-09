@@ -118,6 +118,7 @@ struct SidebarView: View {
                     .animation(Chrome.panelSlide, value: model.threads.count)
                     .animation(Chrome.panelSlide, value: model.projects.map(\.isExpanded))
                     .animation(Chrome.panelSlide, value: model.settings.settledCollapsed)
+                    .animation(Chrome.panelSlide, value: model.settings.collapsedSidebarGroups)
                     .padding(.horizontal, Chrome.listInset)
                     .padding(.top, 12)
                     .padding(.bottom, 8)
@@ -350,6 +351,10 @@ struct SidebarView: View {
             ActivityHeader(title: title, isFirst: isFirst)
         case .settledHeader(let count, let isFirst):
             SettledHeader(count: count, isFirst: isFirst)
+        case .headGroup(let parent, let provider, let count, let endsConnector):
+            HeadGroupHeader(parentID: parent, provider: provider, count: count, endsConnector: endsConnector)
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { rowHeights.note(item.id, $0) }
+                .modifier(RidesWithDraggedParent(parentID: parent, drag: drag))
         case .thread(let thread, let projectName, let projectIcon, let peers, let hasHelpers):
             reorderableRow(thread, projectName: projectName, projectIcon: projectIcon, peers: peers, hasHelpers: hasHelpers)
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(Self.listSpace)) }) { frame in
@@ -437,9 +442,10 @@ struct SidebarView: View {
 
     /// The list in the current layout, built only when something that places a row has
     /// changed: where the threads sit (`ThreadPlacement`), the projects, which threads need
-    /// attention (they head the activity layout), the layout flag or the settled fold. A
-    /// title or a head's progress note reaches its row through the model's per-thread cell
-    /// (see `SidebarThreadRow.thread`) without the list being built again.
+    /// attention (they head the activity layout), the layout flag, the settled fold or a
+    /// provider group's fold. A title or a head's progress note reaches its row through
+    /// the model's per-thread cell (see `SidebarThreadRow.thread`) without the list being
+    /// built again.
     private func listItems(placements: [ThreadPlacement], helpers: [UUID: [ChatThread]]) -> [SidebarItem] {
         let activity = model.settings.sidebarActivityView
         let autoHidesIdleHeads = model.settings.hydraAutoHidesIdleHeads
@@ -453,6 +459,7 @@ struct SidebarView: View {
             activityView: activity,
             activityThreadStyle: model.settings.activityThreadStyle,
             settledCollapsed: model.settings.settledCollapsed,
+            collapsedHeadGroups: model.settings.collapsedSidebarGroups,
             autoHidesIdleHeads: autoHidesIdleHeads,
             parentsShowingHeads: parentsShowingHeads
         )
@@ -468,8 +475,9 @@ struct SidebarView: View {
     }
 
     /// The helpers under a thread: one small row each, or a single line naming them while
-    /// they are folded away. In thread mode, Hydra heads get their own full rows
-    /// (like child threads) instead of being packed into a headCards card.
+    /// they are folded away. In thread mode, Hydra heads are full rows under a header per
+    /// provider (see `SidebarHeadGrouping`); folding a provider keeps its header and hides
+    /// its heads. Otherwise heads stay packed into one card.
     private func helperItems(under thread: ChatThread, helpers: [ChatThread]) -> [SidebarItem] {
         // A settled thread is one small line; what it spawned comes back when it reopens.
         guard !thread.isSettled, !helpers.isEmpty else { return [] }
@@ -479,16 +487,31 @@ struct SidebarView: View {
         let plain = helpers.filter { !$0.isHydraHead }
         let heads = Self.orderedHeads(helpers.filter(\.isHydraHead))
 
-        // Thread mode: heads are full rows grouped under the parent, each with its own
-        // animated working indicator and proper visual hierarchy.
+        // Thread mode: one header per provider, then that provider's heads when the group
+        // is open. The connector ends on the last row still shown, so a fold moves the
+        // tick off a head that has gone. Heads are not drag peers (see `peers(of:)`).
         if model.isThreadMode(for: thread.id), !heads.isEmpty {
-            let plainItems = plain.enumerated().map { idx, helper in
-                SidebarItem(id: helper.id.uuidString, kind: .helper(helper, isLast: idx == plain.count - 1 && heads.isEmpty))
+            let parentID = thread.id
+            let collapsedGroups = model.settings.collapsedSidebarGroups
+            let rows = SidebarHeadGrouping.threadModeRows(plain: plain, heads: heads) { provider in
+                collapsedGroups.contains(AppSettings.sidebarGroupKey(parent: parentID, provider: provider))
             }
-            let headItems = heads.enumerated().map { idx, head in
-                SidebarItem(id: head.id.uuidString, kind: .helper(head, isLast: idx == heads.count - 1))
+            let byID = Dictionary(uniqueKeysWithValues: helpers.map { ($0.id, $0) })
+            return rows.compactMap { row in
+                switch row {
+                case .plain(let id, let isLast):
+                    guard let helper = byID[id] else { return nil }
+                    return SidebarItem(id: id.uuidString, kind: .helper(helper, isLast: isLast))
+                case .group(let provider, let count, let endsConnector):
+                    return SidebarItem(
+                        id: SidebarHeadGrouping.itemID(parent: parentID, provider: provider),
+                        kind: .headGroup(parent: parentID, provider: provider, count: count, endsConnector: endsConnector)
+                    )
+                case .head(let id, let isLast):
+                    guard let head = byID[id] else { return nil }
+                    return SidebarItem(id: id.uuidString, kind: .helper(head, isLast: isLast))
+                }
             }
-            return plainItems + headItems
         }
 
         let showsHeads = !heads.isEmpty && !(model.settings.hydraAutoHidesIdleHeads && !hasRunningHead(heads))
@@ -839,7 +862,9 @@ struct SidebarView: View {
     }
 
     /// The threads a row can be reordered among, in their current order: its activity group
-    /// (returned as `group` too, for the move) or its project's top-level threads.
+    /// (returned as `group` too, for the move) or its project's top-level threads. A
+    /// provider group's heads are not peers of that drag: they ride with their parent
+    /// and never reorder into another provider's heads.
     private func peers(of id: UUID) -> (order: [UUID], group: [UUID]?) {
         if model.settings.sidebarActivityView {
             let placements = threadPlacements
@@ -855,7 +880,8 @@ struct SidebarView: View {
     }
 
     /// Each peer's slot: its row, the helper rows or folded line under it, and the list's
-    /// spacing after each. In thread mode each Hydra head takes its own helper row.
+    /// spacing after each. In thread mode each provider group adds its header, and each
+    /// open group's Hydra heads take their own rows. A folded group keeps the header only.
     private func slotHeights(for order: [UUID]) -> [UUID: CGFloat] {
         let grouped = helpersByParent(placements: threadPlacements)
         var heights: [UUID: CGFloat] = [:]
@@ -871,10 +897,15 @@ struct SidebarView: View {
                         height += (rowHeights.values[helper.id.uuidString] ?? ThreadRowMetrics.helperHeight) + 1
                     }
                     let heads = helpers.filter(\.isHydraHead)
-                    // Thread mode: each head is its own row.
+                    // Thread mode: one header per provider, then each open group's heads.
                     if thread?.hydraThreadMode == true, !heads.isEmpty {
-                        for head in heads {
-                            height += (rowHeights.values[head.id.uuidString] ?? ThreadRowMetrics.headRowHeight) + 1
+                        for group in SidebarHeadGrouping.groups(in: heads) {
+                            let headerID = SidebarHeadGrouping.itemID(parent: id, provider: group.provider)
+                            height += (rowHeights.values[headerID] ?? ThreadRowMetrics.headGroupHeight) + 1
+                            guard !model.settings.isSidebarGroupCollapsed(parent: id, provider: group.provider) else { continue }
+                            for head in group.heads {
+                                height += (rowHeights.values[head.id.uuidString] ?? ThreadRowMetrics.headRowHeight) + 1
+                            }
                         }
                     } else {
                         let headCount = model.settings.hydraAutoHidesIdleHeads && !hasRunningHead(heads)
@@ -1063,6 +1094,78 @@ private struct RenameThreadPopover: View {
     }
 }
 
+/// One provider's Hydra heads under a parent, in `SidebarView.orderedHeads` order.
+struct SidebarHeadGroup: Equatable {
+    var provider: ProviderKind
+    var heads: [ChatThread]
+}
+
+/// A row under a parent in thread mode: a plain helper, a provider header, or a head.
+enum SidebarHeadRow: Equatable {
+    case plain(UUID, isLast: Bool)
+    case group(provider: ProviderKind, count: Int, endsConnector: Bool)
+    case head(UUID, isLast: Bool)
+
+    /// The connector stops on this row. Every other row in the run leaves it open.
+    fileprivate func endingConnector() -> SidebarHeadRow {
+        switch self {
+        case .plain(let id, _):
+            return .plain(id, isLast: true)
+        case .group(let provider, let count, _):
+            return .group(provider: provider, count: count, endsConnector: true)
+        case .head(let id, _):
+            return .head(id, isLast: true)
+        }
+    }
+}
+
+/// Groups a parent's Hydra heads by provider for the thread-mode sidebar. Providers
+/// lead in the order their first head has in `orderedHeads` (running first, then
+/// newest). Heads of one provider stay in that order. The connector is one line down
+/// the rows still shown: it ends on the last of them, recomputed after a group folds,
+/// so the tick does not stay on a head that the fold has taken out of the list.
+enum SidebarHeadGrouping {
+    static func groups(in heads: [ChatThread]) -> [SidebarHeadGroup] {
+        var grouped: [SidebarHeadGroup] = []
+        var indexByProvider: [ProviderKind: Int] = [:]
+        for head in SidebarView.orderedHeads(heads) {
+            if let index = indexByProvider[head.provider] {
+                grouped[index].heads.append(head)
+            } else {
+                indexByProvider[head.provider] = grouped.count
+                grouped.append(SidebarHeadGroup(provider: head.provider, heads: [head]))
+            }
+        }
+        return grouped
+    }
+
+    /// Stable list id for a parent thread's provider header.
+    static func itemID(parent: UUID, provider: ProviderKind) -> String {
+        "head-group-\(parent.uuidString)-\(provider.rawValue)"
+    }
+
+    /// Plain helpers, then one header per provider and that provider's heads when
+    /// `isCollapsed` is false. `isLast` / `endsConnector` is set on the last row only.
+    static func threadModeRows(
+        plain: [ChatThread],
+        heads: [ChatThread],
+        isCollapsed: (ProviderKind) -> Bool
+    ) -> [SidebarHeadRow] {
+        var rows: [SidebarHeadRow] = plain.map { .plain($0.id, isLast: false) }
+        for group in groups(in: heads) {
+            rows.append(.group(provider: group.provider, count: group.heads.count, endsConnector: false))
+            if isCollapsed(group.provider) { continue }
+            for head in group.heads {
+                rows.append(.head(head.id, isLast: false))
+            }
+        }
+        if let last = rows.indices.last {
+            rows[last] = rows[last].endingConnector()
+        }
+        return rows
+    }
+}
+
 /// One entry of the sidebar list. Thread entries use the thread's id in both layouts, and a
 /// settled thread's row is an entry of its own: the open row leaves and the settled one
 /// arrives as the list makes room for it; a reopen's ghost glides between the two.
@@ -1075,6 +1178,10 @@ private struct SidebarItem: Identifiable {
         /// The Settled section's header: the title, how many settled threads it holds,
         /// and whether they are folded away. The collapsed flag lives in settings.
         case settledHeader(count: Int, isFirst: Bool)
+        /// A provider's Hydra heads under one parent, in thread mode. The count is how
+        /// many heads the group holds. `endsConnector` is the tick on this header when
+        /// it is the last row still shown. The fold itself lives in settings.
+        case headGroup(parent: UUID, provider: ProviderKind, count: Int, endsConnector: Bool)
         /// A thread, with its project's name in the activity layout, the threads it can be
         /// reordered among, and whether it has helpers to fold away.
         case thread(ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]?, hasHelpers: Bool)
@@ -1314,6 +1421,9 @@ private enum ThreadRowMetrics {
     static let detailedHeight: CGFloat = 48
     /// A helper's row under its parent: one small line, in either layout.
     static let helperHeight: CGFloat = 24
+    /// A provider group's header under a thread: one line, the same height as the
+    /// helper rows it sits among, so the connector's pitch does not change.
+    static let headGroupHeight: CGFloat = helperHeight
     /// A settled thread's row: one small grey line, in either layout.
     static let settledHeight: CGFloat = 24
     /// The step between a project's last open thread and its settled ones.
@@ -2601,6 +2711,71 @@ private struct ActivityHeader: View {
     }
 }
 
+/// A provider's heads under one parent thread: a disclosure chevron, the provider's
+/// name and how many heads it holds. Clicking the row folds that provider's heads away
+/// or brings them back, with the sidebar's motion. The choice persists in settings, so
+/// the group stays as left across relaunch. The dotted line is the parent's connector,
+/// passing through the header and ending where `endsConnector` says.
+private struct HeadGroupHeader: View {
+    @Environment(AppModel.self) private var model
+    let parentID: UUID
+    let provider: ProviderKind
+    let count: Int
+    /// The connector stops on this header: the group is folded and no row follows it.
+    let endsConnector: Bool
+
+    @State private var isHovering = false
+
+    var body: some View {
+        let collapsed = model.settings.isSidebarGroupCollapsed(parent: parentID, provider: provider)
+        let noun = count == 1 ? "head" : "heads"
+        // A group goes out of sight with its parent, the moment that parent's ghost takes off.
+        let isHidden = RowGlideAnimator.shared.isHiding(parentID)
+        Button {
+            withAnimation(Chrome.panelSlide) {
+                model.settings.toggleSidebarGroupCollapsed(parent: parentID, provider: provider)
+            }
+        } label: {
+            HStack(spacing: 0) {
+                HelperConnectorShape(endsHere: endsConnector)
+                    .stroke(HelperConnector.color(hovering: isHovering), style: HelperConnector.style)
+                    .frame(width: ThreadRowMetrics.connectorWidth, height: ThreadRowMetrics.headGroupHeight)
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(.degrees(collapsed ? 0 : 90))
+                        .animation(Chrome.panelSlide, value: collapsed)
+                    ProviderIcon(provider: provider, size: 12)
+                    Text(verbatim: provider.displayName)
+                        .font(.system(size: 12, weight: .semibold))
+                    // Keep the inherited layout animation so the count travels with the title.
+                    Text(verbatim: "\(count)")
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .opacity(0.8)
+                        .fixedSize()
+                        .contentTransition(.identity)
+                    Spacer(minLength: 4)
+                }
+                .foregroundStyle(Chrome.secondaryText)
+                .padding(.trailing, Chrome.rowHorizontalPadding)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(Chrome.hover) { isHovering = hovering }
+        }
+        .help(collapsed ? "Show \(provider.displayName) \(noun)" : "Hide \(provider.displayName) \(noun)")
+        .accessibilityLabel(Text("\(provider.displayName), \(count) \(noun)"))
+        .accessibilityValue(Text(collapsed ? "Collapsed" : "Expanded"))
+        .accessibilityAddTraits(.isButton)
+        .frame(height: ThreadRowMetrics.headGroupHeight)
+        .opacity(isHidden ? 0 : 1)
+    }
+}
+
 /// The Settled section's header: a disclosure chevron, the title and its count. Clicking
 /// it folds the settled threads away or brings them back, with the sidebar's motion. The
 /// choice persists in settings, so the section stays as left across relaunch.
@@ -2756,6 +2931,7 @@ private final class PlacementCache {
     private struct Fingerprint: Equatable {
         let id: UUID
         let projectID: UUID
+        let provider: ProviderKind
         let parentThreadID: UUID?
         let isArchived: Bool
         let isInPanel: Bool
@@ -2775,6 +2951,7 @@ private final class PlacementCache {
         init(_ thread: ChatThread) {
             id = thread.id
             projectID = thread.projectID
+            provider = thread.provider
             parentThreadID = thread.parentThreadID
             isArchived = thread.isArchived
             isInPanel = thread.isInPanel
@@ -2806,13 +2983,14 @@ private final class PlacementCache {
 }
 
 /// The fields that decide where a thread sits in the list and how its group is ordered:
-/// which project or parent it is under, whether it is shown at all, settled, pinned or
-/// folded, and the dates and orders the sorts read. A title, an unread flag or a head's
-/// progress note changes none of them, so those never rebuild the list; the rows read
-/// them through the model's per-thread cells instead.
+/// which project, provider or parent it is under, whether it is shown at all, settled,
+/// pinned or folded, and the dates and orders the sorts read. A title, an unread flag or
+/// a head's progress note changes none of them, so those never rebuild the list; the rows
+/// read them through the model's per-thread cells instead.
 private struct ThreadPlacement: Equatable {
     let id: UUID
     let projectID: UUID
+    let provider: ProviderKind
     let parentThreadID: UUID?
     let isArchived: Bool
     let isInPanel: Bool
@@ -2833,6 +3011,7 @@ private struct ThreadPlacement: Equatable {
     init(_ thread: ChatThread) {
         id = thread.id
         projectID = thread.projectID
+        provider = thread.provider
         parentThreadID = thread.parentThreadID
         isArchived = thread.isArchived
         isInPanel = thread.isInPanel
@@ -2865,6 +3044,10 @@ private final class SidebarItemCache {
         var activityView: Bool
         var activityThreadStyle: ActivityThreadStyle
         var settledCollapsed: Bool
+        /// Provider groups of Hydra heads folded away under a parent
+        /// (`"<parent uuid>|<provider>"`). A group missing here is open, so folding
+        /// one redraws the heads under it.
+        var collapsedHeadGroups: Set<String>
         /// The sidebar's head-card option, and the parents that still draw a card under it.
         var autoHidesIdleHeads: Bool
         var parentsShowingHeads: Set<UUID>
