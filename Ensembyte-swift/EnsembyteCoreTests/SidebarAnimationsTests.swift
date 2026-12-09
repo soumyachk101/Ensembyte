@@ -75,6 +75,37 @@ final class SidebarAnimationsTests: XCTestCase {
         var settled = t2
         settled.isSettled = true
         XCTAssertNotEqual(base, SidebarAnimationTrigger(threads: [t1, settled], projectExpanded: [true], groups: [groupA], settledCollapsed: false, collapsedHeadGroups: []))
+
+        var archived = t1
+        archived.isArchived = true
+        XCTAssertNotEqual(base, SidebarAnimationTrigger(threads: [archived, t2], projectExpanded: [true], groups: [groupA], settledCollapsed: false, collapsedHeadGroups: []))
+
+        var inPanel = t1
+        inPanel.isInPanel = true
+        XCTAssertNotEqual(base, SidebarAnimationTrigger(threads: [inPanel, t2], projectExpanded: [true], groups: [groupA], settledCollapsed: false, collapsedHeadGroups: []))
+
+        var movedProject = t1
+        movedProject.projectID = UUID()
+        XCTAssertNotEqual(base, SidebarAnimationTrigger(threads: [movedProject, t2], projectExpanded: [true], groups: [groupA], settledCollapsed: false, collapsedHeadGroups: []))
+
+        var reordered = t1
+        reordered.sortOrder = 4
+        XCTAssertNotEqual(base, SidebarAnimationTrigger(threads: [reordered, t2], projectExpanded: [true], groups: [groupA], settledCollapsed: false, collapsedHeadGroups: []))
+
+        var activityReordered = t1
+        activityReordered.activityOrder = 2
+        XCTAssertNotEqual(base, SidebarAnimationTrigger(threads: [activityReordered, t2], projectExpanded: [true], groups: [groupA], settledCollapsed: false, collapsedHeadGroups: []))
+
+        var reparented = t2
+        reparented.parentThreadID = t1.id
+        XCTAssertNotEqual(base, SidebarAnimationTrigger(threads: [t1, reparented], projectExpanded: [true], groups: [groupA], settledCollapsed: false, collapsedHeadGroups: []))
+
+        var reforked = t2
+        reforked.forkedFromThreadID = nil
+        XCTAssertNotEqual(base, SidebarAnimationTrigger(threads: [t1, reforked], projectExpanded: [true], groups: [groupA], settledCollapsed: false, collapsedHeadGroups: []))
+
+        XCTAssertNotEqual(base, SidebarAnimationTrigger(threads: [t1, t2], projectExpanded: [true], groups: [groupA], settledCollapsed: false, collapsedHeadGroups: [], sidebarActivityView: true))
+        XCTAssertNotEqual(base, SidebarAnimationTrigger(threads: [t1, t2], projectExpanded: [true], groups: [groupA], settledCollapsed: false, collapsedHeadGroups: [], hydraAutoHidesIdleHeads: true))
     }
 
     @MainActor

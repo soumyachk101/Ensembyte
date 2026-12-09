@@ -130,7 +130,9 @@ struct SidebarView: View {
                             projectExpanded: model.projects.map(\.isExpanded),
                             groups: model.sidebarGroups,
                             settledCollapsed: model.settings.settledCollapsed,
-                            collapsedHeadGroups: model.settings.collapsedSidebarGroups
+                            collapsedHeadGroups: model.settings.collapsedSidebarGroups,
+                            sidebarActivityView: model.settings.sidebarActivityView,
+                            hydraAutoHidesIdleHeads: model.settings.hydraAutoHidesIdleHeads
                         )
                     )
                     .padding(.horizontal, Chrome.listInset)
@@ -348,7 +350,7 @@ struct SidebarView: View {
                 thread: model.thread(threadID) ?? thread,
                 onArchive: {
                     pendingArchiveID = nil
-                    withAnimation(Chrome.panelSlide) { model.archive(threadID) }
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.archive(threadID) }
                 },
                 onDelete: { confirmDeletion(of: threadID, removeWorktree: false) },
                 onDismiss: { pendingArchiveID = nil }
@@ -1170,9 +1172,6 @@ struct SidebarView: View {
 
     // MARK: Reorder
 
-    /// Neighbours sliding out of the grabbed row's way.
-    private static let slide = Animation.spring(response: 0.28, dampingFraction: 0.82)
-
     /// The pointer has moved `translation` since the grab. The grabbed row follows it
     /// exactly and `RowDrag` swaps it past every neighbour whose centre it has crossed.
     private func dragChanged(_ id: UUID, translation: CGFloat) {
@@ -1421,9 +1420,16 @@ enum SidebarMotion {
 struct SidebarAnimationTrigger: Equatable {
     private struct ThreadEntry: Equatable {
         let id: UUID
+        let projectID: UUID
+        let parentThreadID: UUID?
+        let forkedFromThreadID: UUID?
         let groupID: UUID?
+        let isArchived: Bool
+        let isInPanel: Bool
         let isSettled: Bool
         let isPinned: Bool
+        let sortOrder: Double?
+        let activityOrder: Double?
         let foldsHelpers: Bool
         let foldsForks: Bool
         let hydraThreadMode: Bool
@@ -1434,20 +1440,31 @@ struct SidebarAnimationTrigger: Equatable {
     private let groups: [SidebarGroup]
     private let settledCollapsed: Bool
     private let collapsedHeadGroups: Set<String>
+    private let sidebarActivityView: Bool
+    private let hydraAutoHidesIdleHeads: Bool
 
     init(
         threads: [ChatThread],
         projectExpanded: [Bool],
         groups: [SidebarGroup],
         settledCollapsed: Bool,
-        collapsedHeadGroups: Set<String>
+        collapsedHeadGroups: Set<String>,
+        sidebarActivityView: Bool = false,
+        hydraAutoHidesIdleHeads: Bool = false
     ) {
         entries = threads.map {
             ThreadEntry(
                 id: $0.id,
+                projectID: $0.projectID,
+                parentThreadID: $0.parentThreadID,
+                forkedFromThreadID: $0.forkedFromThreadID,
                 groupID: $0.groupID,
+                isArchived: $0.isArchived,
+                isInPanel: $0.isInPanel,
                 isSettled: $0.isSettled,
                 isPinned: $0.isPinned,
+                sortOrder: $0.sortOrder,
+                activityOrder: $0.activityOrder,
                 foldsHelpers: $0.foldsHelpers,
                 foldsForks: $0.foldsForks,
                 hydraThreadMode: $0.hydraThreadMode
@@ -1457,6 +1474,8 @@ struct SidebarAnimationTrigger: Equatable {
         self.groups = groups
         self.settledCollapsed = settledCollapsed
         self.collapsedHeadGroups = collapsedHeadGroups
+        self.sidebarActivityView = sidebarActivityView
+        self.hydraAutoHidesIdleHeads = hydraAutoHidesIdleHeads
     }
 }
 
@@ -3043,15 +3062,17 @@ private struct SidebarThreadRow: View, Equatable {
     // MARK: Archiving
 
     private func archiveWithGenie() {
-        let isSelected = model.selectedThreadID == thread.id
-        // The ghost mirrors the row's label — same text, badge, padding and
-        // translucent fill — so the row hands over to it without a visible change.
-        let fill = Chrome.overlay(isSelected ? 0.12 : 0.06)
-        let shape = RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
-        let badge = ThreadGhostBadge(thread: thread, runtime: model.existingRuntime(for: thread.id))
-        GenieAnimator.shared.launch(frame: windowFrame.frame, colorScheme: colorScheme) {
-            ThreadRowFace(thread: thread, projectName: projectName, projectIcon: projectIcon, isSelected: isSelected, trailingClearance: 52) { badge }
-                .background { shape.fill(fill) }
+        if !reduceMotion {
+            let isSelected = model.selectedThreadID == thread.id
+            // The ghost mirrors the row's label — same text, badge, padding and
+            // translucent fill — so the row hands over to it without a visible change.
+            let fill = Chrome.overlay(isSelected ? 0.12 : 0.06)
+            let shape = RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
+            let badge = ThreadGhostBadge(thread: thread, runtime: model.existingRuntime(for: thread.id))
+            GenieAnimator.shared.launch(frame: windowFrame.frame, colorScheme: colorScheme) {
+                ThreadRowFace(thread: thread, projectName: projectName, projectIcon: projectIcon, isSelected: isSelected, trailingClearance: 52) { badge }
+                    .background { shape.fill(fill) }
+            }
         }
         withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.archive(thread.id) }
     }
@@ -3688,7 +3709,7 @@ private struct SettledHeader: View {
                 if model.settings.confirmBeforeDeleting {
                     isConfirmingDelete = true
                 } else {
-                    withAnimation(Chrome.panelSlide) { model.deleteFinishedThreads() }
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.deleteFinishedThreads() }
                 }
             }
         }
@@ -3701,7 +3722,7 @@ private struct SettledHeader: View {
                     : "The histories of all \(total) threads, across every project, will be removed. Files in your projects stay as they are.")
                 PopoverDivider()
                 PopoverItem(total == 1 ? "Delete thread" : "Delete \(total) threads", symbol: "trash", isDestructive: true) {
-                    withAnimation(Chrome.panelSlide) { model.deleteFinishedThreads() }
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.deleteFinishedThreads() }
                 }
             }
         }
