@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses AppKit NSSound and ToneSynth.
+ * [OUTPUT]: Defines the Chime recipe primitive, sound caching, and default finish chime.
+ * [POS]: Core UI/Sound chime type backing per-event sound recipes.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 
 /// A short struck-tone chime, defined by its numbers and rendered to WAV on first use, so a
@@ -18,27 +24,50 @@ struct Chime {
     var restartsOnReplay = false
 
     func play() {
-        if restartsOnReplay {
-            // A replay from the top, so settling two threads in a row ticks twice.
-            Self.sound(for: self)?.stop()
+        let target = Self.sound(for: self)
+        if let active = Self.activeSound, active !== target {
+            active.stop()
+        } else if restartsOnReplay {
+            // A replay from the top, so settling two threads or rapid previews ticks twice.
+            target?.stop()
         }
-        Self.sound(for: self)?.play()
+        Self.activeSound = target
+        target?.play()
     }
 
+    static let maxCacheEntries = 32
     private static var cache: [Chime: NSSound?] = [:]
+    private static weak var activeSound: NSSound?
 
     private static func sound(for chime: Chime) -> NSSound? {
         if let sound = cache[chime] { return sound }
+        if cache.count >= maxCacheEntries {
+            cache.removeAll(keepingCapacity: true)
+        }
         let sound = NSSound(data: ToneSynth.wave(notes: chime.notes, partials: chime.partials, duration: chime.duration))
         sound?.volume = chime.volume
         cache[chime] = sound
         return sound
     }
+
+    static func preparedSoundForTesting(_ chime: Chime) -> NSSound? {
+        sound(for: chime)
+    }
+
+    static func clearCacheForTesting() {
+        activeSound?.stop()
+        activeSound = nil
+        cache.removeAll()
+    }
+
+    static var cacheCountForTesting: Int {
+        cache.count
+    }
 }
 
 extension Chime: Hashable {
-    // A chime is what it plays: the cache keys off the whole recipe, so two chimes that
-    // differ in any number get distinct sounds.
+    // Cache identity tracks the synthesized audio recipe rather than playback restart mode,
+    // so toggling `restartsOnReplay` reuses the decoded WAV buffer.
     nonisolated static func == (lhs: Chime, rhs: Chime) -> Bool {
         lhs.notes.count == rhs.notes.count
             && zip(lhs.notes, rhs.notes).allSatisfy {
@@ -50,7 +79,6 @@ extension Chime: Hashable {
             }
             && lhs.duration == rhs.duration
             && lhs.volume == rhs.volume
-            && lhs.restartsOnReplay == rhs.restartsOnReplay
     }
 
     nonisolated func hash(into hasher: inout Hasher) {
@@ -66,7 +94,6 @@ extension Chime: Hashable {
         }
         hasher.combine(duration)
         hasher.combine(volume)
-        hasher.combine(restartsOnReplay)
     }
 }
 

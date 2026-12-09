@@ -1617,7 +1617,7 @@ final class AppModel {
             }
         }
         updateDockBadge()
-        if sounds, settings.settleSound { Chime.settle.play() }
+        if sounds { _ = playSoundCue(.settle) }
         // A settled thread stays settled across relaunch: write now, not on the debounce.
         saveLibrary()
     }
@@ -2069,8 +2069,25 @@ final class AppModel {
             && !parentThread.foldsHelpers && !parentThread.isSettled
     }
 
+    @discardableResult
+    func playSoundCue(_ cue: SoundCueKind) -> Bool {
+        guard !CaptureRun.isEnabled,
+              settings.isSoundEnabled(for: cue),
+              voice?.phase.isLive != true else { return false }
+        return SoundCuePlayer.play(cue)
+    }
+
+    /// Notification banners stay silent when the custom sound cue handled audio or when the
+    /// user explicitly disabled that cue, avoiding fallback to the generic macOS system ding.
+    func notificationSound(for cue: SoundCueKind?, chimed: Bool) -> UNNotificationSound? {
+        if chimed { return nil }
+        _ = cue
+        return nil
+    }
+
     func threadNeedsAttention(_ id: UUID) {
-        guard !CaptureRun.isEnabled, let thread = thread(id) else { return }
+        guard !CaptureRun.isEnabled, let thread = thread(id), !thread.isArchived else { return }
+        let chimed = playSoundCue(.approval)
         // Already in view with the app frontmost: the approval or question is on
         // screen, so no banner and no dock bounce. Seen too, so no unread mark is
         // left behind to stick on the dock.
@@ -2078,7 +2095,7 @@ final class AppModel {
             markRead(id)
             return
         }
-        notify(threadID: id, event: .waitingForInput)
+        notify(threadID: id, event: .waitingForInput, sound: notificationSound(for: .approval, chimed: chimed))
         NSApp.requestUserAttention(.informationalRequest)
     }
 
@@ -2087,9 +2104,11 @@ final class AppModel {
     func turnFinished(_ id: UUID, status: TurnStatus, continues: Bool) {
         // The thread itself selected, or its panel helper or Hydra head on screen with
         // the selected parent, while the app is frontmost: in view.
-        let onScreen = thread(id).map(isOnScreen) ?? false
+        let currentThread = thread(id)
+        let onScreen = currentThread.map(isOnScreen) ?? false
         let isVisible = NSApp.isActive && onScreen
-        let isHead = thread(id)?.isHydraHead == true
+        let isHead = currentThread?.isHydraHead == true
+        let isArchived = currentThread?.isArchived == true
         updateThread(id) {
             $0.lastStatus = status
             $0.updatedAt = .now
@@ -2109,19 +2128,37 @@ final class AppModel {
         // A head reports to its lead, which is the chat that chimes and notifies when
         // the whole job is done. A head with another turn coming (its report, after its
         // budget ran out) reports at the end of that one.
-        if isHead, let head = thread(id) {
+        if isHead, let head = currentThread {
             if !continues { hydraHeadTurnFinished(head, status: status) }
             return
         }
-        guard !continues else { return }
-        // A stop the user asked for needs no chime; the agent finishing on its own gets one,
-        // whether or not the thread is in view.
-        let chimed = settings.chimeWhenFinished && status != .interrupted
-        if chimed { Chime.finish.play() }
+        guard !continues, !isArchived else { return }
+        // Map the finished turn to a distinct semantic cue:
+        // interrupted stays quiet; limit failures warn with usageLimit; errors play error;
+        // completed turns with an awaiting proposed plan play approval instead of done.
+        let cue: SoundCueKind?
+        let notificationEvent: ThreadNotification?
+        switch status {
+        case .interrupted, .running:
+            cue = nil
+            notificationEvent = nil
+        case .failed:
+            if existingRuntime(for: id)?.lastTurnHitLimit == true {
+                cue = .usageLimit
+                notificationEvent = .usageLimitReached
+            } else {
+                cue = .error
+                notificationEvent = .failed
+            }
+        case .completed:
+            let awaitsPlan = existingRuntime(for: id)?.hasPendingProposedPlanInLastTurn == true
+            cue = awaitsPlan ? .approval : .completed
+            notificationEvent = awaitsPlan ? .waitingForInput : .completed
+        }
+        let chimed = cue.map { playSoundCue($0) } ?? false
         guard !isVisible, settings.notifyWhenFinished, thread(id) != nil,
-              let event = ThreadNotification(finishedTurn: status) else { return }
-        // The chime has already sounded, so the banner stays quiet rather than doubling it.
-        notify(threadID: id, event: event, sound: chimed ? nil : .default)
+              let notificationEvent else { return }
+        notify(threadID: id, event: notificationEvent, sound: notificationSound(for: cue, chimed: chimed))
     }
 
     func markRead(_ id: UUID) {

@@ -24,6 +24,7 @@
 - ProviderSettings.swift defines the settings interface shared by provider clients.
 - Requests.swift defines tool approvals and interactive questions.
 - Shortcuts.swift defines key chords and application shortcut configuration.
+- SoundCue.swift defines semantic lifecycle sound cue categories (`SoundCueKind`) with user-facing copy and icons.
 - TestReport.swift parses test reports for the thread timeline.
 - ThreadContinuation.swift defines the context carried into a continuation.
 - Timeline.swift defines conversation rows and versioned thread snapshots. Turn records retain provider recovery identity and minimal pending approval summaries.

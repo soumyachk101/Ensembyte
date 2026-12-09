@@ -150,7 +150,7 @@ extension AppModel {
         }
         let unverified = groups.flatMap { $0.work.unverified }
         if !unverified.isEmpty {
-            note(leadID, "Hydra paused the merge.", "Review local changes whose ownership Hydra could not verify before sending them.")
+            note(leadID, "Hydra paused the merge.", "Review local changes whose ownership Hydra could not verify before sending them.", cue: .error)
             return
         }
         groups.removeAll { $0.work.paths.isEmpty }
@@ -168,7 +168,7 @@ extension AppModel {
                 return
             }
             runtime.recordHydraMerge(HydraMergeRecord(at: .now, outcome: .stray, project: nil, label: nil, url: nil, files: stray.count, detail: strayBody(stray)))
-            note(leadID, "Hydra did not merge: the team's files are outside every project.", strayBody(stray))
+            note(leadID, "Hydra did not merge: the team's files are outside every project.", strayBody(stray), cue: .error)
             return
         }
         let several = groups.count > 1
@@ -188,7 +188,7 @@ extension AppModel {
         // The projects' shares went out; only what no project holds stayed behind.
         if !stray.isEmpty {
             runtime.recordHydraMerge(HydraMergeRecord(at: .now, outcome: .stray, project: nil, label: nil, url: nil, files: stray.count, detail: strayBody(stray)))
-            note(leadID, "Hydra left \(stray.count == 1 ? "a file" : "\(stray.count) files") outside every project.", strayBody(stray))
+            note(leadID, "Hydra left \(stray.count == 1 ? "a file" : "\(stray.count) files") outside every project.", strayBody(stray), cue: .error)
         } else if outcomes.allSatisfy({ $0 == .alreadyOnMain }) {
             recordHydraSettlement(leadID: leadID, runtime: runtime)
         }
@@ -256,7 +256,7 @@ extension AppModel {
         }
         // The words carry the project's name with several projects, the step is the dot on the pill's track.
         func advance(_ step: HydraMergeStage) { runtime.hydraMergeStage = stage(step.words); runtime.hydraMergeStep = step }
-        func fail(_ headline: String, _ body: String, label: String? = nil, url: URL? = nil, retryable: Bool = false) -> HydraProjectMerge {
+        func fail(_ headline: String, _ body: String, label: String? = nil, url: URL? = nil, retryable: Bool = false, cue: SoundCueKind = .error) -> HydraProjectMerge {
             let ambiguous = goalPublicationID != nil && remoteLaunch.hasLaunched
             let retryable = retryable && !ambiguous
             let body = ambiguous
@@ -270,7 +270,7 @@ extension AppModel {
             // the first try: the retry a minute from now normally just lands.
             let saysIt = !retryable || runtime.hydraMerges.suffix(2).filter { $0.outcome == .failed && $0.retryable == true }.count >= 2
             runtime.recordHydraMerge(HydraMergeRecord(at: .now, outcome: .failed, project: project.name, label: label, url: url, files: 0, detail: detail, retryable: retryable ? true : nil))
-            if saysIt { note(leadID, title(headline), body) }
+            if saysIt { note(leadID, title(headline), body, cue: cue) }
             return .failed
         }
 
@@ -514,7 +514,7 @@ extension AppModel {
             let commands = evidence.results.map(\.command.name).joined(separator: ", ")
             return fail("Hydra opened \(link.label) for review.",
                         "\(url.absoluteString)\n\n\(commands) passed for `\(candidate.commit)` against `\(candidate.targetCommit)`. Review and merge the request on the forge. The automated merge API cannot require the verified target commit.",
-                        label: link.label, url: url)
+                        label: link.label, url: url, cue: .hydraUpdate)
         } catch GitError.staleRemoteBranch {
             return fail("Hydra paused the merge.", GitError.staleRemoteBranch.localizedDescription)
         } catch is CancellationError {
@@ -1203,8 +1203,12 @@ extension AppModel {
         note(leadID, "Hydra has no files left to merge.", "The checkout has no remaining changes from this job to send. No new merge request was needed.")
     }
 
+    func notifyHydraUpdateForTesting(leadID: UUID, title: String, body: String, cue: SoundCueKind = .hydraUpdate) {
+        note(leadID, title, body, cue: cue)
+    }
+
     /// A note from Hydra in the lead's timeline, and word of it when the chat is out of view.
-    private func note(_ leadID: UUID, _ title: String, _ body: String) {
+    private func note(_ leadID: UUID, _ title: String, _ body: String, cue: SoundCueKind = .hydraUpdate) {
         // The note lands under the id the merging pill has been drawn with, so the timeline
         // keeps one row from the first stage to the outcome; the id is spent here, so a
         // second note in the same run would get one of its own.
@@ -1212,12 +1216,14 @@ extension AppModel {
         let id = runtime?.hydraMergeNoteID
         runtime?.hydraMergeNoteID = nil
         runtime?.appendHydraNote(title + "\n" + body, id: id)
+        let chimed = playSoundCue(cue)
         let onScreen = selectedThreadID == leadID
         guard !(NSApp.isActive && onScreen) else { return }
         updateThread(leadID) { $0.hasUnread = true }
         updateDockBadge()
         if settings.notifyWhenFinished, thread(leadID) != nil {
-            notify(threadID: leadID, event: .hydraUpdate)
+            let event: ThreadNotification = cue == .error ? .failed : .hydraUpdate
+            notify(threadID: leadID, event: event, sound: notificationSound(for: cue, chimed: chimed))
         }
     }
 }

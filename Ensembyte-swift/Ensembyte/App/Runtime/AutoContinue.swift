@@ -515,6 +515,7 @@ final class AutoContinue {
             unmergedFiles: unmergedFiles,
             noticeMessage: "Usage limit reached. Switched automatically to \(fallback.title).",
             notifyLimit: true,
+            playSwitchedSound: true,
             forceSelectDestination: false
         ) else {
             return false
@@ -691,6 +692,7 @@ final class AutoContinue {
         unmergedFiles: Int,
         noticeMessage: String,
         notifyLimit: Bool,
+        playSwitchedSound: Bool = false,
         forceSelectDestination: Bool
     ) async -> UUID? {
         guard let app, let sourceAccountID = baseCheckpoint.accountID else { return nil }
@@ -758,7 +760,12 @@ final class AutoContinue {
         }
         runtime.consumeFollowUpsAfterHandoff()
         notice(threadID, .info, noticeMessage, checkpoint: runtime.continuationCheckpoint ?? committed)
-        if notifyLimit { notifyUsageLimit(threadID) }
+        if playSwitchedSound {
+            let played = app.playSoundCue(.accountSwitched)
+            if notifyLimit { notifyUsageLimit(threadID, emitSound: false, silentBannerIfSoundPlayed: played) }
+        } else if notifyLimit {
+            notifyUsageLimit(threadID)
+        }
         return intent.destinationThreadID
     }
 
@@ -1034,10 +1041,12 @@ final class AutoContinue {
         app?.existingRuntime(for: id)?.rehearse(.notice(notice))
     }
 
-    private func notifyUsageLimit(_ id: UUID) {
-        guard let app, app.settings.notifyWhenFinished, app.thread(id) != nil else { return }
+    private func notifyUsageLimit(_ id: UUID, emitSound: Bool = true, silentBannerIfSoundPlayed: Bool = false) {
+        guard let app, app.thread(id) != nil else { return }
+        let played = emitSound ? app.playSoundCue(.usageLimit) : silentBannerIfSoundPlayed
+        guard app.settings.notifyWhenFinished else { return }
         guard !NSApp.isActive || app.selectedThreadID != id else { return }
-        app.notify(threadID: id, event: .usageLimitReached)
+        app.notify(threadID: id, event: .usageLimitReached, sound: app.notificationSound(for: .usageLimit, chimed: played))
     }
 
     static func format(_ date: Date) -> String { UsageLimitSignal.format(date) }

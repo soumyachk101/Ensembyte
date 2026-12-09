@@ -75,7 +75,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 
     var keywords: [String] {
         switch self {
-        case .general: ["permissions", "worktree", "reasoning", "thinking", "notifications", "token", "tokens", "activity", "usage", "panel", "limits", "credits", "heatmap", "daily", "weekly", "cumulative", "settle", "settled", "finish", "finished", "done", "sound", "chime", "icon", "icons", "emoji", "symbol", "symbols", "project mark", "compact", "concise", "anti-slop", "slop", "verbose", "comments", "replies"]
+        case .general: ["permissions", "worktree", "reasoning", "thinking", "notifications", "token", "tokens", "activity", "usage", "panel", "limits", "credits", "heatmap", "daily", "weekly", "cumulative", "settle", "settled", "finish", "finished", "done", "sound", "sounds", "chime", "error", "approval", "question", "quota", "switch", "hydra", "icon", "icons", "emoji", "symbol", "symbols", "project mark", "compact", "concise", "anti-slop", "slop", "verbose", "comments", "replies"]
         case .appearance: ["appearance", "theme", "transparency", "transparent", "opacity", "glass", "dark", "light", "accent", "tint", "catppuccin", "dracula", "tokyo", "nord", "gruvbox", "solarized", "github", "claude", "codex", "cursor", "matrix", "text", "size", "font", "zoom", "wallpaper", "sidebar", "performance", "gpu"]
         case .models: ["model", "effort", "reasoning", "fast", "slider", "picker"]
         case .voice: ["voice", "speech", "talk", "call", "microphone", "mic", "realtime", "orb", "codex", "style"]
@@ -460,12 +460,33 @@ private struct GeneralSettingsPage: View {
                     SettingsSwitch(label: "Notify when a turn finishes", isOn: $settings.notifyWhenFinished)
                 }
                 ChromeRowDivider()
-                ChromeRow(title: "Chime when a turn finishes", detail: "A soft chime, whether or not the thread is in view") {
-                    SettingsSwitch(label: "Chime when a turn finishes", isOn: $settings.chimeWhenFinished)
+                ChromeRow(
+                    title: "Event sound effects",
+                    detail: settings.chimeWhenFinished
+                        ? "Distinct soft chimes for code completion, errors, approvals, quota limits, account switches, and Hydra updates"
+                        : "All event sound effects are currently muted — turn this on to customize individual chimes"
+                ) {
+                    HStack(spacing: 8) {
+                        if !settings.disabledSoundCues.isEmpty || !settings.chimeWhenFinished || !settings.settleSound {
+                            Button("Restore defaults") {
+                                settings.resetSoundCues()
+                                _ = SoundCuePlayer.play(.completed, bypassCooldown: true)
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                        }
+                        SettingsSwitch(label: "Event sound effects", isOn: $settings.chimeWhenFinished)
+                    }
                 }
-                // Switching it on plays the chime once, so you hear what you are getting.
+                // Switching it on plays the finish chime once, so you hear what you are getting.
                 .onChange(of: settings.chimeWhenFinished) { _, isOn in
-                    if isOn { Chime.finish.play() }
+                    if isOn { _ = SoundCuePlayer.play(.completed, bypassCooldown: true) }
+                }
+                if settings.chimeWhenFinished {
+                    ForEach(SoundCueKind.eventCues) { cue in
+                        ChromeRowDivider()
+                        EventSoundCueRow(cue: cue, settings: settings)
+                    }
                 }
                 ChromeRowDivider()
                 ChromeRow(title: "Show session status in the menu bar", detail: "Shows only session counts and a general status") {
@@ -512,11 +533,23 @@ private struct GeneralSettingsPage: View {
                 }
                 ChromeRowDivider()
                 ChromeRow(title: "Sound when settling", detail: "A small note as the thread settles") {
-                    SettingsSwitch(label: "Sound when settling", isOn: $settings.settleSound)
+                    HStack(spacing: 8) {
+                        Button {
+                            _ = SoundCuePlayer.play(.settle, bypassCooldown: true)
+                        } label: {
+                            Image(systemName: "speaker.wave.2")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .help("Preview settle sound")
+                        .accessibilityLabel(Text("Preview settle sound"))
+                        SettingsSwitch(label: "Sound when settling", isOn: $settings.settleSound)
+                    }
                 }
                 // Switching it on plays the note once, so you hear what you are getting.
                 .onChange(of: settings.settleSound) { _, isOn in
-                    if isOn { Chime.settle.play() }
+                    if isOn { _ = SoundCuePlayer.play(.settle, bypassCooldown: true) }
                 }
                 .disabled(settings.threadFinishAction != .settle)
                 .opacity(settings.threadFinishAction == .settle ? 1 : 0.5)
@@ -1379,6 +1412,39 @@ private struct ProjectMarksRow: View {
         Binding(
             get: { model.project(id)?.icon },
             set: { newIcon in model.updateProject(id) { $0.icon = newIcon } }
+        )
+    }
+}
+
+private struct EventSoundCueRow: View {
+    let cue: SoundCueKind
+    @Bindable var settings: AppSettings
+
+    var body: some View {
+        ChromeRow(title: cue.title, detail: cue.detail) {
+            HStack(spacing: 8) {
+                Button {
+                    _ = SoundCuePlayer.play(cue, bypassCooldown: true)
+                } label: {
+                    Image(systemName: "speaker.wave.2")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+                .help("Preview \(cue.title) sound")
+                .accessibilityLabel(Text("Preview \(cue.title) sound"))
+                SettingsSwitch(label: cue.title, isOn: binding)
+            }
+        }
+    }
+
+    private var binding: Binding<Bool> {
+        Binding(
+            get: { settings.isSoundEnabled(for: cue) },
+            set: { isOn in
+                settings.setSoundEnabled(isOn, for: cue)
+                if isOn { _ = SoundCuePlayer.play(cue, bypassCooldown: true) }
+            }
         )
     }
 }

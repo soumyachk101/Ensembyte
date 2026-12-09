@@ -349,6 +349,19 @@ final class AutoSwitchAccountTests: XCTestCase {
 
         fixture.app.settings.autoSwitchAccountOnLimit = true
         fixture.app.settings.autoContinueAfterLimit = false
+        fixture.app.settings.chimeWhenFinished = true
+        fixture.app.settings.disabledSoundCues = []
+        let prevObserver = SoundCuePlayer.onPlay
+        let prevMuted = SoundCuePlayer.isAudioMuted
+        defer {
+            SoundCuePlayer.onPlay = prevObserver
+            SoundCuePlayer.isAudioMuted = prevMuted
+            SoundCuePlayer.resetCooldownsForTesting()
+        }
+        SoundCuePlayer.isAudioMuted = true
+        SoundCuePlayer.resetCooldownsForTesting()
+        var cues: [SoundCueKind] = []
+        SoundCuePlayer.onPlay = { cues.append($0) }
 
         let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
         let session = try await runtime.codexSessionForVoice()
@@ -364,6 +377,8 @@ final class AutoSwitchAccountTests: XCTestCase {
             return false
         }
         XCTAssertTrue(handedOff)
+        XCTAssertEqual(cues.filter { $0 == .accountSwitched }.count, 1)
+        XCTAssertFalse(cues.contains(.usageLimit), "Successful auto-switch should emit .accountSwitched without double-firing .usageLimit")
 
         guard case .handedOff(let destinationID)? = fixture.app.autoContinue.outcomes[runtime.threadID] else {
             return XCTFail("Expected .handedOff outcome")
