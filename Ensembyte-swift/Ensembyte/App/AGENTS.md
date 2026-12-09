@@ -1,7 +1,7 @@
 # App/
 > L2 | Parent: ../../../AGENTS.md
 
-- AppCommands.swift connects native menu commands to the active workspace and opens Mission Control through its configurable shortcut.
+- AppCommands.swift connects native menu commands (including Pause and Resume paused task controls) to the active workspace and opens Mission Control through its configurable shortcut.
 - AppDelegate.swift routes macOS lifecycle events, wake continuation reconciliation, and notification destinations, and starts isolated Debug fixtures before interactive services.
 - AppModel.swift owns library, search scope, and workspace-scoped project thread restoration, preserves shared worktrees on handoff deletion, releases idle runtimes, reconciles startup journals, routes semantic event sound cues while respecting live voice calls and archived threads, suppresses redundant OS default notification alerts, and delivers fixed-copy thread notifications.
 - AppModel+Hydra.swift prepares head worktrees, resolves handoff-inherited unmerged teams (`handoffAncestors`), records landing intent, authorizes and revalidates Mission Control worktree reveals, and protects recovery-owned copies.

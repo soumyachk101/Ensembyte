@@ -525,6 +525,7 @@ final class ThreadRuntime {
     }
     private var crashInterruptedTurnIDs: Set<UUID> = []
     private(set) var isRecoveringProviderTurn = false
+    private(set) var isResumingPausedTurn = false
     private(set) var providerRecoveryMessage: String?
     @ObservationIgnored private var providerHistoryOperation: Task<Void, Never>?
     /// A session being started ahead of the first message (`warmSession`).
@@ -999,7 +1000,7 @@ final class ThreadRuntime {
 
     var sentPrompts: [String] {
         entries.compactMap { entry in
-            if case .user(let message) = entry.item.content, !message.isFromHydra, !message.isHydraBrief { return message.text }
+            if case .user(let message) = entry.item.content, !message.isFromHydra, !message.isHydraBrief, message.isPausedResume != true { return message.text }
             return nil
         }
     }
@@ -1008,7 +1009,7 @@ final class ThreadRuntime {
         if let turnID = turns.last?.id,
            let turnEntry = entries.last(where: { entry in
                guard entry.turnID == turnID, case .user(let message) = entry.item.content else { return false }
-               return !message.isFromHydra && !message.isHydraBrief
+               return !message.isFromHydra && !message.isHydraBrief && message.isPausedResume != true
            }),
            case .user(let message) = turnEntry.item.content {
             let trimmed = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1016,7 +1017,7 @@ final class ThreadRuntime {
         }
         for entry in entries.reversed() {
             guard case .user(let message) = entry.item.content,
-                  !message.isFromHydra, !message.isHydraBrief else { continue }
+                  !message.isFromHydra, !message.isHydraBrief, message.isPausedResume != true else { continue }
             let trimmed = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
@@ -1026,7 +1027,7 @@ final class ThreadRuntime {
     var autoSwitchEarlierPrompt: String? {
         for entry in entries {
             guard case .user(let message) = entry.item.content,
-                  !message.isFromHydra, !message.isHydraBrief else { continue }
+                  !message.isFromHydra, !message.isHydraBrief, message.isPausedResume != true else { continue }
             let trimmed = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
@@ -1658,7 +1659,8 @@ final class ThreadRuntime {
     private func startTurn(
         text: String, attachments: [Attachment], hydraHeads: [Int]? = nil,
         hydraBrief: Bool = false, hydraTimeoutReport: Bool = false, continuationTurnID: UUID? = nil,
-        explicitGraphFollowUp: Bool = false, queuedFollowUp: FollowUpPrompt? = nil
+        explicitGraphFollowUp: Bool = false, queuedFollowUp: FollowUpPrompt? = nil,
+        providerPromptOverride: String? = nil, isPausedResume: Bool = false
     ) async {
         // A new turn must not race a provider-side archive. This wait occurs before
         // claiming the idle runtime, and the same session is restored before sending.
@@ -1670,7 +1672,7 @@ final class ThreadRuntime {
         }
         guard phase == .idle, !isReverting, !isRecoveringProviderTurn else {
             if finishUnstartedGraphHead(hydraBrief: hydraBrief, hydraTimeoutReport: hydraTimeoutReport, reason: "The head could not start its assigned turn.") { return }
-            if continuationTurnID == nil { enqueueFollowUp(text: text, attachments: attachments) }
+            if continuationTurnID == nil, !isPausedResume { enqueueFollowUp(text: text, attachments: attachments) }
             return
         }
         guard let app, let initialThread = app.thread(threadID), let project = app.project(initialThread.projectID) else {
@@ -1703,19 +1705,19 @@ final class ThreadRuntime {
         }
         guard !initialThread.isArchived else {
             if finishUnstartedGraphHead(hydraBrief: hydraBrief, hydraTimeoutReport: hydraTimeoutReport, reason: "The head was archived before its turn started.") { return }
-            if continuationTurnID == nil { enqueueFollowUp(text: text, attachments: attachments) }
+            if continuationTurnID == nil, !isPausedResume { enqueueFollowUp(text: text, attachments: attachments) }
             return
         }
         if let continuationTurnID {
             guard acceptsContinuation(continuationTurnID) else { return }
         } else if continuationCheckpoint?.state == .waiting {
             guard await app.autoContinue.cancelWait(threadID), phase == .idle, thread == initialThread else {
-                enqueueFollowUp(text: text, attachments: attachments)
+                if !isPausedResume { enqueueFollowUp(text: text, attachments: attachments) }
                 return
             }
         } else if continuationWriteUnconfirmed, let checkpoint = continuationCheckpoint {
             guard await writeContinuation(checkpoint, replacing: checkpoint), phase == .idle, thread == initialThread else {
-                enqueueFollowUp(text: text, attachments: attachments)
+                if !isPausedResume { enqueueFollowUp(text: text, attachments: attachments) }
                 return
             }
         }
@@ -1737,7 +1739,7 @@ final class ThreadRuntime {
             setProviderInterruption(snapshot, for: previous.id)
         }
         if let continuationTurnID { turn.id = continuationTurnID }
-        let userItem = TimelineItem(turnID: turn.id, content: .user(UserMessage(text: text, attachments: attachments, hydraHeads: hydraHeads, hydraBrief: hydraBrief ? true : nil)))
+        let userItem = TimelineItem(turnID: turn.id, content: .user(UserMessage(text: text, attachments: attachments, hydraHeads: hydraHeads, hydraBrief: hydraBrief ? true : nil, isPausedResume: isPausedResume ? true : nil)))
         turn.userItemID = userItem.id
         turns.append(turn)
         saveRevision += 1
@@ -1819,7 +1821,9 @@ final class ThreadRuntime {
         // The chat is named as its first message goes in, not when the session finally
         // takes it: a cold session can take seconds, and a first send that fails must
         // not leave the chat nameless for good.
-        generateTitle(from: text, attachments: attachments)
+        if !isPausedResume {
+            generateTitle(from: text, attachments: attachments)
+        }
 
         await ensureModel(initialThread)
 
@@ -1872,7 +1876,7 @@ final class ThreadRuntime {
             let command = SlashCommand.name(in: text).flatMap { name in
                 app.providers.commands[ProviderRegistry.commandKey(thread.provider, directory: directory)]?.first { $0.name == name }
             }
-            var prompt = text
+            var prompt = providerPromptOverride ?? text
             let files = attachments.filter { !$0.isImage }
             if !files.isEmpty {
                 prompt += "\n\nAttached files:\n" + files.map { "- \($0.path)" }.joined(separator: "\n")
@@ -1895,8 +1899,8 @@ final class ThreadRuntime {
                 }
                 // Selecting Hydra is a request to delegate. Carry that request at the
                 // user-input boundary as well as keeping the routing policy in the session.
-                // Automatic reports retain their round limit and review-only instructions.
-                if hydraHeads == nil {
+                // Automatic reports and paused-turn resumptions stay focused on direct execution.
+                if hydraHeads == nil, !isPausedResume {
                     let lower = text.lowercased()
                     let explicitSpawn = (lower.contains("hydra") && (lower.contains("spawn") || lower.contains("delegate") || lower.contains("head")))
                         || lower.contains("spawn heads")
@@ -1970,7 +1974,7 @@ final class ThreadRuntime {
                 guard saved else {
                     if let queuedFollowUp {
                         followUps.insert(queuedFollowUp, at: 0)
-                    } else if explicitGraphFollowUp {
+                    } else if explicitGraphFollowUp, !isPausedResume {
                         if draft.isEmpty {
                             draft = ComposerDraft(text: text, attachments: attachments)
                         } else {
@@ -1986,6 +1990,8 @@ final class ThreadRuntime {
                     return
                 }
             }
+            updateTurn(turn.id) { $0.dispatchedToProvider = true }
+            saveRevision += 1
             phase = .running
             try await session.send(TurnInput(
                 text: prompt,
@@ -2694,6 +2700,233 @@ final class ThreadRuntime {
             self.releaseSession(stop: true)
             await self.finishTurn(status: .interrupted)
         }
+    }
+
+    var canResumePausedTurn: Bool {
+        guard phase == .idle,
+              !isResumingPausedTurn,
+              !hasWorkingHeads,
+              !hasHandoffDraft,
+              messageEdit == nil,
+              !isReverting,
+              !isRecoveringProviderTurn,
+              !isContinuingStoppedThread,
+              !isLoadingHistory,
+              !historyWriteBlocked,
+              !lastTurnHitLimit,
+              continuationCheckpoint?.state != .waiting,
+              continuationCheckpoint?.approvedHandoff == nil,
+              let thread = app?.thread(threadID),
+              !thread.isArchived,
+              thread.hydra?.graphTaskID == nil,
+              let lastTurn = turns.last,
+              lastTurn.status == .interrupted else {
+            return false
+        }
+        return hasResumablePausedTurnContent(for: lastTurn)
+    }
+
+    func resumePausedTurn() {
+        guard !isDictating,
+              canResumePausedTurn,
+              let app,
+              let thread = app.thread(threadID),
+              let lastTurn = turns.last,
+              let snapshot = pausedTurnResumeSnapshot(for: lastTurn) else { return }
+        let secrets = app.providers.accounts.accounts(for: thread.provider).compactMap(\.home)
+            + (thread.providerSessionID.map { [$0] } ?? [])
+        guard let plan = PausedTurnResumeBuilder.build(from: snapshot, excluding: secrets) else { return }
+        if !plan.isSyntheticResume {
+            let trimmed = plan.providerPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if handleLocalCommand(trimmed) { return }
+            if dispatchSentHead(text: trimmed, attachments: plan.attachments) { return }
+        }
+        isResumingPausedTurn = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isResumingPausedTurn = false }
+            await self.startTurn(
+                text: plan.displayText,
+                attachments: plan.attachments,
+                explicitGraphFollowUp: true,
+                providerPromptOverride: plan.isSyntheticResume ? plan.providerPrompt : nil,
+                isPausedResume: plan.isSyntheticResume
+            )
+        }
+    }
+
+    private func trailingInterruptedChain() -> [TurnRecord] {
+        var chain: [TurnRecord] = []
+        for turn in turns.reversed() {
+            guard turn.status == .interrupted else { break }
+            chain.append(turn)
+        }
+        chain.reverse()
+        return chain
+    }
+
+    private func tailEntries(for chain: [TurnRecord]) -> [TimelineEntry] {
+        guard let firstTurn = chain.first else { return [] }
+        let chainIDs = Set(chain.map(\.id))
+        let cutoff = firstTurn.startedAt
+        var reversedMatches: [TimelineEntry] = []
+        for entry in entries.reversed() {
+            if let turnID = entry.turnID {
+                if chainIDs.contains(turnID) {
+                    reversedMatches.append(entry)
+                } else {
+                    break
+                }
+            } else if entry.item.date < cutoff {
+                break
+            }
+        }
+        reversedMatches.reverse()
+        return reversedMatches
+    }
+
+    private func hasResumablePausedTurnContent(for _: TurnRecord) -> Bool {
+        let chain = trailingInterruptedChain()
+        guard !chain.isEmpty else { return false }
+        if chain.count > 1 || holdsFollowUpsForRecovery { return true }
+        let chainIDs = Set(chain.map(\.id))
+        let cutoff = chain[0].startedAt
+        for entry in entries.reversed() {
+            if let turnID = entry.turnID {
+                guard chainIDs.contains(turnID) else { break }
+                switch entry.item.content {
+                case .user(let message):
+                    if !message.isFromHydra, !message.isHydraBrief, message.isPausedResume != true,
+                       !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !message.attachments.isEmpty {
+                        return true
+                    }
+                case .assistant(let message):
+                    if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+                case .tool, .todos, .plan, .artifact:
+                    return true
+                case .reasoning, .notice, .turnEnd:
+                    break
+                }
+            } else if entry.item.date < cutoff {
+                break
+            }
+        }
+        for entry in entries.reversed() {
+            if case .user(let message) = entry.item.content,
+               !message.isFromHydra, !message.isHydraBrief, message.isPausedResume != true,
+               !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !message.attachments.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func pausedTurnResumeSnapshot(for latestTurn: TurnRecord) -> PausedTurnResumeSnapshot? {
+        let chain = trailingInterruptedChain()
+        guard !chain.isEmpty else { return nil }
+        let chainEntries = tailEntries(for: chain)
+
+        var originalPrompt = ""
+        var originalAttachments: [Attachment] = []
+        for entry in chainEntries.reversed() {
+            guard case .user(let message) = entry.item.content,
+                  !message.isFromHydra, !message.isHydraBrief, message.isPausedResume != true else { continue }
+            originalPrompt = message.text
+            originalAttachments = message.attachments
+            break
+        }
+        if originalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, originalAttachments.isEmpty {
+            for entry in entries.reversed() {
+                guard case .user(let message) = entry.item.content,
+                      !message.isFromHydra, !message.isHydraBrief, message.isPausedResume != true else { continue }
+                originalPrompt = message.text
+                originalAttachments = message.attachments
+                break
+            }
+        }
+
+        let projectRoot = thread.flatMap { current in
+            app?.project(current.projectID).map { current.worktreePath ?? $0.path }
+        }
+
+        var completedTools: [String] = []
+        var latestTurnTools: [(status: ToolCall.Status, title: String)] = []
+        var partialAssistantTail: String?
+        var completedTodos: [String] = []
+        var pendingTodos: [String] = []
+        var touchedSet = Set<String>()
+        var touchedPaths: [String] = []
+        var hasProviderWork = false
+
+        func recordPath(_ rawPath: String) {
+            let resolved = projectRoot.flatMap { TouchedPaths.relative(rawPath, root: $0) } ?? rawPath
+            guard !resolved.isEmpty, touchedSet.insert(resolved).inserted else { return }
+            touchedPaths.append(resolved)
+        }
+
+        for turn in chain {
+            let paths = turn.touchedPaths ?? []
+            for path in paths { recordPath(path) }
+            if !paths.isEmpty { hasProviderWork = true }
+        }
+
+        for entry in chainEntries {
+            switch entry.item.content {
+            case .assistant(let message):
+                let trimmed = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    partialAssistantTail = trimmed
+                    hasProviderWork = true
+                }
+            case .tool(let call):
+                hasProviderWork = true
+                let label = call.detail.map { "\($0.isEmpty ? call.title : "\(call.title) (\($0))")" } ?? call.title
+                if call.status == .completed {
+                    completedTools.append(label)
+                }
+                if entry.turnID == latestTurn.id {
+                    latestTurnTools.append((call.status, label))
+                }
+                for edit in call.edits { recordPath(edit.path) }
+            case .todos(let list):
+                hasProviderWork = true
+                completedTodos = list.items.filter { $0.status == .done }.map(\.text)
+                pendingTodos = list.items.filter { $0.status != .done }.map(\.text)
+            case .plan, .artifact:
+                hasProviderWork = true
+            case .user, .reasoning, .notice, .turnEnd:
+                break
+            }
+        }
+
+        var interruptedTools: [String] = []
+        let lastCompletedIndex = latestTurnTools.lastIndex(where: { $0.status == .completed })
+        for (offset, tool) in latestTurnTools.enumerated() {
+            if tool.status == .running || (tool.status == .failed && (lastCompletedIndex.map { offset > $0 } ?? true)) {
+                interruptedTools.append(tool.title)
+            }
+        }
+
+        let hasPriorCompletedTurn = turns.contains { $0.status == .completed }
+        let hasSession = thread?.providerSessionID != nil
+        let wasDispatched = chain.contains { $0.dispatchedToProvider == true || $0.providerTurnID != nil }
+        let crashInterrupted = holdsFollowUpsForRecovery
+        let interruptedBeforeStart = !hasProviderWork && !crashInterrupted && chain.count == 1 && !wasDispatched
+        let hasProgress = hasProviderWork || chain.count > 1 || wasDispatched || crashInterrupted || (hasPriorCompletedTurn && !interruptedBeforeStart)
+
+        return PausedTurnResumeSnapshot(
+            originalPrompt: originalPrompt,
+            originalAttachments: originalAttachments,
+            hasProviderSession: hasSession,
+            hasPriorProgress: hasProgress,
+            interruptedBeforeStart: interruptedBeforeStart,
+            partialAssistantTail: partialAssistantTail,
+            completedTools: completedTools,
+            interruptedTools: interruptedTools,
+            touchedPaths: touchedPaths,
+            completedTodos: completedTodos,
+            pendingTodos: pendingTodos
+        )
     }
 
     func resolve(_ request: ApprovalRequest, option: ApprovalRequest.Option) {
@@ -3407,14 +3640,13 @@ final class ThreadRuntime {
                 if let thread, let directory = providerWorkspace(for: thread) {
                     checkpointProviderTurn(currentTurnID, directory: directory)
                 }
-                if let providerTurnID {
-                    updateTurn(currentTurnID) {
-                        if $0.providerTurnID == nil { $0.providerTurnID = providerTurnID }
-                    }
-                    if let unsentSessionID {
-                        self.unsentSessionID = nil
-                        app?.updateThread(threadID) { $0.providerSessionID = unsentSessionID }
-                    }
+                updateTurn(currentTurnID) {
+                    $0.dispatchedToProvider = true
+                    if let providerTurnID, $0.providerTurnID == nil { $0.providerTurnID = providerTurnID }
+                }
+                if providerTurnID != nil, let unsentSessionID {
+                    self.unsentSessionID = nil
+                    app?.updateThread(threadID) { $0.providerSessionID = unsentSessionID }
                 }
             }
             saveNow()
@@ -5966,9 +6198,68 @@ extension ThreadRuntime {
         scheduleSave()
     }
 
+    func markLastTurnDispatchedForTesting() {
+        guard let turnID = turns.last?.id else { return }
+        updateTurn(turnID) { $0.dispatchedToProvider = true }
+    }
+
+    func simulateLostResumeRaceForTesting() async {
+        // Flip phase to running before invoking startTurn with `isPausedResume: true`, verifying
+        // synthetic resume markers never get pushed onto `followUps` when a race steals idle state.
+        let savedPhase = phase
+        phase = .running
+        defer { phase = savedPhase }
+        await startTurn(
+            text: PausedTurnResumeBuilder.syntheticDisplayTitle,
+            attachments: [],
+            explicitGraphFollowUp: true,
+            providerPromptOverride: "Continue task",
+            isPausedResume: true
+        )
+    }
+
+    func seedCompletedEntriesForTesting(count: Int) {
+        guard count > 0 else { return }
+        var turn = TurnRecord(index: (turns.map(\.index).max() ?? -1) + 1)
+        turn.status = .completed
+        turn.completedAt = .now
+        turns.append(turn)
+        for index in 0..<count {
+            let item = TimelineItem(
+                id: "seed-\(index)",
+                turnID: turn.id,
+                content: .assistant(AssistantMessage(text: "Seeded entry \(index)"))
+            )
+            let entry = TimelineEntry(item)
+            entries.append(entry)
+            entryIndex[item.id] = entry
+        }
+    }
+
     /// Attaches a synthetic session for test rehearsal through the live event pipeline.
-    func rehearseSession(_ provider: any ProviderSession) {
+    func rehearseSession(_ provider: any ProviderSession, identity: String? = nil) {
         session = provider
+        sessionIdentity = identity ?? thread?.providerSessionID
+        if let app, let thread = app.thread(threadID), let project = app.project(thread.projectID) {
+            let directory = thread.worktreePath ?? project.path
+            let account = try? app.providers.accounts.accountForSession(
+                thread.provider, boundAccountID: thread.providerAccountID, resuming: thread.providerSessionID != nil
+            )
+            let hydra = Self.keepsHydraPolicyInSystemPrompt(thread.provider) ? app.hydraLaunch(for: thread) : nil
+            let copilotLaunchMode: RuntimeMode? = thread.provider == .copilot && thread.runtimeMode == .auto ? .auto : nil
+            sessionSignature = SessionSignature(
+                provider: thread.provider,
+                directory: directory,
+                launchRuntimeMode: thread.provider == .cursor || thread.provider == .grok || thread.provider == .devin || thread.provider == .antigravity || thread.provider == .omp ? thread.runtimeMode : copilotLaunchMode,
+                launchEffort: thread.provider == .claude || thread.provider == .antigravity ? thread.effort : nil,
+                launchFast: thread.provider == .claude ? thread.fastMode : nil,
+                launchModel: thread.provider == .antigravity ? thread.model : nil,
+                launchInteraction: thread.provider == .antigravity || thread.provider == .omp ? thread.interactionMode : nil,
+                hydra: hydra,
+                antiSlopEnabled: app.settings.antiSlopEnabled,
+                accountID: account?.id
+            )
+        }
         observe(provider)
     }
 

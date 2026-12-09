@@ -106,9 +106,11 @@ struct AppCommands: Commands {
         }
 
         CommandMenu("Thread") {
-            Button("Stop") { runtime?.interrupt() }
+            Button("Pause") { runtime?.interrupt() }
                 .keyboardShortcut(shortcuts.keyboardShortcut(for: .stopTurn))
                 .disabled(!(runtime?.isRunning ?? false))
+            Button("Resume paused task") { runtime?.resumePausedTurn() }
+                .disabled(!(runtime?.canResumePausedTurn ?? false))
             // Off while the thread is waiting on an approval: the approve button ships with
             // the same ⌘Return, and a menu command always wins over a button's shortcut, so
             // the queue would swallow the chord the card is asking for. On with nothing to

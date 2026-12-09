@@ -168,8 +168,9 @@ struct UserMessageRow: View {
                     .foregroundStyle(.secondary)
                     .padding(.trailing, UserBubble.tail)
                 }
+                let allowsRewind = canRevert && message.isPausedResume != true
                 HStack(spacing: 2) {
-                    if canRevert, let turnID = entry.turnID {
+                    if allowsRewind, let turnID = entry.turnID {
                         Button {
                             // The pencil toggles: a second tap while open closes the editor.
                             runtime.messageEdit = isEditing ? nil : PromptEdit(id: turnID, text: message.text, attachments: message.attachments)
@@ -213,7 +214,7 @@ struct UserMessageRow: View {
             .rightClickPopover { [message, canRevert, confirming = $menuRequests.confirmRevert] in
                 Self.messageActions(
                     text: message.text,
-                    canRevert: canRevert,
+                    canRevert: canRevert && message.isPausedResume != true,
                     confirmRevert: confirming
                 )
             }
@@ -2764,7 +2765,7 @@ struct TurnEndRow: View {
         let duration = RelativeTime.duration(summary.duration)
         return switch summary.status {
         case .completed, .running: "Worked for \(duration)"
-        case .interrupted: "Stopped after \(duration)"
+        case .interrupted: "Paused after \(duration)"
         case .failed: "Failed after \(duration)"
         }
     }

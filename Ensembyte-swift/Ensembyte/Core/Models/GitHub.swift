@@ -181,6 +181,20 @@ enum GitHubError: LocalizedError, Equatable {
         }
     }
 
+    private static let redactionRules: [(regex: NSRegularExpression, template: String)] = {
+        let patterns: [(String, String)] = [
+            (#"(?i)\b((?:proxy[-_ ]?)?authorization)["']?\s*[:=][^\r\n]*"#, "$1: [redacted]"),
+            (#"(?i)\b(Bearer|Basic)\s+[^\s,;"']+"#, "$1 [redacted]"),
+            (#"(://)[^/\s<>"']+@"#, "$1"),
+            (#"(?i)\b((?:access[_-]?token|oauth[_-]?token|github[_-]?token|gh[_-]?token|token|password)=)[^&\s<>"']+"#, "$1[redacted]"),
+            (#"\b(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#, "[redacted]"),
+        ]
+        return patterns.compactMap { pattern, replacement in
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            return (regex, replacement)
+        }
+    }()
+
     static func redact(_ message: String, secrets: [String] = []) -> String {
         var redacted = message
         for secret in secrets where !secret.isEmpty {
@@ -189,16 +203,9 @@ enum GitHubError: LocalizedError, Equatable {
                 redacted = redacted.replacingOccurrences(of: encoded, with: "[redacted]", options: .caseInsensitive)
             }
         }
-        let patterns: [(String, String)] = [
-            (#"(?i)\b((?:proxy[-_ ]?)?authorization)["']?\s*[:=][^\r\n]*"#, "$1: [redacted]"),
-            (#"(?i)\b(Bearer|Basic)\s+[^\s,;"']+"#, "$1 [redacted]"),
-            (#"(://)[^/\s<>"']+@"#, "$1"),
-            (#"(?i)\b((?:access[_-]?token|oauth[_-]?token|github[_-]?token|gh[_-]?token|token|password)=)[^&\s<>"']+"#, "$1[redacted]"),
-            (#"\b(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#, "[redacted]"),
-        ]
-        for (pattern, replacement) in patterns {
-            redacted = redacted.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+        return Self.redactionRules.reduce(redacted) { result, rule in
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            return rule.regex.stringByReplacingMatches(in: result, range: range, withTemplate: rule.template)
         }
-        return redacted
     }
 }

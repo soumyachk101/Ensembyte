@@ -71,6 +71,9 @@ struct UserMessage: Codable, Hashable, Sendable {
     /// Set when the message is the lead's brief to a head, shown as a pill rather
     /// than a plain bubble. Optional, so threads stored before it still decode.
     var hydraBrief: Bool?
+    /// Set when the message was emitted by clicking Play on a paused turn, so retries
+    /// and auto-switch lookups skip this marker to preserve the user's true original task.
+    var isPausedResume: Bool? = nil
 
     var isFromHydra: Bool { hydraHeads != nil }
     var isHydraBrief: Bool { hydraBrief == true }
@@ -398,6 +401,9 @@ struct TurnRecord: Codable, Identifiable, Hashable, Sendable {
     /// This turn's work has landed on the branch: the auto-merge took it, and the next one
     /// starts from what came after it.
     var hydraMerged = false
+    /// Marked once `session.send` begins dispatching this turn to the provider so interrupted
+    /// zero-delta turns do not masquerade as pre-start cancels.
+    var dispatchedToProvider: Bool? = nil
 }
 
 extension TurnRecord {
@@ -420,6 +426,7 @@ extension TurnRecord {
         touchedPaths = container.value(.touchedPaths, default: nil)
         tokenSpends = container.value(.tokenSpends, default: nil)
         hydraMerged = container.value(.hydraMerged, default: false)
+        dispatchedToProvider = container.value(.dispatchedToProvider, default: nil)
     }
 }
 

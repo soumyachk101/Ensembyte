@@ -902,8 +902,8 @@ private struct SendButton: View {
     }
 }
 
-/// The send/run state reader: watches `isRunning` and heads state, so starting and
-/// stopping a turn repaint the button without ever looking at the draft text.
+/// The send/run state reader: watches `isRunning`, heads state, and paused resume availability,
+/// so starting, pausing, and resuming a turn repaint the button without ever looking at draft text.
 private struct SendRunState: View {
     let runtime: ThreadRuntime
     let goesToHead: Bool
@@ -913,18 +913,22 @@ private struct SendRunState: View {
     var body: some View {
         let isRunning = runtime.isRunning
         let headsWorking = isRunning && runtime.hasWorkingHeads
+        let isActivatingResume = !isRunning && runtime.isResumingPausedTurn
+        let canResume = !isRunning && !isActivatingResume && runtime.canResumePausedTurn
         // The queue tail of the idle help depends on heads working, which this reader
         // already watches; the empty state comes from the child below alone.
-        SendDraftState(runtime: runtime, isRunning: isRunning, headsWorking: headsWorking, goesToHead: goesToHead, queueGoesToHead: queueGoesToHead, send: send)
+        SendDraftState(runtime: runtime, isRunning: isRunning, headsWorking: headsWorking, isActivatingResume: isActivatingResume, canResume: canResume, goesToHead: goesToHead, queueGoesToHead: queueGoesToHead, send: send)
     }
 }
 
-/// The draft-empty reader: watches `draft.isEmpty` alone, so a keystroke toggles the
-/// button without re-running the heads state or the help text above it.
+/// The draft-empty reader: watches `draft.isEmpty` alone, so a keystroke toggles between
+/// Resume/Send without re-running the heads state or the help text above it.
 private struct SendDraftState: View {
     let runtime: ThreadRuntime
     let isRunning: Bool
     let headsWorking: Bool
+    let isActivatingResume: Bool
+    let canResume: Bool
     let goesToHead: Bool
     let queueGoesToHead: Bool
     let send: () -> Void
@@ -934,18 +938,31 @@ private struct SendDraftState: View {
 
     var body: some View {
         let draftEmpty = runtime.draft.isEmpty
-        let isEnabled = isRunning || !draftEmpty
+        let canResumeNow = !isRunning && canResume && draftEmpty
+        let isShowingActivatingPlay = !isRunning && isActivatingResume && draftEmpty
+        let isEnabled = isRunning || !draftEmpty || canResumeNow
         Button {
-            if isRunning { runtime.interrupt() } else { send() }
+            if isRunning {
+                runtime.interrupt()
+            } else if canResumeNow {
+                runtime.resumePausedTurn()
+            } else {
+                send()
+            }
         } label: {
-            Image(systemName: isRunning ? "stop.fill" : "arrow.up")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(isEnabled ? Color.white : Chrome.secondaryText)
+            Image(systemName: isRunning ? "pause.fill" : (canResumeNow || isShowingActivatingPlay ? "play.fill" : "arrow.up"))
+                .font(.system(size: isRunning || canResumeNow || isShowingActivatingPlay ? 12 : 13, weight: .semibold))
+                .offset(x: canResumeNow || isShowingActivatingPlay ? 0.75 : 0)
+                .foregroundStyle(isEnabled || isShowingActivatingPlay ? Color.white : Chrome.secondaryText)
                 .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 .frame(width: 28, height: 28)
                 .background(
                     Circle()
-                        .fill(isEnabled ? (isRunning ? AnyShapeStyle(Color.red.opacity(0.85)) : AnyShapeStyle(.tint)) : AnyShapeStyle(.quaternary))
+                        .fill(
+                            isEnabled || isShowingActivatingPlay
+                                ? (isRunning ? AnyShapeStyle(Color.orange.opacity(0.9)) : AnyShapeStyle(.tint))
+                                : AnyShapeStyle(.quaternary)
+                        )
                 )
                 .overlay {
                     Circle()
@@ -956,16 +973,16 @@ private struct SendDraftState: View {
                 .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.72), value: isHovering)
         }
         .buttonStyle(.plain)
-        .disabled(!isEnabled || runtime.isReverting)
+        .disabled(!isEnabled || isShowingActivatingPlay || runtime.isReverting)
         .padding(.leading, 4)
         .onHover { isHovering = $0 }
-        .help(helpText(isRunning: isRunning, headsWorking: headsWorking))
-        .accessibilityLabel(Text(isRunning ? "Stop" : (goesToHead ? "Send to a head" : "Send")))
+        .help(helpText(isRunning: isRunning, headsWorking: headsWorking, canResumeNow: canResumeNow))
+        .accessibilityLabel(Text(isRunning ? "Pause" : (canResumeNow || isShowingActivatingPlay ? "Resume" : (goesToHead ? "Send to a head" : "Send"))))
     }
 
     /// The chords come from the one cached lookup above, so the help never promises
     /// a key the store no longer answers to within a launch.
-    private func helpText(isRunning: Bool, headsWorking: Bool) -> String {
+    private func helpText(isRunning: Bool, headsWorking: Bool, canResumeNow: Bool) -> String {
         let queues = SendShortcutText.queue
         if isRunning {
             // Return does not steer while heads work, it queues: the help says where the
@@ -975,9 +992,12 @@ private struct SendDraftState: View {
                     ? "Heads are at work: your message goes to a head"
                     : "Heads are at work: your message waits for the lead"
             }
-            var parts = ["Stop\(SendShortcutText.stop)", "Return steers"]
+            var parts = ["Pause\(SendShortcutText.stop)", "Return steers"]
             if let queues { parts.append("\(queues) queues") }
             return parts.joined(separator: " · ")
+        }
+        if canResumeNow {
+            return "Resume from where it paused · type a message to send instead"
         }
         var parts = [goesToHead ? "Send to a head (Return) · the lead reports back" : "Send (Return)"]
         if let queues { parts.append(headsWorking ? "\(queues) queues until the heads report" : "\(queues) queues while running") }
