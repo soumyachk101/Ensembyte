@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses the app library state, selected workspace, runtime registry, recovery actions, and active Debug fixture.
  * [OUTPUT]: Presents the workspace, recovery status, and global feedback. Prebuilds hidden chat hosts only for existing runtimes and reports host lifecycle events to the displayed Debug fixture.
- * [POS]: Keeps library recovery and orphaned Hydra checkpoints accessible above the workspace.
+ * [POS]: Keeps library recovery and the floating/inset Liquid Glass orphaned Hydra checkpoint banner accessible over the workspace.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -353,7 +353,7 @@ struct RootView: View {
     /// The voice stage's arrival, 0 hidden to 1 covering the chat, and whether it is drawn.
     @State private var voiceReveal: CGFloat = 0
     @State private var voiceStageShown = false
-    @State private var isShowingOrphanHydraRecovery = false
+    @State private var isOrphanHydraBannerCollapsed = false
 
     var body: some View {
         @Bindable var model = model
@@ -363,6 +363,15 @@ struct RootView: View {
         // and out of reach, so going back finds the thread, its scroll and the sidebar as
         // they were.
         let settingsShown = SettingsNavigation.shared.isPresented
+        let hasOrphanHydraRecovery = HydraRecoveryBannerSummary.isBannerVisible(
+            libraryBlocked: model.libraryRecovery != nil || model.libraryStartupError != nil,
+            recoveries: model.orphanHydraRecoveries.map(HydraRecoveryBannerSummary.Entry.init),
+            inventoryFailure: model.hydraInventoryFailure
+        )
+        let detailTopClearance = HydraRecoveryMotion.detailTopClearance(
+            isExpandedVisible: hasOrphanHydraRecovery && !isOrphanHydraBannerCollapsed && !settingsShown,
+            hasSelectedThread: model.selectedThreadID != nil
+        )
         // With the sidebar floating, the collapsed column hands its list to a panel over
         // the chat rather than the toolbar popover; only-floating drops the column altogether.
         let onlyFloats = model.settings.sidebarFloats && model.settings.sidebarOnlyFloats
@@ -403,7 +412,7 @@ struct RootView: View {
             .frame(width: settingsShown ? settingsSidebarWidth : nil, alignment: .leading)
 
             ZStack {
-                DetailView()
+                DetailView(topClearance: detailTopClearance)
                     .frame(minWidth: 0, maxWidth: .infinity)
                     // The stage has no fill of its own on the glass: what it covers fades out
                     // and only the window shows through.
@@ -420,6 +429,16 @@ struct RootView: View {
                     // sidebar or off the window's edge until they landed.
                     .clipped()
                     .onGeometryChange(for: CGSize.self, of: { $0.size }) { detailSize = $0 }
+                    .overlay(alignment: .top) {
+                        if model.libraryRecovery == nil && model.libraryStartupError == nil {
+                            OrphanHydraRecoveryBanner(sidebarVisible: sidebar.isVisible, isCovered: settingsShown) { collapsed in
+                                isOrphanHydraBannerCollapsed = collapsed
+                            }
+                            .opacity(settingsShown ? 0 : 1)
+                            .allowsHitTesting(!settingsShown)
+                            .accessibilityHidden(settingsShown)
+                        }
+                    }
                     .overlay(alignment: .topLeading) {
                         if floats, detailSize != .zero {
                             FloatingSidebarPanel(area: detailSize, canClose: !onlyFloats) { sidebar.toggle() }
@@ -556,8 +575,6 @@ struct RootView: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             if let message = model.libraryRecovery?.reason.message ?? model.libraryStartupError {
                 libraryRecoveryBanner(message)
-            } else {
-                orphanHydraRecoveryBanner
             }
         }
         .overlay(alignment: .bottom) {
@@ -619,73 +636,6 @@ struct RootView: View {
         .padding(12)
         .background(.regularMaterial)
         .disabled(model.isRecoveringLibrary)
-    }
-
-    @ViewBuilder
-    private var orphanHydraRecoveryBanner: some View {
-        let recoveries = model.orphanHydraRecoveries
-        if !recoveries.isEmpty || model.hydraInventoryFailure != nil {
-            HStack(spacing: 12) {
-                Label("Hydra recovery", systemImage: "exclamationmark.triangle").font(.headline)
-                if let failure = model.hydraInventoryFailure {
-                    Text(failure).font(.caption)
-                }
-                Spacer()
-                if !recoveries.isEmpty {
-                    Button("Review orphaned checkpoints (\(recoveries.count))") {
-                        isShowingOrphanHydraRecovery = true
-                    }
-                    .popover(isPresented: $isShowingOrphanHydraRecovery) {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 12) {
-                                ForEach(model.orphanHydraRecoveries) { recovery in
-                                    orphanHydraRecoveryRow(recovery)
-                                }
-                            }
-                            .padding(12)
-                        }
-                        .frame(width: 460, height: 320)
-                    }
-                }
-            }
-            .padding(12)
-            .background(.regularMaterial)
-        }
-    }
-
-    private func orphanHydraRecoveryRow(_ recovery: AppModel.OrphanHydraRecovery) -> some View {
-        let isWorking = model.orphanHydraActionsInProgress.contains(recovery.id)
-        return VStack(alignment: .leading, spacing: 6) {
-            if let checkpoint = recovery.checkpoint {
-                HydraGoalRecoveryView(
-                    checkpoint: checkpoint,
-                    onCancel: { Task { await model.cancelOrphanHydraGoal(checkpoint) } },
-                    onVerifyPublication: { operationID, requestURL in
-                        await model.reconcileOrphanHydraPublication(checkpoint, operationID: operationID, requestURL: requestURL)
-                    },
-                    onInspect: { await model.inspectOrphanHydraGoal(checkpoint) },
-                    onPreserve: { Task { await model.preserveOrphanHydraGoal(checkpoint) } },
-                    isWorking: isWorking
-                )
-                .id(checkpoint.id)
-            } else {
-                Text("Hydra journal \(recovery.id.uuidString)")
-                    .font(.caption.monospaced())
-                    .textSelection(.enabled)
-            }
-            if let status = recovery.status {
-                Text(status).font(.caption).foregroundStyle(.secondary)
-            }
-            if recovery.checkpoint == nil {
-                if isWorking {
-                    ProgressView("Reading Hydra journal").controlSize(.small)
-                } else {
-                    Button("Refresh checkpoint") { Task { await model.refreshOrphanHydraGoal(recovery.id) } }
-                        .controlSize(.small)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @discardableResult
@@ -757,6 +707,8 @@ extension EnvironmentValues {
 struct DetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(WindowLiveResize.self) private var liveResize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var topClearance: CGFloat = 0
     /// Threads whose columns are built behind the selection, ahead of a click on them.
     @State private var prebuilt: [UUID] = []
     @State private var hasPrebuiltTopRows = false
@@ -803,6 +755,8 @@ struct DetailView: View {
                     NoThreadView()
                 }
             }
+            .padding(.top, topClearance)
+            .animation(HydraRecoveryMotion.animation(reduceMotion: reduceMotion), value: topClearance)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .detailSheet()
             .transition(.opacity)

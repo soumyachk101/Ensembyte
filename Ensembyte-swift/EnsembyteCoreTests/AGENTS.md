@@ -43,6 +43,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - HydraMissionControlTests.swift checks dependency navigation at the task limit, summary counts, keyboard traversal, ownership-bound worktree authorization and pre-reveal revalidation, checkpoint refresh, authorized recovery, shortcut precedence, and the opt-in sheet.
 - HydraProcessRestartTests.swift forces interruption in isolated Debug app children and checks durable restart reconciliation across dispatch, dirty worktree, and publication boundaries. The opt-in benchmark times each boundary to a validated child receipt and measures integrated library, conversation, provider, and editor recovery.
 - HydraPublicationVerificationIntegrationTests.swift checks that publication denies target movement and concurrent edits to candidate paths.
+- HydraRecoveryBannerTests.swift verifies orphaned Hydra recovery banner visibility, count breakdowns, summary copy, collapse/auto-expand state machine, Reduce Motion and traffic-light geometry, VoiceOver metadata, and AppModel SwiftUI hosting integration.
 - HydraGoalCheckpointTests.swift tests durable task ownership, bounded retries, restart recovery, and publication evidence with a conflicting launch flag.
 - HydraGoalStoreTests.swift checks durable competing claims, stale revisions, and preservation of unreadable goal journals.
 - HydraRuntimeGraphTests.swift tests attempt ownership, retries, timeout reporting, landing ownership, and worktree cleanup.
