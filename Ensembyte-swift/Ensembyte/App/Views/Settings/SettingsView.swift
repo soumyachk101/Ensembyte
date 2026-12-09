@@ -411,11 +411,18 @@ struct SettingsSwitch: View {
     }
 }
 
-private struct GeneralSettingsPage: View {
+struct GeneralSettingsPage: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        @Bindable var settings = model.settings
+        GeneralSettingsContent(settings: model.settings)
+    }
+}
+
+struct GeneralSettingsContent: View {
+    @Bindable var settings: AppSettings
+
+    var body: some View {
         // The Token activity heatmap leads the page: it summarizes what the
         // settings below configure, rather than configuring anything itself.
         TokenActivitySection()
@@ -438,55 +445,75 @@ private struct GeneralSettingsPage: View {
                 }
             }
         }
-            ChromeSection(title: "Conversation") {
-                ChromeCard {
-                    ChromeRow(title: "Show thinking", detail: "The agent's thinking shows as a step of its work") {
-                        SettingsSwitch(label: "Show thinking", isOn: $settings.showReasoning)
+        ConversationSettingsSection(settings: settings)
+        ChromeSection(title: "Projects") {
+            ChromeCard {
+                ChromeRow(title: "Projects", detail: "Activates every project at once unless explicitly overridden") {
+                    SettingsSwitch(label: "Projects", isOn: $settings.projectsEnabled)
+                }
+                ChromeRowDivider()
+                ChromeRow(title: "Marks", detail: "An emoji or symbol for each project, drawn before the thread's name in the activity list and on the project's own row") {
+                    ProjectMarksRow()
+                }
+            }
+        }
+        ChromeSection(title: "Finished threads") {
+            ChromeCard {
+                ChromeRow(title: "Done with a thread", detail: settings.threadFinishAction.detail) {
+                    ChromeVisualPicker(options: ThreadFinishAction.allCases.map { ($0, $0.title) }, selection: $settings.threadFinishAction) { action in
+                        Image(systemName: action == .settle ? "checkmark" : "archivebox")
                     }
-                    ChromeRowDivider()
-                    ChromeRow(title: "Concise AI replies", detail: "Built-in guidance for shorter replies, useful code comments, and focused work, including Hydra heads. Changes apply on the next message.") {
-                        SettingsSwitch(label: "Concise AI replies", isOn: $settings.antiSlopEnabled)
-                    }
-                    ChromeRowDivider()
-                    ChromeRow(title: "Timeline haptics", detail: "Play haptic feedback when hovering over timeline ticks and progress bars") {
-                        GlassPickerButton(options: TimelineHapticStyle.allCases.map { ($0, $0.title) }, selection: $settings.timelineHapticStyle)
-                    }
-                    ChromeRowDivider()
-                    ChromeRow(title: "Recent downloads", detail: "The attach button offers recent downloads first") {
-                        SettingsSwitch(label: "Recent downloads", isOn: $settings.recentDownloadsPicker)
-                    }
-                    ChromeRowDivider()
-                    ChromeRow(title: "Notify when a turn finishes") {
+                }
+                ChromeRowDivider()
+                ChromeRow(title: "Sound when settling", detail: "A small note as the thread settles") {
+                    SettingsSwitch(label: "Sound when settling", isOn: $settings.settleSound)
+                }
+                // Switching it on plays the note once, so you hear what you are getting.
+                .onChange(of: settings.settleSound) { _, isOn in
+                    if isOn { _ = SoundCuePlayer.play(.settle, bypassCooldown: true) }
+                }
+                .disabled(settings.threadFinishAction != .settle)
+                .opacity(settings.threadFinishAction == .settle ? 1 : 0.5)
+            }
+        }
+    }
+}
+
+struct ConversationSettingsSection: View {
+    @Bindable var settings: AppSettings
+
+    var body: some View {
+        ChromeSection(title: "Conversation") {
+            ChromeCard {
+                ChromeRow(title: "Show thinking", detail: "The agent's thinking shows as a step of its work") {
+                    SettingsSwitch(label: "Show thinking", isOn: $settings.showReasoning)
+                }
+                ChromeRowDivider()
+                ChromeRow(title: "Concise AI replies", detail: "Built-in guidance for shorter replies, useful code comments, and focused work, including Hydra heads. Changes apply on the next message.") {
+                    SettingsSwitch(label: "Concise AI replies", isOn: $settings.antiSlopEnabled)
+                }
+                ChromeRowDivider()
+                ChromeRow(title: "Timeline haptics", detail: "Play haptic feedback when hovering over timeline ticks and progress bars") {
+                    GlassPickerButton(options: TimelineHapticStyle.allCases.map { ($0, $0.title) }, selection: $settings.timelineHapticStyle)
+                }
+                ChromeRowDivider()
+                ChromeRow(title: "Recent downloads", detail: "The attach button offers recent downloads first") {
+                    SettingsSwitch(label: "Recent downloads", isOn: $settings.recentDownloadsPicker)
+                }
+                ChromeRowDivider()
+                ChromeRow(title: "Notify when a turn finishes") {
                     SettingsSwitch(label: "Notify when a turn finishes", isOn: $settings.notifyWhenFinished)
                 }
                 ChromeRowDivider()
                 ChromeRow(
-                    title: "Event sound effects",
-                    detail: settings.chimeWhenFinished
-                        ? "Distinct soft chimes for code completion, errors, approvals, quota limits, account switches, and Hydra updates"
-                        : "All event sound effects are currently muted — turn this on to customize individual chimes"
+                    title: EventSoundSettingsCopy.default.title,
+                    detail: EventSoundSettingsCopy.default.detail(isEnabled: settings.chimeWhenFinished)
                 ) {
-                    HStack(spacing: 8) {
-                        if !settings.disabledSoundCues.isEmpty || !settings.chimeWhenFinished || !settings.settleSound {
-                            Button("Restore defaults") {
-                                settings.resetSoundCues()
-                                _ = SoundCuePlayer.play(.completed, bypassCooldown: true)
-                            }
-                            .buttonStyle(.glass)
-                            .controlSize(.small)
-                        }
-                        SettingsSwitch(label: "Event sound effects", isOn: $settings.chimeWhenFinished)
-                    }
+                    SettingsSwitch(label: EventSoundSettingsCopy.default.title, isOn: $settings.chimeWhenFinished)
                 }
                 // Switching it on plays the finish chime once, so you hear what you are getting.
                 .onChange(of: settings.chimeWhenFinished) { _, isOn in
                     if isOn { _ = SoundCuePlayer.play(.completed, bypassCooldown: true) }
-                }
-                if settings.chimeWhenFinished {
-                    ForEach(SoundCueKind.eventCues) { cue in
-                        ChromeRowDivider()
-                        EventSoundCueRow(cue: cue, settings: settings)
-                    }
                 }
                 ChromeRowDivider()
                 ChromeRow(title: "Show session status in the menu bar", detail: "Shows only session counts and a general status") {
@@ -511,48 +538,6 @@ private struct GeneralSettingsPage: View {
                 ) {
                     SettingsSwitch(label: "Show a usage panel", isOn: $settings.showsUsagePanel)
                 }
-            }
-        }
-        ChromeSection(title: "Projects") {
-            ChromeCard {
-                ChromeRow(title: "Projects", detail: "Activates every project at once unless explicitly overridden") {
-                    SettingsSwitch(label: "Projects", isOn: $settings.projectsEnabled)
-                }
-                ChromeRowDivider()
-                ChromeRow(title: "Marks", detail: "An emoji or symbol for each project, drawn before the thread's name in the activity list and on the project's own row") {
-                    ProjectMarksRow()
-                }
-            }
-        }
-        ChromeSection(title: "Finished threads") {
-            ChromeCard {
-                ChromeRow(title: "Done with a thread", detail: settings.threadFinishAction.detail) {
-                    ChromeVisualPicker(options: ThreadFinishAction.allCases.map { ($0, $0.title) }, selection: $settings.threadFinishAction) { action in
-                        Image(systemName: action == .settle ? "checkmark" : "archivebox")
-                    }
-                }
-                ChromeRowDivider()
-                ChromeRow(title: "Sound when settling", detail: "A small note as the thread settles") {
-                    HStack(spacing: 8) {
-                        Button {
-                            _ = SoundCuePlayer.play(.settle, bypassCooldown: true)
-                        } label: {
-                            Image(systemName: "speaker.wave.2")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.small)
-                        .help("Preview settle sound")
-                        .accessibilityLabel(Text("Preview settle sound"))
-                        SettingsSwitch(label: "Sound when settling", isOn: $settings.settleSound)
-                    }
-                }
-                // Switching it on plays the note once, so you hear what you are getting.
-                .onChange(of: settings.settleSound) { _, isOn in
-                    if isOn { _ = SoundCuePlayer.play(.settle, bypassCooldown: true) }
-                }
-                .disabled(settings.threadFinishAction != .settle)
-                .opacity(settings.threadFinishAction == .settle ? 1 : 0.5)
             }
         }
     }
@@ -1459,39 +1444,6 @@ private struct ProjectMarksRow: View {
         Binding(
             get: { model.project(id)?.icon },
             set: { newIcon in model.updateProject(id) { $0.icon = newIcon } }
-        )
-    }
-}
-
-private struct EventSoundCueRow: View {
-    let cue: SoundCueKind
-    @Bindable var settings: AppSettings
-
-    var body: some View {
-        ChromeRow(title: cue.title, detail: cue.detail) {
-            HStack(spacing: 8) {
-                Button {
-                    _ = SoundCuePlayer.play(cue, bypassCooldown: true)
-                } label: {
-                    Image(systemName: "speaker.wave.2")
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-                .buttonStyle(.glass)
-                .controlSize(.small)
-                .help("Preview \(cue.title) sound")
-                .accessibilityLabel(Text("Preview \(cue.title) sound"))
-                SettingsSwitch(label: cue.title, isOn: binding)
-            }
-        }
-    }
-
-    private var binding: Binding<Bool> {
-        Binding(
-            get: { settings.isSoundEnabled(for: cue) },
-            set: { isOn in
-                settings.setSoundEnabled(isOn, for: cue)
-                if isOn { _ = SoundCuePlayer.play(cue, bypassCooldown: true) }
-            }
         )
     }
 }

@@ -350,7 +350,6 @@ final class AutoSwitchAccountTests: XCTestCase {
         fixture.app.settings.autoSwitchAccountOnLimit = true
         fixture.app.settings.autoContinueAfterLimit = false
         fixture.app.settings.chimeWhenFinished = true
-        fixture.app.settings.disabledSoundCues = []
         let prevObserver = SoundCuePlayer.onPlay
         let prevMuted = SoundCuePlayer.isAudioMuted
         defer {

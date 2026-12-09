@@ -48,7 +48,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - HydraRuntimeGraphTests.swift tests attempt ownership, retries, timeout reporting, landing ownership, and worktree cleanup.
 - HydraRuntimeGoalTests.swift verifies durable runtime claims, stale rejection, and conservative restoration.
 - HydraTaskSchedulerTests.swift tests deterministic readiness, capacity, and state transitions at one, four, and eight head slots.
-- HydraTaskSchedulingTests.swift checks legacy streaming, graph fence admission, task identity, and dependency validation.
+- HydraTaskSchedulingTests.swift checks legacy streaming, graph fence admission, task identity, dependency validation, verified remote-bound direct PR merge rules across solo/team/delegation/report policies, `MergeRequestLink` forge-default prompts, and 2,500-task concurrency load.
 - ISO8601Tests.swift tests timestamp parsing, rejection, and round trips.
 - JSONValueTests.swift tests JSON parsing, conversion, and display.
 - LicenseNoticeTests.swift tests trademark contact extraction, strict URL/email/host validation, fenced code & link parsing, bundle integration without actor warnings, and 2,000-task concurrency load.
@@ -71,7 +71,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.
 - ReorderLayoutTests.swift tests index changes during reordering.
 - RuntimeLifecycleTests.swift checks terminal turn claims, live approval ownership, retirement of interrupted-turn reads and retired sessions, buffered stream preservation across teardown, scroll-aware flush non-starvation, extracted approval evidence, and stream pacing rules.
-- SoundCueTests.swift checks bounded PCM synthesis, distinct multi-event acoustic recipes, bounded cache reuse, per-cue preferences and reset persistence, coalescing cooldowns, live voice/archived/plan-dedupe/Hydra failure guards, and 2,000-task high-concurrency synthesis and playback bursts.
+- SoundCueTests.swift checks bounded PCM synthesis, distinct multi-event acoustic recipes, bounded cache reuse, simplified master/settle sound controls, forced-key legacy `disabledSoundCues` guard, `GeneralSettingsContent`/`ConversationSettingsSection` hidden row and keyword checks, coalescing cooldowns, live voice/archived/plan-dedupe/Hydra failure guards, and 2,000-task / 2,500-task high-concurrency synthesis, settings copy, and playback bursts.
 - StdioFramerTests.swift tests line and length-prefixed framing, limits, and reset.
 - TestFixtureIntegrationTests.swift exercises the isolated app host, fake CLI framing, and expiry-aware HTTP requests.
 - TestFixtures.swift provides a temporary workspace, synthetic CLI, manual clock, and in-memory HTTP transport.

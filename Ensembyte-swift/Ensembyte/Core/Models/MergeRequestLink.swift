@@ -1,3 +1,10 @@
+/**
+ * [INPUT]: Uses Foundation URL parsing.
+ * [OUTPUT]: Provides `MergeRequestLink` parsing for GitLab, GitHub, and Gitea-family merge/pull request URLs and forge-default helper merge prompts.
+ * [POS]: Pure Core value model consumed by Markdown link popovers and Git forge/publication flows.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+
 import Foundation
 
 /// A merge request (GitLab), pull request (GitHub, Gitea, Forgejo, Codeberg) that a link in
@@ -49,7 +56,7 @@ struct MergeRequestLink: Equatable, Sendable {
         case .gitlab:
             "Use glab from this directory: `glab mr merge \(number) --yes`. If GitLab answers that the request is still being checked (a 405), wait a few seconds and try again; if it reports conflicts, stop and say so instead of resolving them."
         case .github:
-            "Use gh from this directory: `gh pr merge \(number) --merge`. If GitHub reports the pull request is not mergeable, stop and say so instead of resolving it."
+            "Use gh from this directory: `gh pr merge \(number)`. If GitHub reports the pull request is not mergeable, stop and say so instead of resolving it."
         case .gitea:
             "Use tea from this directory: `tea pulls merge \(number)`. If tea is not installed or signed in to this host, or the pull request is not mergeable, stop and say so instead of working around it."
         }
