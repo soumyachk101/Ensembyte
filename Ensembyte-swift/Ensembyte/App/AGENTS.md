@@ -28,7 +28,7 @@
 - Views/Chat/HydraMissionControlSnapshot.swift indexes checkpoint dependencies, derives task state summaries, scopes task selection and keyboard traversal, validates ownership-bound worktree reveal paths, and matches orphan recovery checkpoints.
 - Views/Chat/ArtifactFilePreview.swift checks the owning thread's workspace and renders bounded text, raster images, and keyboard/VoiceOver-navigable PDF pages from authorized bytes.
 - Views/Diff/DiffInspector.swift presents thread changes with path-specific unified and split review controls, inline comments, and Reduce Motion.
-- Views/ presents workspace features, IDE file/change accessibility, composer motion/keyboard focus, accessible settings controls, and their actions.
+- Views/ presents workspace features, sidebar Reduce Motion policy (`SidebarMotion`, `SidebarAnimationTrigger`), IDE file/change accessibility, composer motion/keyboard focus, accessible settings controls, and their actions.
 - Views/Terminal/TerminalStore.swift owns shared in-memory shells and binds reconnect to the ended session and workspace.
 - Views/Terminal/TerminalPanel.swift hosts the shared terminal in chat, restores keyboard focus when hidden, and resolves the current directory for shell actions.
 - Views/Palette/CommandPalette.swift pages workspace matches, routes commands by stable identity, binds creation to the displayed project and path, revalidates command identity and scope, restores keyboard focus, and opens conversation search.
