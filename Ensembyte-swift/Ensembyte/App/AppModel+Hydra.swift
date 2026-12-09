@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider routes, thread runtimes, goal checkpoints, and Git worktrees.
- * [OUTPUT]: Prepares heads, gates graph worktree and patch effects, validates Mission Control worktree reveal ownership, and excludes recovery-owned copies from startup cleanup.
+ * [OUTPUT]: Prepares heads, resolves handoff ancestor unmerged teams, gates graph worktree and patch effects, validates Mission Control worktree reveal ownership, and excludes recovery-owned copies from startup cleanup.
  * [POS]: Connects the lead's thread to its heads and owns their checkout preparation.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -354,16 +354,55 @@ extension AppModel {
         hydraHeads(of: parentID).count { $0.hydra?.status == .running }
     }
 
+    /// Bounds the continuation ancestor chain walked when carrying unmerged Hydra heads across handoffs.
+    func handoffAncestors(of threadID: UUID) -> Set<UUID> {
+        var visited = Set<UUID>()
+        var current = thread(threadID)?.handoffSourceThreadID
+        while let ancestorID = current,
+              ancestorID != threadID,
+              visited.count < ContinuationHandoffIntent.maxVisitedAccounts,
+              visited.insert(ancestorID).inserted {
+            current = thread(ancestorID)?.handoffSourceThreadID
+        }
+        return visited
+    }
+
+    /// The thread's own Hydra heads plus any unmerged finished heads inherited from exhausted
+    /// ancestor chats that handed off work into this continuation thread.
+    func hydraUnmergedTeam(of leadID: UUID) -> [ChatThread] {
+        var heads = hydraTeam(of: leadID)
+        var seenIDs = Set(heads.map(\.id))
+        let ancestors = handoffAncestors(of: leadID)
+        if !ancestors.isEmpty {
+            for candidate in threads where !candidate.isArchived && candidate.isHydraHead && !seenIDs.contains(candidate.id) {
+                guard let parentID = candidate.parentThreadID,
+                      ancestors.contains(parentID),
+                      let info = candidate.hydra,
+                      info.mergedAt == nil,
+                      info.status != .running,
+                      info.landing?.patchPath == nil,
+                      info.landing?.error == nil else { continue }
+                heads.append(candidate)
+                seenIDs.insert(candidate.id)
+            }
+        }
+        return heads.sorted { ($0.hydra?.index ?? 0) < ($1.hydra?.index ?? 0) }
+    }
+
     /// How many distinct files a merge could still send for this lead: the lead's
-    /// own unmerged turns and every head whose landing no merge has taken yet.
+    /// own unmerged turns and every head (including unmerged heads inherited across handoffs)
+    /// whose landing no merge has taken yet.
     /// Build output, paths under no sidebar project, and heads whose work was
     /// kept as a patch are left out. Feeds the merge-state note in front of
     /// the lead's messages, so it never says nothing changed while heads'
     /// files sit in the checkout.
     func hydraUnmergedFileCount(of leadID: UUID) -> Int {
-        guard let runtime = existingRuntime(for: leadID) else { return 0 }
-        var paths = Set(runtime.hydraUnmergedTurns.filter { $0.status != .running }.flatMap { $0.touchedPaths ?? [] })
-        for head in hydraTeam(of: leadID) {
+        var paths = Set(
+            existingRuntime(for: leadID)?.hydraUnmergedTurns
+                .filter { $0.status != .running }
+                .flatMap { $0.touchedPaths ?? [] } ?? []
+        )
+        for head in hydraUnmergedTeam(of: leadID) {
             // Only the head's own `mergedAt` says a merge took its work; a lead turn's
             // `hydraMerged` flag is not evidence of one, so no timestamp shortcut here.
             guard let info = head.hydra, info.mergedAt == nil, !(info.landing?.patchPath != nil || info.landing?.error != nil) else { continue }

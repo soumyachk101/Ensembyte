@@ -185,6 +185,19 @@ struct ComposerView: View {
                model.providers.accounts.accounts(for: thread.provider).count > 1 {
                 LegacySessionAccountPicker(thread: thread)
             }
+            if let thread,
+               runtime.lastTurnHitLimit,
+               !thread.isHydraHead, !thread.isArchived,
+               thread.provider.supportsAccounts,
+               let sourceAccountID = thread.providerAccountID,
+               !model.autoContinue.hasActiveHydraTeam(thread.id),
+               model.providers.accounts.accounts(for: thread.provider).count > 1 {
+                LimitContinueBanner(
+                    thread: thread,
+                    runtime: runtime,
+                    sourceAccountID: sourceAccountID
+                )
+            }
             ComposerDictationStatus(dictation: dictation)
             HStack(alignment: .top, spacing: 4) {
                 AttachButton(

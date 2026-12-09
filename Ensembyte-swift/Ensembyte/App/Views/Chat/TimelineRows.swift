@@ -2682,9 +2682,11 @@ struct ActiveTodoPill: View {
 
 struct NoticeRow: View {
     let entry: TimelineEntry
+    var runtime: ThreadRuntime? = nil
 
     var body: some View {
         if case .notice(let notice) = entry.item.content {
+            let isLatestLimitNotice = runtime?.isLatestLimitNoticeEntry(entry.id) == true
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: Self.symbol(for: notice.level))
                     .foregroundStyle(Self.color(for: notice.level))
@@ -2693,7 +2695,17 @@ struct NoticeRow: View {
                         .textSelection(.enabled)
                         .foregroundStyle(notice.level == .info ? .secondary : .primary)
                     if let limit = notice.limit, let checkpointID = limit.checkpointID {
-                        LimitHandoffActions(threadID: limit.threadID, checkpointID: checkpointID)
+                        LimitHandoffActions(
+                            threadID: limit.threadID,
+                            checkpointID: checkpointID,
+                            showsStoppedActions: true
+                        )
+                    } else if isLatestLimitNotice, let runtime {
+                        LimitHandoffActions(
+                            threadID: runtime.threadID,
+                            checkpointID: nil,
+                            showsStoppedActions: true
+                        )
                     }
                 }
             }
@@ -2961,7 +2973,7 @@ struct TurnFinishedBlock: View {
                             case .todos:
                                 TodoListRow(entry: entry, runtime: runtime)
                             case .notice:
-                                NoticeRow(entry: entry)
+                                NoticeRow(entry: entry, runtime: runtime)
                             case .artifact:
                                 if case .artifact(let artifact) = entry.item.content {
                                     ArtifactCard(artifact: artifact, entry: entry, threadID: runtime.threadID)
@@ -2993,7 +3005,7 @@ struct TurnFinishedBlock: View {
                                 ArtifactCard(artifact: artifact, entry: entry, threadID: runtime.threadID)
                             }
                         default:
-                            NoticeRow(entry: entry)
+                            NoticeRow(entry: entry, runtime: runtime)
                         }
                     }
                 }

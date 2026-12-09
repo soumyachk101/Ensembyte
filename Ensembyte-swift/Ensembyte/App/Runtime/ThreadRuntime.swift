@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider sessions, lifecycle gates, DiskWriter, and workspace services.
- * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, dispatches opt-in automatic account handoffs safely, and scopes Mission Control actions to the displayed goal.
+ * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, dispatches opt-in automatic and project-scoped manual account handoffs safely (with attachments and reverse-scanned limit notice matching), and scopes Mission Control actions to the displayed goal.
  * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -238,6 +238,8 @@ final class ThreadRuntime {
     private(set) var continuationCheckpoint: ContinuationCheckpoint?
     private(set) var handoffVisitedAccountIDs: [UUID] = []
     private var persistedHandoffDraft: ContinuationHandoffIntent?
+    private(set) var lastLimitSelectionGeneration: UInt64 = 0
+    private(set) var isContinuingStoppedThread = false
     @ObservationIgnored private var autoHandoffDispatched = false
     @ObservationIgnored private var writingContinuation = false
     @ObservationIgnored private var continuationWriteUnconfirmed = false
@@ -1068,7 +1070,8 @@ final class ThreadRuntime {
 
     func send() {
         guard !isDictating else { return }
-        guard !isRecoveringProviderTurn, !isReverting, !draft.isEmpty, phase == .idle else { return }
+        guard !isRecoveringProviderTurn, !isReverting, !isContinuingStoppedThread, !draft.isEmpty, phase == .idle else { return }
+        let previousDraft = draft
         let attachments = draft.attachments
         let outgoing = draft.outgoingText.trimmingCharacters(in: .whitespacesAndNewlines)
         if handleLocalCommand(outgoing) {
@@ -1078,7 +1081,113 @@ final class ThreadRuntime {
         draft = ComposerDraft()
         // With every message going to a head, the lead stays idle for the reports.
         if dispatchSentHead(text: outgoing, attachments: attachments) { return }
+        if let manualSwitchAccountID = manualSwitchTargetAfterLimit() {
+            isContinuingStoppedThread = true
+            Task { [weak self] in
+                guard let self else { return }
+                defer { self.isContinuingStoppedThread = false }
+                let handedOff = await self.app?.autoContinue.continueStoppedThread(
+                    self.threadID, on: manualSwitchAccountID, userPrompt: outgoing, attachments: attachments
+                )
+                if handedOff == nil {
+                    if self.draft.isEmpty { self.draft = previousDraft }
+                    self.app?.showToast("Could not switch this chat to the selected account. Check account status or start a new chat.")
+                }
+            }
+            return
+        }
         Task { await startTurn(text: outgoing, attachments: attachments, explicitGraphFollowUp: true) }
+    }
+
+    var hasWarmSession: Bool {
+        session?.isRunning == true && turns.isEmpty && thread?.providerSessionID == nil
+    }
+
+    private var lastTurnLimitNoticeMatch: (hasLimitNotice: Bool, latestActionableEntryID: String?, latestItemDate: Date?) {
+        guard phase == .idle, let lastTurn = turns.last, lastTurn.status == .failed else {
+            return (false, nil, nil)
+        }
+        var latestDate: Date?
+        var latestActionableID: String?
+        var hasCheckpointNotice = false
+        var foundLimitNotice = (continuationCheckpoint?.state == .waiting)
+        var seenLastTurn = false
+        for entry in entries.reversed() {
+            if entry.turnID == lastTurn.id {
+                seenLastTurn = true
+                if latestDate == nil { latestDate = entry.item.date }
+                if case .notice(let notice) = entry.item.content {
+                    if notice.limit?.checkpointID != nil {
+                        hasCheckpointNotice = true
+                        foundLimitNotice = true
+                    } else if (notice.level == .error || notice.level == .warning),
+                              UsageLimitSignal.matches(notice.message) {
+                        foundLimitNotice = true
+                        if latestActionableID == nil {
+                            latestActionableID = entry.id
+                        }
+                    }
+                }
+            } else if seenLastTurn, entry.turnID != nil {
+                break
+            } else if entry.turnID != nil, entry.item.date < lastTurn.startedAt {
+                break
+            }
+        }
+        return (foundLimitNotice, hasCheckpointNotice ? nil : latestActionableID, latestDate)
+    }
+
+    var lastTurnHitLimit: Bool {
+        lastTurnLimitNoticeMatch.hasLimitNotice
+    }
+
+    func isLatestLimitNoticeEntry(_ entryID: String) -> Bool {
+        lastTurnLimitNoticeMatch.latestActionableEntryID == entryID
+    }
+
+    var lastLimitFailureDate: Date? {
+        guard lastTurnHitLimit else { return nil }
+        if let completed = turns.last?.completedAt { return completed }
+        return lastTurnLimitNoticeMatch.latestItemDate ?? turns.last?.startedAt
+    }
+
+    func manualSwitchTargetAfterLimit() -> UUID? {
+        guard !isContinuingStoppedThread,
+              lastTurnHitLimit,
+              continuationCheckpoint?.approvedHandoff == nil,
+              let app, let thread = app.thread(threadID),
+              !thread.isHydraHead, !thread.isArchived,
+              thread.provider.supportsAccounts,
+              let sourceAccountID = thread.providerAccountID,
+              !app.autoContinue.hasActiveHydraTeam(threadID),
+              !app.autoContinue.isHandoffInFlight(for: threadID),
+              let selection = app.providers.lastManualSelection[thread.provider],
+              selection.generation > lastLimitSelectionGeneration,
+              let active = app.providers.accounts.activeAccount(for: thread.provider),
+              selection.accountID == active.id,
+              active.id != sourceAccountID,
+              !app.providers.sharesIdentity(active, with: sourceAccountID) else {
+            return nil
+        }
+        if selection.scopedThreadID != nil || selection.scopedProjectID != nil {
+            guard selection.scopedThreadID == threadID || selection.scopedProjectID == thread.projectID else {
+                return nil
+            }
+        } else {
+            guard app.selectedThreadID == threadID || app.selectedThread?.projectID == thread.projectID else {
+                return nil
+            }
+        }
+        let state = app.providers.accountState(active.id)
+        guard state.auth != .signedOut,
+              !state.isLimitReached,
+              !state.isExhausted,
+              !state.lastUsageReadFailed,
+              !app.autoContinue.isAccountLimited(active.id),
+              !handoffVisitedAccountIDs.contains(active.id) else {
+            return nil
+        }
+        return active.id
     }
 
     var hasHandoffDraft: Bool { persistedHandoffDraft != nil }
@@ -1883,6 +1992,9 @@ final class ThreadRuntime {
         } catch {
             guard currentTurnID == turn.id, terminalGate.reserveDelivery(turn.id) else { return }
             if finishTurnUpdatingCLI(error.localizedDescription, status: .failed, turnID: turn.id) { return }
+            if !(error is CancellationError), UsageLimitSignal.matches(error.localizedDescription), hydraAllowsAutomaticContinuation {
+                app.autoContinue.noteLimit(threadID, resetsAt: UsageLimitSignal.resetTime(in: error.localizedDescription))
+            }
             appendNotice(.error, error.localizedDescription)
             await finishTurn(status: .failed, turnID: turn.id)
         }
@@ -1940,7 +2052,7 @@ final class ThreadRuntime {
                 return
             }
             // A start that fails is not retried on every keystroke: the send makes its own.
-            if (try? await ensureSession(directory: directory)) != nil { warmup = nil }
+            if (try? await ensureSession(directory: directory, isWarmup: true)) != nil { warmup = nil }
         }
     }
 
@@ -1955,7 +2067,7 @@ final class ThreadRuntime {
         return try await ensureSession(directory: directory, allowNewSession: false)
     }
 
-    func ensureSession(directory: String, allowNewSession: Bool = true,
+    func ensureSession(directory: String, allowNewSession: Bool = true, isWarmup: Bool = false,
                        recovery: ProviderInterruption.Session? = nil) async throws -> any ProviderSession {
         guard recovery != nil || !isRecoveringProviderTurn else { throw CancellationError() }
         guard let app, let thread = app.thread(threadID) else { throw ProviderError.notRunning }
@@ -2054,6 +2166,24 @@ final class ThreadRuntime {
                 }
             }
             if let expectedSessionID { requiredSessionID = expectedSessionID }
+            if !isWarmup, recovery == nil, thread.providerSessionID == nil, thread.providerAccountID == nil, let account {
+                let boundPrincipal: ProviderAccountPrincipal?
+                if let expected = thread.providerAccountPrincipal {
+                    boundPrincipal = expected
+                } else if let codex = session as? CodexSession {
+                    boundPrincipal = await currentPrincipal(codex)
+                } else {
+                    boundPrincipal = nil
+                }
+                guard self.session === session, sessionEpoch == launchEpoch else { throw CancellationError() }
+                try validateLaunchTarget()
+                app.updateThread(threadID) {
+                    $0.providerAccountID = account.id
+                    if let boundPrincipal, $0.providerAccountPrincipal == nil {
+                        $0.providerAccountPrincipal = boundPrincipal
+                    }
+                }
+            }
             return session
         }
         // A message sent right after launch waits for the login shell, where a CLI installed
@@ -2251,8 +2381,8 @@ final class ThreadRuntime {
             sessionIdentity = sessionID
             return candidate
         }
-        let newAccountID = thread.providerSessionID == nil && thread.providerAccountID == nil ? account?.id : nil
-        let mayBindPrincipal = principal != nil && thread.providerAccountPrincipal == nil
+        let newAccountID = !isWarmup && thread.providerSessionID == nil && thread.providerAccountID == nil ? account?.id : nil
+        let mayBindPrincipal = !isWarmup && principal != nil && thread.providerAccountPrincipal == nil
             && (thread.providerSessionID == nil || thread.providerSessionID == sessionID)
         if discardResumeAnchor || newAccountID != nil || mayBindPrincipal {
             app.updateThread(threadID) {
@@ -3519,6 +3649,9 @@ final class ThreadRuntime {
             $0.completedAt = .now
             if let providerDiff { $0.providerDiff = providerDiff }
             if let providerAnchor { $0.providerAnchor = providerAnchor }
+        }
+        if status == .failed {
+            lastLimitSelectionGeneration = app?.providers.accountSelectionGeneration ?? 0
         }
         if let saved = providerInterruption(for: turnID), !saved.approvals.isEmpty {
             setProviderInterruption(ProviderInterruption(approvals: saved.approvals), for: turnID)
@@ -5420,7 +5553,7 @@ final class ThreadRuntime {
     }
 
     /// Dispatches a persisted automatic-switch handoff turn once on an empty destination thread.
-    func sendHandoffTurnIfReady() async {
+    func sendHandoffTurnIfReady(attachments: [Attachment] = []) async {
         await ensureLoaded()
         guard !autoHandoffDispatched, phase == .idle, !isReverting, !isRecoveringProviderTurn,
               !historyWriteBlocked, turns.isEmpty, !hasSentPrompts,
@@ -5430,10 +5563,10 @@ final class ThreadRuntime {
               thread.providerAccountID == handoff.destinationAccountID,
               thread.provider == handoff.destinationProvider else { return }
         let outgoing = handoff.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !outgoing.isEmpty else { return }
+        guard !outgoing.isEmpty || !attachments.isEmpty else { return }
         autoHandoffDispatched = true
         draft = ComposerDraft()
-        await startTurn(text: outgoing, attachments: [])
+        await startTurn(text: outgoing, attachments: attachments)
         if turns.isEmpty, persistedHandoffDraft == handoff {
             autoHandoffDispatched = false
         }

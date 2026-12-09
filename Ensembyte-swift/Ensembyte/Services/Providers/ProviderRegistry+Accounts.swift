@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses account-specific CLI environments, native account metadata, and usage readers.
- * [OUTPUT]: Provides continuation principal probes, account observations with probe-failure tracking, bounded history, and account selection.
+ * [OUTPUT]: Provides continuation principal probes, account observations with probe-failure and limit-reached tracking, normalized email deduplication, healthy alternate lookup, scoped manual selection sequences, bounded history, and account selection.
  * [POS]: Publishes auth and usage independently for the account that started each read.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -88,6 +88,14 @@ struct ProviderAccountState: Equatable, Sendable {
 }
 
 extension ProviderAccountState {
+    var isLimitReached: Bool {
+        limits?.limitReached == true
+    }
+
+    var isExhausted: Bool {
+        isLimitReached || (peakPercent.map { $0 >= 95 } ?? false)
+    }
+
     /// The fullest window the account reports, in percent; nil before any usage was read.
     var peakPercent: Double? {
         limits?.windows.filter { !$0.id.contains("extra") && $0.percent.isFinite }.map(\.percent).max()
@@ -112,17 +120,77 @@ extension ProviderRegistry {
     /// An account at or past this share of any window is close to its limit.
     static let nearLimitPercent: Double = 90
 
+    private func normalizedEmails(for account: ProviderAccount) -> Set<String> {
+        var emails = Set<String>()
+        if let email = AutoSwitchPolicy.normalizedEmail(account.email) {
+            emails.insert(email)
+        }
+        if case .signedIn(let authEmail) = accountState(account.id).auth,
+           let normalized = AutoSwitchPolicy.normalizedEmail(authEmail) {
+            emails.insert(normalized)
+        }
+        return emails
+    }
+
+    func sharesIdentity(_ candidate: ProviderAccount, with otherAccountID: UUID?) -> Bool {
+        guard let otherAccountID else { return false }
+        if candidate.id == otherAccountID { return true }
+        guard let otherAccount = accounts.account(otherAccountID) else { return false }
+        let candidateEmails = normalizedEmails(for: candidate)
+        guard !candidateEmails.isEmpty else { return false }
+        return !candidateEmails.isDisjoint(with: normalizedEmails(for: otherAccount))
+    }
+
     /// Another signed-in account with room to spare while the one in use is close to its
     /// limit: the one with the most headroom.
-    func accountWithHeadroom(for provider: ProviderKind) -> ProviderAccount? {
+    func accountWithHeadroom(
+        for provider: ProviderKind,
+        excluding excludedID: UUID? = nil,
+        coolingDown: (UUID) -> Bool = { _ in false }
+    ) -> ProviderAccount? {
         guard let active = accounts.activeAccount(for: provider) else { return nil }
-        guard let peak = accountState(active.id).peakPercent, peak >= Self.nearLimitPercent else { return nil }
+        let targetID = excludedID ?? active.id
+        if targetID == active.id {
+            let activeState = accountState(active.id)
+            let activeNearLimit = activeState.isLimitReached
+                || (activeState.peakPercent.map { $0 >= Self.nearLimitPercent } ?? false)
+            guard activeNearLimit else { return nil }
+        }
+        return healthyAlternateAccount(for: provider, excluding: targetID, coolingDown: coolingDown)
+    }
+
+    /// Picks the signed-in non-excluded account with the lowest fresh peak usage (`< nearLimitPercent`).
+    func healthyAlternateAccount(
+        for provider: ProviderKind,
+        excluding excludedID: UUID? = nil,
+        coolingDown: (UUID) -> Bool = { _ in false }
+    ) -> ProviderAccount? {
+        guard provider.supportsAccounts else { return nil }
+        let now = accountObservationNow()
+        let exposesLimits = PlanLimitsReader.exposesLimits(provider)
         return accounts.accounts(for: provider)
-            .filter { $0.id != active.id }
+            .filter { account in
+                !sharesIdentity(account, with: excludedID)
+            }
             .compactMap { account -> (ProviderAccount, Double)? in
                 let state = accountState(account.id)
-                guard case .signedIn = state.auth, let peak = state.peakPercent, peak < Self.nearLimitPercent else { return nil }
-                return (account, peak)
+                guard case .signedIn = state.auth,
+                      !state.lastUsageReadFailed,
+                      !state.isLimitReached,
+                      !coolingDown(account.id) else { return nil }
+                if exposesLimits {
+                    guard let observedAt = state.usageObservedAt,
+                          observedAt <= now.addingTimeInterval(AutoSwitchPolicy.maxClockSkewTolerance),
+                          now.timeIntervalSince(observedAt) <= AutoSwitchPolicy.maxUsageAge,
+                          let peak = state.peakPercent,
+                          peak.isFinite,
+                          peak >= 0,
+                          peak < Self.nearLimitPercent else {
+                        return nil
+                    }
+                    return (account, peak)
+                }
+                return (account, 0)
             }
             .min { $0.1 < $1.1 }?.0
     }
@@ -311,11 +379,35 @@ extension ProviderRegistry {
         recordAccountUsage(limits, from: read)
     }
 
+    func recordManualSelection(
+        _ account: ProviderAccount,
+        scopedProjectID: UUID? = nil,
+        scopedThreadID: UUID? = nil
+    ) {
+        accountSelectionGeneration &+= 1
+        lastManualSelection[account.provider] = ManualAccountSelection(
+            generation: accountSelectionGeneration,
+            accountID: account.id,
+            scopedProjectID: scopedProjectID,
+            scopedThreadID: scopedThreadID
+        )
+        accountSelectionChangedAt[account.provider] = accountObservationNow()
+    }
+
     /// Makes `account` the one new sessions and heads of its provider start on. Running
     /// sessions keep the account they started with.
-    func useAccount(_ account: ProviderAccount) {
-        guard isLiveAccount(account), accounts.activeAccount(for: account.provider)?.id != account.id else { return }
-        accounts.select(account.id)
+    func useAccount(
+        _ account: ProviderAccount,
+        scopedProjectID: UUID? = nil,
+        scopedThreadID: UUID? = nil
+    ) {
+        guard isLiveAccount(account) else { return }
+        let changedActive = accounts.activeAccount(for: account.provider)?.id != account.id
+        if changedActive {
+            accounts.select(account.id)
+        }
+        recordManualSelection(account, scopedProjectID: scopedProjectID, scopedThreadID: scopedThreadID)
+        guard changedActive else { return }
         Task {
             await refresh(account.provider)
             refreshPlanLimits(account.provider, force: true)

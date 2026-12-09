@@ -71,7 +71,7 @@ extension AppModel {
             // switched on is not work, and the checkout sweep would otherwise take whatever
             // else in that checkout had changed, another chat's files or the user's own.
             let hasOwnWork = finished.contains { !($0.touchedPaths ?? []).isEmpty }
-                || hydraTeam(of: lead.id).contains { $0.hydra.map { $0.mergedAt == nil && ($0.landing?.landed ?? false) } ?? false }
+                || hydraUnmergedTeam(of: lead.id).contains { $0.hydra.map { $0.mergedAt == nil && ($0.landing?.landed ?? false) } ?? false }
             guard hasOwnWork else { continue }
             await autoMergeHydraWork(of: lead.id)
         }
@@ -852,6 +852,8 @@ extension AppModel {
         // change on disk: a file another chat also claims goes out here only when this
         // job edited it itself.
         var edited: [String] = []
+        var inheritedLandedPaths = Set<String>()
+        let ancestors = handoffAncestors(of: leadID)
         // A head counts until a merge has taken its work (see `HydraHeadInfo.mergedAt`),
         // and only that explicit mark proves a merge took it: a lead turn's `hydraMerged`
         // flag is bookkeeping, and a turn falsely booked spent would let a timestamp
@@ -859,7 +861,7 @@ extension AppModel {
         // before the mark existed that already went out settles below instead, where the
         // gathering finds its paths unchanged from HEAD.
         var headPaths: [(id: UUID, name: String, index: Int, task: String, paths: [String])] = []
-        for head in hydraTeam(of: leadID) {
+        for head in hydraUnmergedTeam(of: leadID) {
             guard let info = head.hydra, info.mergedAt == nil,
                   info.landing?.patchPath == nil, info.landing?.error == nil else { continue }
             // The checkout the head's work landed in: the chat's own for a head in its
@@ -881,9 +883,11 @@ extension AppModel {
             }
             var own: [String] = []
             var seen = Set<String>()
+            let isInheritedHead = head.parentThreadID.map { ancestors.contains($0) } == true
             func collect(_ path: String) {
                 guard !path.isEmpty, let relative = TouchedPaths.relative(anchored(path), root: checkout), seen.insert(relative).inserted else { return }
                 own.append(relative)
+                if isInheritedHead { inheritedLandedPaths.insert(relative) }
             }
             for file in info.landing?.files ?? [] { collect(file.path) }
             reported += (info.landing?.files ?? []).map { anchored($0.path) }
@@ -952,7 +956,7 @@ extension AppModel {
         var unverified = paths.subtracting(ownEdits).subtracting(siblingClaims)
         if sweepsCheckout, let base = turns.first?.baseCheckpoint,
            let alreadyDirty = try? await git.changedPaths(from: "HEAD", to: base) {
-            unverified.formUnion(paths.intersection(alreadyDirty))
+            unverified.formUnion(paths.subtracting(inheritedLandedPaths).intersection(alreadyDirty))
         }
         paths.formIntersection(ownEdits)
         paths.subtract(Set(blockingClaims.keys))
@@ -1005,7 +1009,8 @@ extension AppModel {
     /// since, or the job is long over - used to go on claiming its files forever, and
     /// every chat that later touched one of them went out empty, without a word.
     private func siblingOwnedPaths(in checkout: String, projectID: UUID, excluding leadID: UUID) -> (reserved: [String: String], blocking: [String: String]) {
-        let team = Set(hydraTeam(of: leadID).map(\.id))
+        let ancestors = handoffAncestors(of: leadID)
+        let team = Set(hydraUnmergedTeam(of: leadID).map(\.id))
         var reserved: [String: String] = [:]
         var blocking: [String: String] = [:]
         func reserve(_ path: String, owner: String, blocks: Bool) {
@@ -1013,8 +1018,9 @@ extension AppModel {
             reserved[relative] = owner
             if blocks { blocking[relative] = owner }
         }
-        for other in threads where other.id != leadID && other.projectID == projectID && !team.contains(other.id) {
+        for other in threads where other.id != leadID && other.projectID == projectID && !team.contains(other.id) && !ancestors.contains(other.id) {
             if other.isHydraHead {
+                if let parentID = other.parentThreadID, ancestors.contains(parentID) { continue }
                 guard let info = other.hydra, info.mergedAt == nil else { continue }
                 // A head still out has files coming whatever its lead is doing; a head
                 // that has finished holds them only for a lead that can still land them.
@@ -1059,7 +1065,7 @@ extension AppModel {
     /// Whether a head's work is still on its way into the checkout: files that have not
     /// gone in cleanly, which is how a stopped or failed head keeps its partial work as a
     /// patch. A head that changed nothing carries no files and no work to wait for.
-    private func hydraHasPendingLanding(_ leadID: UUID) -> Bool {
+    func hydraHasPendingLanding(_ leadID: UUID) -> Bool {
         hydraTeam(of: leadID).contains { head in
             guard let info = head.hydra, info.mergedAt == nil, let landing = info.landing else { return false }
             return !landing.files.isEmpty && !landing.landed
@@ -1082,9 +1088,26 @@ extension AppModel {
               lead.updatedAt > Date.now.addingTimeInterval(-Self.hydraMergeWindow) else { return false }
         // Landed head work no merge has taken keeps the claim alive the same way an
         // unmerged turn does: this is the eligibility `resumeHydraMerges` uses.
-        let landedHeadWork = hydraTeam(of: lead.id).contains { $0.hydra.map { $0.mergedAt == nil && ($0.landing?.landed ?? false) } ?? false }
+        let landedHeadWork = hydraUnmergedTeam(of: lead.id).contains { $0.hydra.map { $0.mergedAt == nil && ($0.landing?.landed ?? false) } ?? false }
         guard let live else { return lead.lastStatus == .completed }
         return live.turns.last?.status == .completed && (!live.hydraUnmergedTurns.isEmpty || landedHeadWork)
+    }
+
+    func hydraWorkForTesting(of leadID: UUID) async -> HydraWork {
+        guard let lead = thread(leadID), let project = project(lead.projectID) else {
+            return ([], [], [], [], [], [])
+        }
+        let checkout = lead.worktreePath ?? project.path
+        return await hydraWork(
+            of: leadID,
+            runtime: runtime(for: leadID),
+            checkout: checkout,
+            git: Git(checkout),
+            projectID: project.id,
+            leadCheckout: checkout,
+            leadProjectID: project.id,
+            sweepsCheckout: true
+        )
     }
 
     /// The commit message: written by the text engine from the patch, like the commit

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses ProviderAccount, ProviderStatus, and ContinuationHandoffIntent sanitization.
- * [OUTPUT]: Selects eligible fallback accounts with freshness and principal/email deduplication, tracks rate-limit cooldowns, and builds sanitized multi-turn handoffs without ping-pong loops.
- * [POS]: Pure Core policy layer backing AutoContinue automatic account failover.
+ * [OUTPUT]: Selects eligible fallback accounts with freshness, backend limit-reached checks, and principal/email deduplication, tracks rate-limit cooldowns, and builds sanitized multi-turn handoffs with follow-up and unmerged-checkout awareness without ping-pong loops.
+ * [POS]: Pure Core policy layer backing AutoContinue automatic and manual account failover.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -16,6 +16,7 @@ struct AutoSwitchCandidate: Equatable, Sendable {
     let lastUsageReadFailed: Bool
     let principal: ProviderAccountPrincipal?
     let reservedCount: Int
+    let limitReached: Bool
 
     init(
         account: ProviderAccount,
@@ -25,7 +26,8 @@ struct AutoSwitchCandidate: Equatable, Sendable {
         exhausted: Bool,
         lastUsageReadFailed: Bool = false,
         principal: ProviderAccountPrincipal? = nil,
-        reservedCount: Int = 0
+        reservedCount: Int = 0,
+        limitReached: Bool = false
     ) {
         self.account = account
         self.auth = auth
@@ -35,6 +37,7 @@ struct AutoSwitchCandidate: Equatable, Sendable {
         self.lastUsageReadFailed = lastUsageReadFailed
         self.principal = principal
         self.reservedCount = max(0, reservedCount)
+        self.limitReached = limitReached
     }
 }
 
@@ -138,6 +141,7 @@ enum AutoSwitchPolicy {
                   !excludedIDs.contains(account.id),
                   case .signedIn(let authEmail) = candidate.auth,
                   !candidate.exhausted,
+                  !candidate.limitReached,
                   !candidate.lastUsageReadFailed else {
                 continue
             }
@@ -188,12 +192,16 @@ enum AutoSwitchDraftBuilder {
         earlierPrompt: String? = nil,
         assistantSummary: String? = nil,
         threadTitle: String,
+        extraPrompt: String? = nil,
+        attachmentCount: Int = 0,
+        unmergedFiles: Int = 0,
         excluding secrets: [String] = []
     ) -> String {
         let trimmedPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedEarlier = earlierPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedSummary = assistantSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedTitle = threadTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedExtra = extraPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         var parts: [String] = []
         if !trimmedEarlier.isEmpty, trimmedEarlier != trimmedPrompt {
@@ -207,6 +215,17 @@ enum AutoSwitchDraftBuilder {
         if !trimmedSummary.isEmpty {
             parts.append("Latest progress: \(String(String.UnicodeScalarView(trimmedSummary.unicodeScalars.prefix(350))))")
         }
+        if !trimmedExtra.isEmpty, trimmedExtra != trimmedPrompt {
+            let suffix = attachmentCount > 0
+                ? " (\(attachmentCount == 1 ? "1 attached file" : "\(attachmentCount) attached files"))"
+                : ""
+            parts.append("Follow-up request: \(String(String.UnicodeScalarView(trimmedExtra.unicodeScalars.prefix(500))))\(suffix)")
+        } else if trimmedExtra.isEmpty, attachmentCount > 0 {
+            parts.append("Follow-up request: Inspect the \(attachmentCount == 1 ? "1 attached file" : "\(attachmentCount) attached files") and continue.")
+        }
+        if unmergedFiles > 0 {
+            parts.append("Workspace state: \(unmergedFiles == 1 ? "1 unmerged modified file is" : "\(unmergedFiles) unmerged modified files are") present in the checkout.")
+        }
         let candidate = parts.joined(separator: "\n")
         guard !candidate.isEmpty else { return fallbackObjective }
         let cleaned = ContinuationHandoffIntent.sanitized(candidate, excluding: secrets)
@@ -215,17 +234,27 @@ enum AutoSwitchDraftBuilder {
         return String(String.UnicodeScalarView(cleaned.unicodeScalars.prefix(1_500)))
     }
 
-    static func remainingWork(completedTools _: Int, followUpText: String? = nil, excluding secrets: [String] = []) -> String {
+    static func remainingWork(
+        completedTools _: Int,
+        followUpText: String? = nil,
+        unmergedFiles: Int = 0,
+        excluding secrets: [String] = []
+    ) -> String {
+        var base = remainingText
+        if unmergedFiles > 0 {
+            let noun = unmergedFiles == 1 ? "1 unmerged modified file stays" : "\(unmergedFiles) unmerged modified files stay"
+            base += " \(noun) in the checkout; verify and integrate pending workspace edits before finishing."
+        }
         guard let followUp = followUpText?.trimmingCharacters(in: .whitespacesAndNewlines), !followUp.isEmpty else {
-            return remainingText
+            return base
         }
         let cleaned = ContinuationHandoffIntent.sanitized(followUp, excluding: secrets)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, containsInformativeText(cleaned) else {
-            return remainingText
+            return base
         }
         let bounded = String(String.UnicodeScalarView(cleaned.unicodeScalars.prefix(800)))
-        return "\(remainingText) Queued follow-up requests: \(bounded)"
+        return "\(base) Queued follow-up requests: \(bounded)"
     }
 
     static func mergedVisitedAccounts(sourceAccountID: UUID, existing: [UUID]) -> [UUID] {

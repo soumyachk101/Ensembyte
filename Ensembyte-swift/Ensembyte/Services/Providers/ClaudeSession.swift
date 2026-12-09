@@ -747,7 +747,11 @@ final class ClaudeSession: ProviderSession {
             pendingTools.removeAll()
             toolNames.removeAll()
             mainStream = StreamState()
-            onEvent?(.turnCompleted(status: .failed, error: TextCleanup.lastLines(tail) ?? "Claude exited."))
+            let exitError = TextCleanup.lastLines(tail) ?? "Claude exited."
+            if UsageLimitSignal.matches(exitError) {
+                onEvent?(.usageLimit(resetsAt: UsageLimitSignal.resetTime(in: exitError)))
+            }
+            onEvent?(.turnCompleted(status: .failed, error: exitError))
         }
         // A launch that failed is reported by `start()` throwing; only a session that
         // ran says it exited.

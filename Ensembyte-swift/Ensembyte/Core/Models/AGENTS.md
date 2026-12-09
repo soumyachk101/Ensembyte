@@ -2,7 +2,7 @@
 > L2 | Parent: ../../../../AGENTS.md
 
 - AntiSlopPolicy.swift defines output style guidance for provider prompts.
-- AutoSwitchPolicy.swift selects eligible fallback accounts, tracks rate-limit cooldowns, and builds sanitized hop chains without ping-pong loops.
+- AutoSwitchPolicy.swift selects eligible fallback accounts (enforcing headroom and backend limit-reached flags), tracks rate-limit cooldowns, and builds sanitized hop chains with follow-up, attachment-count, and unmerged-checkout awareness without ping-pong loops.
 - Browser.swift validates browser addresses and routes links to the browser panel.
 - ContinuationCheckpoint.swift records account-bound waits, claims, and authorized manual or automatic handoff intents.
 - FileChangeSummary.swift counts file changes for turn summaries.
@@ -14,7 +14,7 @@
 - HydraGoalCheckpoint.swift records owned operations and exact verification evidence and identifies the prerequisite that blocks a task. Recovery retains a publication fence when a recorded request conflicts with the launch flag.
 - HydraTaskScheduler.swift validates dependencies and reserves capacity for live attempts.
 - IDECodeAnalysis.swift reuses line lexer state and emits UTF-16 syntax and outline ranges for a bounded native editor buffer.
-- Library.swift defines persistent projects and threads. Legacy thread records can supply interruption evidence for older turns.
+- Library.swift defines persistent projects and threads (including `handoffSourceThreadID` lineage across continuation switches). Legacy thread records can supply interruption evidence for older turns.
 - MCP.swift defines MCP transport, catalog, and connection models.
 - MCPCatalog.swift declares supported MCP server catalog entries.
 - MCPCustom.swift validates user-configured MCP servers.

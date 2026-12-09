@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation and the provider, interaction, and Hydra value models.
- * [OUTPUT]: Defines projects, the library snapshot, and the ownership and approval evidence saved with turns.
+ * [OUTPUT]: Defines projects, the library snapshot, continuation source lineage (`handoffSourceThreadID`), and the ownership and approval evidence saved with turns.
  * [POS]: Supplies persisted library data to Storage and project state to App.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -243,6 +243,9 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
     /// in its parent's floating panel and, once that closes, sits under its parent in the
     /// sidebar as a smaller row for as long as the parent is there.
     var parentThreadID: UUID?
+    /// The exhausted thread this continuation thread was spawned from so Hydra unmerged head
+    /// landings remain eligible across manual or automatic account switches without sibling locks.
+    var handoffSourceThreadID: UUID? = nil
     /// Whether the helper is showing in its parent's floating panel. While it is, it is kept
     /// out of the sidebar, the palette, the recent picks and the unread count.
     var isInPanel = false
@@ -368,6 +371,7 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
         activityOrderDay = container.value(.activityOrderDay, default: nil)
         lastStatus = container.value(.lastStatus, default: nil)
         parentThreadID = container.value(.parentThreadID, default: nil)
+        handoffSourceThreadID = container.value(.handoffSourceThreadID, default: nil)
         isInPanel = container.value(.isInPanel, default: false)
         isVoiceSession = container.value(.isVoiceSession, default: false)
         expandsHelpers = container.value(.expandsHelpers, default: false)

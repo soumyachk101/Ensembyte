@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Uses Foundation string matching, regex patterns, and calendar timezone resolution.
+ * [OUTPUT]: Detects usage, quota, and workspace credit depletion errors and parses provider reset timestamps.
+ * [POS]: Normalized provider limit-detection boundary shared across CLI sessions, runtime events, and chat timeline UI.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// A provider saying the account's usage limit is spent, and when it comes back.
@@ -14,7 +20,9 @@ enum UsageLimitSignal {
             || lower.contains("usage credits are required") || lower.contains("quota will reset")
             || lower.contains("exhausted your capacity") || lower.contains("resource_exhausted")
             || lower.contains("resource exhausted") || lower.contains("insufficient_quota")
-            || lower.contains("out of credits")
+            || lower.contains("out of credits") || lower.contains("workspace credit limit")
+            || lower.contains("credits depleted") || lower.contains("reached your credit limit")
+            || lower.contains("exceeded your current quota")
     }
 
     /// The reset time an error message carries, when it does: a Unix timestamp after a bar

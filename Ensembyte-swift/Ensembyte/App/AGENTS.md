@@ -4,8 +4,8 @@
 - AppCommands.swift connects native menu commands to the active workspace and opens Mission Control through its configurable shortcut.
 - AppDelegate.swift routes macOS lifecycle events, wake continuation reconciliation, and notification destinations, and starts isolated Debug fixtures before interactive services.
 - AppModel.swift owns library, search scope, and workspace-scoped project thread restoration, preserves shared worktrees on handoff deletion, releases idle runtimes, reconciles startup journals, and delivers fixed-copy thread notifications.
-- AppModel+Hydra.swift prepares head worktrees, records landing intent, authorizes and revalidates Mission Control worktree reveals, and protects recovery-owned copies.
-- AppModel+HydraMerge.swift gates candidate publication and checks interrupted requests through the forge.
+- AppModel+Hydra.swift prepares head worktrees, resolves handoff-inherited unmerged teams (`handoffAncestors`), records landing intent, authorizes and revalidates Mission Control worktree reveals, and protects recovery-owned copies.
+- AppModel+HydraMerge.swift gathers native and handoff-inherited unmerged head landings without sibling lock blocking, gates candidate publication, and checks interrupted requests through the forge.
 - AppModel+HydraPairs.swift applies configured provider pairs to chat model selection.
 - AppSettings.swift stores app preferences, automatic account-switch failover flags, bounded LRU per-project thread selections, and project-scoped verification approvals.
 - ApplicationRestartBenchmarkFixture.swift seeds and then validates an interrupted conversation, provider identity, approval, and editor draft through local startup in an isolated child.

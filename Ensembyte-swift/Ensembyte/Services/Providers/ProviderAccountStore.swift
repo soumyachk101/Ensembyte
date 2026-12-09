@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the provider account book, local storage, and CLI config homes.
- * [OUTPUT]: Resolves session owners, checks principal probe scope, and maintains the account book and CLI homes.
+ * [OUTPUT]: Resolves session owners, strips conflicting shell auth overrides on isolated accounts, checks principal probe scope, and maintains the account book and CLI homes.
  * [POS]: Gives each provider default a stable slot and keeps account selection separate from session ownership.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -97,10 +97,41 @@ final class ProviderAccountStore {
         return only
     }
 
+    /// Conflicting shell credentials/gateway overrides stripped on isolated non-default profiles
+    /// so added accounts authenticate with their scoped home credentials instead of shared shell tokens.
+    nonisolated static func isolatedAuthEnvironmentKeys(for provider: ProviderKind) -> [String] {
+        switch provider {
+        case .claude:
+            return [
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_BASE_URL",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
+                "CLAUDE_CODE_USE_FOUNDRY",
+            ]
+        case .codex:
+            return [
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "OPENAI_BASE_URL",
+            ]
+        default:
+            return []
+        }
+    }
+
     /// Points the CLI at the account's home. The default account leaves the environment
-    /// as the login shell had it.
+    /// as the login shell had it; isolated added accounts clear shell auth overrides.
     nonisolated static func apply(_ account: ProviderAccount?, to environment: inout [String: String]) {
-        guard let account, let home = account.home, let variable = account.provider.accountHomeVariable else { return }
+        guard let account else { return }
+        if !account.isDefault {
+            for key in isolatedAuthEnvironmentKeys(for: account.provider) {
+                environment.removeValue(forKey: key)
+            }
+        }
+        guard let home = account.home, let variable = account.provider.accountHomeVariable else { return }
         environment[variable] = home
     }
 

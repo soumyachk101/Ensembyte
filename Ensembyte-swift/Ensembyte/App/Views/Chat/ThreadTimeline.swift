@@ -2811,7 +2811,7 @@ struct TimelineGroupView: View {
             case .tool: ActivityGroup(id: "work-\(entry.id)", entries: [entry], runtime: runtime, workingDirectory: context.workingDirectory)
             case .plan: PlanCard(entry: entry, runtime: runtime)
             case .todos: TodoListRow(entry: entry, runtime: runtime)
-            case .notice: NoticeRow(entry: entry)
+            case .notice: NoticeRow(entry: entry, runtime: runtime)
             case .artifact:
                 if case .artifact(let artifact) = entry.item.content {
                     ArtifactCard(artifact: artifact, entry: entry, threadID: runtime.threadID)
