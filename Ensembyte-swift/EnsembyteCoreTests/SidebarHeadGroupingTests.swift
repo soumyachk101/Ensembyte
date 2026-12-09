@@ -201,7 +201,9 @@ final class SidebarHeadGroupingTests: XCTestCase {
             runtimeMode: .supervised
         )
         thread.createdAt = Date(timeIntervalSince1970: created)
-        thread.hydra = HydraHeadInfo(index: 0, task: "task", kind: .ensembyte, origin: .delegated, status: status)
+        var info = HydraHeadInfo(index: 0, task: "task", kind: .ensembyte, origin: .delegated)
+        info.status = status
+        thread.hydra = info
         return thread
     }
 
