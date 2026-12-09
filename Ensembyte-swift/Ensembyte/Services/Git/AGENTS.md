@@ -3,8 +3,8 @@
 
 - DiffParser.swift decodes Git diffs into file and hunk records.
 - FileChangeSummary+Diff.swift builds turn change summaries from parsed diff files.
-- Git.swift runs repository, worktree, and checkpoint commands through Git admission.
-- GitHubAPI.swift sends GitHub API requests and resolves user credentials.
+- Git.swift runs repository, worktree, and checkpoint commands through Git admission and opens safe branch-aware pull requests across forges.
+- GitHubAPI.swift sends GitHub API requests, creates/looks up pull requests over HTTPS REST with token redaction, and resolves user credentials.
 - GitHubAppAuth.swift signs app assertions and exchanges them for installation credentials.
 - GitHubAuth.swift resolves and stores GitHub user credentials in Keychain.
 - GitPublication.swift binds worktree landings and forge writes to reviewed Git identities and launch authorization.

@@ -19,7 +19,7 @@ Use one clean Swift checkout at one full commit SHA for [issue #79](https://gith
 | Python and OpenSSL versions | |
 | Marketing version, bundle build number, and proposed `vX.Y.Z` tag | |
 
-The committed project baseline is Apple silicon `arm64`, minimum macOS 26.0, Swift 6, and app version `1.1.24` build `8`. Use Xcode 26.6 or later with the macOS SDK 26 or later, Python 3.9 or later, and OpenSSL 3 for signing fixtures. The [security support policy](SECURITY.md#supported-versions) lists `1.1.x` and `1.0.x` as supported. Use the pinned project's marketing version for the intended tag. Check the destination for an existing tag and release before production qualification. If that version already points to another SHA, select a new version through the release workflow and qualify its new SHA. A fixture-only dry run can use the existing version when the receipt records that it is already published.
+The committed project baseline is Apple silicon `arm64`, minimum macOS 26.0, Swift 6, and app version `1.1.27` build `11`. Use Xcode 26.6 or later with the macOS SDK 26 or later, Python 3.9 or later, and OpenSSL 3 for signing fixtures. The [security support policy](SECURITY.md#supported-versions) lists `1.1.x` and `1.0.x` as supported. Use the pinned project's marketing version for the intended tag. Check the destination for an existing tag and release before production qualification. If that version already points to another SHA, select a new version through the release workflow and qualify its new SHA. A fixture-only dry run can use the existing version when the receipt records that it is already published.
 
 ## Native and hosted evidence
 

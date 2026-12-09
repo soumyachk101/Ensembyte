@@ -42,11 +42,12 @@ keep PRs focused, and follow the architecture layering rules.
 
 **Why worktrees on macOS?**
 The Hydra multi-agent system fires off parallel agents, each in its own git
-worktree. This prevents merge conflicts and keeps the main branch clean.
+worktree, then verifies per-head landing checkpoints and checkout ownership before
+merging back. This prevents merge conflicts and keeps the main branch clean.
 See [AGENTS.md](AGENTS.md).
 
 **Can I build both clients from the same machine?**
-The Swift client requires macOS with Xcode 16. The Rust client can be built on
+The Swift client requires macOS 26+ with Xcode 26+. The Rust client can be built on
 Linux, Windows, or macOS with the Rust 2024 toolchain.
 
 ## Sync

@@ -90,11 +90,15 @@ Useful environment variables for testing without a real agent:
 
 ### Swift app
 
-There is no formal test suite. The build itself is the verification:
+From `Ensembyte-swift/`, run the isolated native XCTest suite and Python helper tests:
 
 ```sh
-xcodebuild -project Ensembyte-swift/Ensembyte.xcodeproj -scheme Ensembyte -configuration Debug build
+cd Ensembyte-swift
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_*.py'
+scripts/test_swift.sh
 ```
+
+See [Native tests and CI](Ensembyte-swift/README.md#native-tests-and-ci) for benchmark and Release qualification steps.
 
 ### Rust app
 

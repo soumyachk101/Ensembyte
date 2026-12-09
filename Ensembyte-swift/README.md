@@ -16,9 +16,11 @@ It connects directly to local coding agent CLIs (Claude Code, Codex, Cursor, Gro
 
 ## Highlights
 
-- **Pure SwiftUI & Liquid Glass:** Crafted with genuine Apple AppKit and SwiftUI components, delivering responsive glass surfaces, smooth translucent vibrancy, and 26 bespoke color themes.
-- **Hydra Multi-Agent Orchestration:** One lead agent plans and delegates work to up to 8 parallel heads, each operating in an isolated git worktree, automatically merged upon completion.
-- **Direct GitHub Repository Cloning:** Single-click repository cloning directly from the Welcome screen, the Sidebar's "Add project" menu, and `File › Clone from GitHub…`.
+- **Pure SwiftUI & Liquid Glass:** Crafted with genuine Apple AppKit and SwiftUI components, delivering responsive glass surfaces, smooth translucent vibrancy, interactive Licenses contact buttons, and 26 bespoke color themes.
+- **Hydra Multi-Agent Orchestration & Ownership Verification:** One lead agent plans and delegates work to up to 8 parallel heads, each operating in an isolated git worktree, recording pre-landing baselines and post-landing checkpoints (`HydraMergeOwnership`) for clean verification across local checkouts, post-turn landings, and multi-repository edits.
+- **Play / Pause & Exact Auto-Resume:** Pause running turns cleanly and resume from the exact stopping point with preserved context, attachments, and held follow-ups, backed by opt-in automatic account failover on usage limits.
+- **Distinct Semantic Event Sound Cues:** Synthesized audio cues for turn completion, errors, approvals, quota ceilings, account switches, Hydra updates, and thread settlement, with per-event toggles and preview playback.
+- **Direct GitHub Repository Cloning & Branch-Safe Pull Requests:** Single-click repository cloning from the Welcome screen, Sidebar, and `File › Clone from GitHub…`, plus branch-safe `Create pull request` support (`gh` CLI and direct HTTPS REST API fallback with automatic PR branching from `main` or detached `HEAD`).
 - **Precision Effort Slider & Thinking Block:** 28pt rounded-rect track layout with pearl-white elevated puck, live reasoning tier gradients, and animated thinking shader orbs with real-time duration tracking.
 - **Realtime Voice Agent Mode & Local Dictation:** Hands-free voice interactions with interactive Orb visualizer, Codex voice host, and private on-device dictation via SpeechAnalyzer.
 - **AppZoom Interface Scaling:** Direct keyboard shortcuts (`⌘+`, `⌘-`, `⌘0`) in the Window menu to scale the entire application proportionally.

@@ -63,7 +63,7 @@ Contributions welcome.
 
 - Theming: import/export theme packs
 - Diff navigation: side-by-side file diff view in the streaming pane
-- Audio cues: configurable per-event
+- Audio cues: custom sound pack import/export (per-event sound toggles and previews shipped in v1.1.25)
 - Agent memory: searchable history of decisions across all threads
 - Provider health: a small panel showing which agent CLIs are signed in and healthy
 
