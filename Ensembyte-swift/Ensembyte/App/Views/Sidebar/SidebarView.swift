@@ -331,7 +331,7 @@ struct SidebarView: View {
     /// ghost. Every other row keeps that delay.
     private func rowTransition(_ item: SidebarItem) -> AnyTransition {
         switch item.kind {
-        case .thread(let thread, _, _, _, _):
+        case .thread(let thread, _, _, _, _, _):
             return thread.isSettled ? .opacity : .sidebarRow
         case .settledHeader(_, _), .gap(_):
             return .opacity
@@ -355,8 +355,8 @@ struct SidebarView: View {
             HeadGroupHeader(parentID: parent, provider: provider, count: count, endsConnector: endsConnector)
                 .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { rowHeights.note(item.id, $0) }
                 .modifier(RidesWithDraggedParent(parentID: parent, drag: drag))
-        case .thread(let thread, let projectName, let projectIcon, let peers, let hasHelpers):
-            reorderableRow(thread, projectName: projectName, projectIcon: projectIcon, peers: peers, hasHelpers: hasHelpers)
+        case .thread(let thread, let projectName, let projectIcon, let peers, let hasHelpers, let hasForks):
+            reorderableRow(thread, projectName: projectName, projectIcon: projectIcon, peers: peers, hasHelpers: hasHelpers, hasForks: hasForks)
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(Self.listSpace)) }) { frame in
                     rowHeights.note(item.id, frame.height)
                     // A settled row keeps its place among the settled; there is nothing to reorder.
@@ -386,14 +386,52 @@ struct SidebarView: View {
             ).equatable()))
             .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { rowHeights.note(item.id, $0) }
             .modifier(RidesWithDraggedParent(parentID: thread.parentThreadID, drag: drag))
-        case .headCards(let parent, let heads):
-            HeadCardsRow(parentSnapshot: parent, headSnapshots: heads, menuRequests: menuRequests, onFold: { fold(parent.id) })
+        case .headCards(let parent, let heads, let endsConnector):
+            HeadCardsRow(parentSnapshot: parent, headSnapshots: heads, endsConnector: endsConnector, menuRequests: menuRequests, onFold: { fold(parent.id) })
                 .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { rowHeights.note(item.id, $0) }
                 .modifier(RidesWithDraggedParent(parentID: parent.id, drag: drag))
-        case .helperStub(let parent, let helpers):
-            HelperStubRow(parentSnapshot: parent, helperSnapshots: helpers) { fold(parent.id) }
+        case .helperStub(let parent, let helpers, let endsConnector):
+            HelperStubRow(parentSnapshot: parent, helperSnapshots: helpers, endsConnector: endsConnector) { fold(parent.id) }
                 .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { rowHeights.note(item.id, $0) }
                 .modifier(RidesWithDraggedParent(parentID: parent.id, drag: drag))
+        case .fork(let thread, let rootParentID, let depth, let isLast, let hasSubforks):
+            archivePopover(for: thread, on: renamePopover(for: thread, on: deletePopover(for: thread, on: SidebarForkRow(
+                snapshot: thread,
+                depth: depth,
+                isLast: isLast,
+                hasSubforks: hasSubforks,
+                rootParentID: rootParentID,
+                menuRequests: menuRequests,
+                onFoldSource: { foldForks(thread.forkedFromThreadID) },
+                onToggleSubforks: hasSubforks ? { foldForks(thread.id) } : nil,
+                onRename: {
+                    let live = model.thread(thread.id) ?? thread
+                    renameText = live.title
+                    renaming = live
+                },
+                onDelete: {
+                    if model.settings.confirmBeforeDeleting {
+                        pendingDeletionID = thread.id
+                    } else {
+                        model.delete(thread.id)
+                    }
+                }
+            ).equatable())))
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { rowHeights.note(item.id, $0) }
+            .modifier(RidesWithDraggedParent(parentID: rootParentID, drag: drag))
+        case .forkStub(let source, let forks, let rootParentID, let depth, let isLast):
+            HelperStubRow(
+                parentSnapshot: source,
+                helperSnapshots: forks,
+                depth: depth,
+                endsConnector: isLast,
+                nounOverride: "fork",
+                hideWithID: rootParentID
+            ) {
+                foldForks(source.id)
+            }
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { rowHeights.note(item.id, $0) }
+            .modifier(RidesWithDraggedParent(parentID: rootParentID, drag: drag))
         }
     }
 
@@ -478,11 +516,16 @@ struct SidebarView: View {
     /// they are folded away. In thread mode, Hydra heads are full rows under a header per
     /// provider (see `SidebarHeadGrouping`); folding a provider keeps its header and hides
     /// its heads. Otherwise heads stay packed into one card.
-    private func helperItems(under thread: ChatThread, helpers: [ChatThread]) -> [SidebarItem] {
+    private func helperItems(
+        under thread: ChatThread,
+        helpers: [ChatThread],
+        forksBySource: [UUID: [ChatThread]] = [:],
+        hasFollowingForks: Bool = false
+    ) -> [SidebarItem] {
         // A settled thread is one small line; what it spawned comes back when it reopens.
         guard !thread.isSettled, !helpers.isEmpty else { return [] }
         if thread.foldsHelpers {
-            return [SidebarItem(id: "helpers-\(thread.id)", kind: .helperStub(parent: thread, helpers: helpers))]
+            return [SidebarItem(id: "helpers-\(thread.id)", kind: .helperStub(parent: thread, helpers: helpers, endsConnector: !hasFollowingForks))]
         }
         let plain = helpers.filter { !$0.isHydraHead }
         let heads = Self.orderedHeads(helpers.filter(\.isHydraHead))
@@ -493,33 +536,83 @@ struct SidebarView: View {
         if model.isThreadMode(for: thread.id), !heads.isEmpty {
             let parentID = thread.id
             let collapsedGroups = model.settings.collapsedSidebarGroups
-            let rows = SidebarHeadGrouping.threadModeRows(plain: plain, heads: heads) { provider in
+            let rows = SidebarHeadGrouping.threadModeRows(plain: plain, heads: heads, endsOnLastRow: !hasFollowingForks) { provider in
                 collapsedGroups.contains(AppSettings.sidebarGroupKey(parent: parentID, provider: provider))
             }
             let byID = Dictionary(uniqueKeysWithValues: helpers.map { ($0.id, $0) })
-            return rows.compactMap { row in
+            return rows.flatMap { row -> [SidebarItem] in
                 switch row {
                 case .plain(let id, let isLast):
-                    guard let helper = byID[id] else { return nil }
-                    return SidebarItem(id: id.uuidString, kind: .helper(helper, isLast: isLast))
+                    guard let helper = byID[id] else { return [] }
+                    return [SidebarItem(id: id.uuidString, kind: .helper(helper, isLast: isLast))]
                 case .group(let provider, let count, let endsConnector):
-                    return SidebarItem(
+                    return [SidebarItem(
                         id: SidebarHeadGrouping.itemID(parent: parentID, provider: provider),
                         kind: .headGroup(parent: parentID, provider: provider, count: count, endsConnector: endsConnector)
-                    )
+                    )]
                 case .head(let id, let isLast):
-                    guard let head = byID[id] else { return nil }
-                    return SidebarItem(id: id.uuidString, kind: .helper(head, isLast: isLast))
+                    guard let head = byID[id] else { return [] }
+                    var built = [SidebarItem(id: id.uuidString, kind: .helper(head, isLast: isLast))]
+                    built.append(contentsOf: forkItems(
+                        under: head,
+                        forksBySource: forksBySource,
+                        rootParentID: parentID,
+                        depth: 1,
+                        endsParentConnector: true,
+                        visited: [parentID, head.id]
+                    ))
+                    return built
                 }
             }
         }
 
         let showsHeads = !heads.isEmpty && !(model.settings.hydraAutoHidesIdleHeads && !hasRunningHead(heads))
         var items = plain.map { helper in
-            SidebarItem(id: helper.id.uuidString, kind: .helper(helper, isLast: helper.id == plain.last?.id && !showsHeads))
+            SidebarItem(
+                id: helper.id.uuidString,
+                kind: .helper(helper, isLast: helper.id == plain.last?.id && !showsHeads && !hasFollowingForks)
+            )
         }
         if showsHeads {
-            items.append(SidebarItem(id: "heads-\(thread.id)", kind: .headCards(parent: thread, heads: heads)))
+            items.append(SidebarItem(id: "heads-\(thread.id)", kind: .headCards(parent: thread, heads: heads, endsConnector: !hasFollowingForks)))
+        }
+        return items
+    }
+
+    private func forkItems(
+        under source: ChatThread,
+        forksBySource: [UUID: [ChatThread]],
+        rootParentID: UUID,
+        depth: Int = 0,
+        endsParentConnector: Bool = true,
+        visited: Set<UUID> = []
+    ) -> [SidebarItem] {
+        guard !source.isSettled else { return [] }
+        let direct = (forksBySource[source.id] ?? []).filter { !visited.contains($0.id) }
+        guard !direct.isEmpty else { return [] }
+        if source.foldsForks {
+            return [SidebarItem(
+                id: "forks-\(source.id)",
+                kind: .forkStub(source: source, forks: direct, rootParentID: rootParentID, depth: depth, isLast: endsParentConnector)
+            )]
+        }
+        var items: [SidebarItem] = []
+        for (index, fork) in direct.enumerated() {
+            let nextVisited = visited.union([fork.id])
+            let subforks = (forksBySource[fork.id] ?? []).filter { !nextVisited.contains($0.id) }
+            let isLast = index == direct.count - 1 && endsParentConnector
+            items.append(SidebarItem(
+                id: SidebarItem.id(for: fork),
+                kind: .fork(fork, rootParentID: rootParentID, depth: depth, isLast: isLast, hasSubforks: !subforks.isEmpty)
+            ))
+            items.append(contentsOf: forkItems(
+                under: fork,
+                forksBySource: forksBySource,
+                rootParentID: rootParentID,
+                depth: depth + 1,
+                endsParentConnector: true,
+                visited: nextVisited
+            ))
         }
         return items
     }
@@ -538,6 +631,28 @@ struct SidebarView: View {
     private func fold(_ parentID: UUID?) {
         guard let parentID else { return }
         withAnimation(Chrome.panelSlide) { model.toggleHelpersFold(parentID) }
+    }
+
+    private func foldForks(_ sourceID: UUID?) {
+        guard let sourceID else { return }
+        withAnimation(Chrome.panelSlide) { model.toggleForksFold(sourceID) }
+    }
+
+    private func foldChildren(of threadID: UUID, hasHelpers: Bool, hasForks: Bool) {
+        withAnimation(Chrome.panelSlide) {
+            if hasHelpers && hasForks {
+                let live = model.thread(threadID)
+                let shouldFold = !(live?.foldsHelpers ?? false) || !(live?.foldsForks ?? false)
+                model.updateThread(threadID) {
+                    $0.foldsHelpers = shouldFold
+                    $0.foldsForks = shouldFold
+                }
+            } else if hasHelpers {
+                model.toggleHelpersFold(threadID)
+            } else if hasForks {
+                model.toggleForksFold(threadID)
+            }
+        }
     }
 
     private nonisolated static func windowFrame(_ proxy: GeometryProxy) -> CGRect {
@@ -569,9 +684,15 @@ struct SidebarView: View {
             if index > 0 {
                 items.append(SidebarItem(id: "gap-\(project.id)", kind: .gap(Chrome.groupGap)))
             }
+            let shown = model.threads.filter { $0.projectID == project.id && $0.isStandaloneListCandidate }
+            let visibleSources = Set(shown.filter { !$0.isSettled }.map(\.id))
+                .union(model.visibleThreadModeHeadIDs(in: shown))
+            let forksBySource = SidebarForkLayout.forksBySource(in: shown, visibleSources: visibleSources)
             let projectThreads = model.threads(in: project)
             // The count a folded project shows: its threads and everything under them.
-            let count = projectThreads.reduce(0) { $0 + 1 + (helpers[$1.id]?.count ?? 0) }
+            let count = projectThreads.reduce(0) { total, thread in
+                total + 1 + (helpers[thread.id]?.count ?? 0)
+            } + forksBySource.values.reduce(0) { $0 + $1.count }
             items.append(SidebarItem(id: "project-\(project.id)", kind: .project(project, count: count)))
             guard project.isExpanded else { continue }
             // The settled threads close the project's list (see `threads(in:)`), a small
@@ -597,11 +718,15 @@ struct SidebarView: View {
                 }
                 hasOpen = hasOpen || !thread.isSettled
                 let own = helpers[thread.id] ?? []
+                let ownForks = forksBySource[thread.id] ?? []
+                let hasHelpers = !thread.isSettled && !own.isEmpty
+                let hasForks = !thread.isSettled && !ownForks.isEmpty
                 items.append(SidebarItem(
                     id: SidebarItem.id(for: thread),
-                    kind: .thread(thread, projectName: nil, projectIcon: nil, peers: nil, hasHelpers: !thread.isSettled && !own.isEmpty)
+                    kind: .thread(thread, projectName: nil, projectIcon: nil, peers: nil, hasHelpers: hasHelpers, hasForks: hasForks)
                 ))
-                items.append(contentsOf: helperItems(under: thread, helpers: own))
+                items.append(contentsOf: helperItems(under: thread, helpers: own, forksBySource: forksBySource, hasFollowingForks: hasForks))
+                items.append(contentsOf: forkItems(under: thread, forksBySource: forksBySource, rootParentID: thread.id, visited: [thread.id]))
             }
         }
         return items
@@ -614,26 +739,35 @@ struct SidebarView: View {
         // A helper whose parent is here sits under it (see helperItems); one whose parent is
         // gone or archived stands on its own.
         let shownIDs = Set(shown.map(\.id))
-        let active = shown.filter { $0.parentThreadID.map { !shownIDs.contains($0) } ?? true }
+        let standaloneCandidates = shown.filter { $0.parentThreadID.map { !shownIDs.contains($0) } ?? true }
+        let visibleSources = Set(standaloneCandidates.filter { !$0.isSettled }.map(\.id))
+            .union(model.visibleThreadModeHeadIDs(in: standaloneCandidates))
+        let forksBySource = SidebarForkLayout.forksBySource(
+            in: standaloneCandidates.filter { !needsAttention($0) },
+            visibleSources: visibleSources
+        )
+        let active = standaloneCandidates.filter {
+            needsAttention($0) || !SidebarForkLayout.isNested($0, visibleSources: visibleSources)
+        }
         // A settled thread stays among the settled whatever it is up to.
         let attention = Self.placed(active.filter { needsAttention($0) && !$0.isSettled })
         let rest = active.filter { !needsAttention($0) || $0.isSettled }
         var items: [SidebarItem] = []
         if !attention.isEmpty {
             items.append(SidebarItem(id: "attention", kind: .header("Needs attention", isFirst: true)))
-            items.append(contentsOf: activityThreadItems(attention, helpers: helpers))
+            items.append(contentsOf: activityThreadItems(attention, helpers: helpers, forksBySource: forksBySource))
         }
         // Open pinned threads sit above the day groups, in the activity sort's order.
         let open = rest.filter { !$0.isSettled }
         let pinned = Self.placed(open.filter(\.isPinned))
         if !pinned.isEmpty {
             items.append(SidebarItem(id: "day-Pinned", kind: .header("Pinned", isFirst: items.isEmpty)))
-            items.append(contentsOf: activityThreadItems(pinned, helpers: helpers))
+            items.append(contentsOf: activityThreadItems(pinned, helpers: helpers, forksBySource: forksBySource))
         }
         for group in Self.activityGroups(open.filter { !$0.isPinned }) {
             // Without an attention section the day header is the first row, so it takes the tighter top padding.
             items.append(SidebarItem(id: "day-\(group.title)", kind: .header(group.title, isFirst: items.isEmpty)))
-            items.append(contentsOf: activityThreadItems(group.threads, helpers: helpers))
+            items.append(contentsOf: activityThreadItems(group.threads, helpers: helpers, forksBySource: forksBySource))
         }
         // The settled threads sit under everything, whatever day they were last active,
         // latest settled first, under a header that folds them away. They keep their
@@ -647,7 +781,7 @@ struct SidebarView: View {
                     let compact = model.settings.activityThreadStyle == .icon
                     items.append(SidebarItem(
                         id: SidebarItem.id(for: thread),
-                        kind: .thread(thread, projectName: compact ? nil : (project?.name ?? ""), projectIcon: activityMark(project, compact: compact), peers: nil, hasHelpers: false)
+                        kind: .thread(thread, projectName: compact ? nil : (project?.name ?? ""), projectIcon: activityMark(project, compact: compact), peers: nil, hasHelpers: false, hasForks: false)
                     ))
                 }
             }
@@ -655,18 +789,26 @@ struct SidebarView: View {
         return items
     }
 
-    /// Threads of one activity group, each with the helpers under it. A thread can be dragged
-    /// to another place within its own group; its helpers follow it.
-    private func activityThreadItems(_ threads: [ChatThread], helpers: [UUID: [ChatThread]]) -> [SidebarItem] {
+    /// Threads of one activity group, each with the helpers and forks under it. A thread can be dragged
+    /// to another place within its own group; its helpers and forks follow it.
+    private func activityThreadItems(
+        _ threads: [ChatThread],
+        helpers: [UUID: [ChatThread]],
+        forksBySource: [UUID: [ChatThread]] = [:]
+    ) -> [SidebarItem] {
         let peers = threads.map(\.id)
         return threads.flatMap { thread in
             let own = helpers[thread.id] ?? []
+            let ownForks = forksBySource[thread.id] ?? []
+            let hasHelpers = !thread.isSettled && !own.isEmpty
+            let hasForks = !thread.isSettled && !ownForks.isEmpty
             let project = model.project(thread.projectID)
             let compact = model.settings.activityThreadStyle == .icon
             return [SidebarItem(
                 id: thread.id.uuidString,
-                kind: .thread(thread, projectName: compact ? nil : (project?.name ?? ""), projectIcon: activityMark(project, compact: compact), peers: peers, hasHelpers: !thread.isSettled && !own.isEmpty)
-            )] + helperItems(under: thread, helpers: own)
+                kind: .thread(thread, projectName: compact ? nil : (project?.name ?? ""), projectIcon: activityMark(project, compact: compact), peers: peers, hasHelpers: hasHelpers, hasForks: hasForks)
+            )] + helperItems(under: thread, helpers: own, forksBySource: forksBySource, hasFollowingForks: hasForks)
+                + forkItems(under: thread, forksBySource: forksBySource, rootParentID: thread.id, visited: [thread.id])
         }
     }
 
@@ -760,7 +902,13 @@ struct SidebarView: View {
                 ProjectRow(snapshot: result.project, count: result.count, togglesExpansion: false)
                 // Keyed like the main list, so a thread settled from here changes rows too.
                 ForEach(result.threads, id: \.sidebarItemID) { thread in
-                    threadRow(thread, projectName: nil, projectIcon: nil, hasHelpers: !thread.isSettled && !(helpers[thread.id] ?? []).isEmpty)
+                    threadRow(
+                        thread,
+                        projectName: nil,
+                        projectIcon: nil,
+                        hasHelpers: !thread.isSettled && !(helpers[thread.id] ?? []).isEmpty,
+                        hasForks: !thread.isSettled && !model.forks(of: thread.id).isEmpty
+                    )
                 }
             }
         }
@@ -790,7 +938,8 @@ struct SidebarView: View {
         return itemCache.search(for: key) { titles in
             let needle = query.lowercased()
             return model.projects.compactMap { project in
-                let all = model.threads(in: project).flatMap { [$0] + (helpers[$0.id] ?? []) }
+                let shown = model.threads.filter { $0.projectID == project.id && $0.isStandaloneListCandidate }
+                let all = shown.flatMap { [$0] + (helpers[$0.id] ?? []) }
                 let threads = project.name.lowercased().contains(needle)
                     ? all
                     : all.filter { titles[$0.id]?.contains(needle) ?? $0.title.lowercased().contains(needle) }
@@ -805,9 +954,9 @@ struct SidebarView: View {
     /// layout, within its group in the activity layout. The list's one gesture drives it
     /// (see `body`), ahead of the row's own click, so a drag never selects the thread on
     /// release; a plain click still does. The row only lifts and follows here.
-    private func reorderableRow(_ thread: ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]?, hasHelpers: Bool) -> some View {
+    private func reorderableRow(_ thread: ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]?, hasHelpers: Bool, hasForks: Bool) -> some View {
         let isDragged = drag.id == thread.id
-        return threadRow(thread, projectName: projectName, projectIcon: projectIcon, hasHelpers: hasHelpers, isDragged: isDragged)
+        return threadRow(thread, projectName: projectName, projectIcon: projectIcon, hasHelpers: hasHelpers, hasForks: hasForks, isDragged: isDragged)
             .offset(y: isDragged ? drag.visualOffset : 0)
             .zIndex(isDragged ? 1 : 0)
     }
@@ -869,7 +1018,7 @@ struct SidebarView: View {
         if model.settings.sidebarActivityView {
             let placements = threadPlacements
             for item in listItems(placements: placements, helpers: helpersByParent(placements: placements)) {
-                if case .thread(let thread, _, _, let peers, _) = item.kind, thread.id == id, let peers {
+                if case .thread(let thread, _, _, let peers, _, _) = item.kind, thread.id == id, let peers {
                     return (peers, peers)
                 }
             }
@@ -879,17 +1028,37 @@ struct SidebarView: View {
         return (model.threads(in: project).filter { !$0.isSettled }.map(\.id), nil)
     }
 
-    /// Each peer's slot: its row, the helper rows or folded line under it, and the list's
+    /// Each peer's slot: its row, the helper/fork rows or folded line under it, and the list's
     /// spacing after each. In thread mode each provider group adds its header, and each
     /// open group's Hydra heads take their own rows. A folded group keeps the header only.
     private func slotHeights(for order: [UUID]) -> [UUID: CGFloat] {
         let grouped = helpersByParent(placements: threadPlacements)
+        let shown = model.threads.filter { !$0.isArchived && !$0.isInPanel }
+        let visibleSources = Set(shown.filter { !$0.isSettled }.map(\.id))
+            .union(model.visibleThreadModeHeadIDs(in: shown))
+        let forksBySource = SidebarForkLayout.forksBySource(in: shown, visibleSources: visibleSources)
+
+        func forkSubtreeHeight(under source: ChatThread, visited: Set<UUID>) -> CGFloat {
+            guard !source.isSettled else { return 0 }
+            let direct = (forksBySource[source.id] ?? []).filter { !visited.contains($0.id) }
+            guard !direct.isEmpty else { return 0 }
+            if source.foldsForks {
+                return (rowHeights.values["forks-\(source.id)"] ?? ThreadRowMetrics.helperHeight) + 1
+            }
+            var total: CGFloat = 0
+            for fork in direct {
+                total += (rowHeights.values[SidebarItem.id(for: fork)] ?? ThreadRowMetrics.helperHeight) + 1
+                total += forkSubtreeHeight(under: fork, visited: visited.union([fork.id]))
+            }
+            return total
+        }
+
         var heights: [UUID: CGFloat] = [:]
         for id in order {
             var height = (rowHeights.values[id.uuidString] ?? Chrome.rowHeight) + 1
             let helpers = grouped[id] ?? []
+            let thread = model.thread(id)
             if !helpers.isEmpty {
-                let thread = model.thread(id)
                 if thread?.foldsHelpers == true {
                     height += (rowHeights.values["helpers-\(id)"] ?? ThreadRowMetrics.helperHeight) + 1
                 } else {
@@ -905,6 +1074,7 @@ struct SidebarView: View {
                             guard !model.settings.isSidebarGroupCollapsed(parent: id, provider: group.provider) else { continue }
                             for head in group.heads {
                                 height += (rowHeights.values[head.id.uuidString] ?? ThreadRowMetrics.headRowHeight) + 1
+                                height += forkSubtreeHeight(under: head, visited: [id, head.id])
                             }
                         }
                     } else {
@@ -917,6 +1087,9 @@ struct SidebarView: View {
                         }
                     }
                 }
+            }
+            if let thread {
+                height += forkSubtreeHeight(under: thread, visited: [id])
             }
             heights[id] = height
         }
@@ -937,8 +1110,8 @@ struct SidebarView: View {
         }
     }
 
-    private func threadRow(_ thread: ChatThread, projectName: String?, projectIcon: ProjectIcon?, hasHelpers: Bool, isDragged: Bool = false) -> some View {
-        // A thread with helpers under it gets the fold button; a settled one shows none.
+    private func threadRow(_ thread: ChatThread, projectName: String?, projectIcon: ProjectIcon?, hasHelpers: Bool, hasForks: Bool = false, isDragged: Bool = false) -> some View {
+        // A thread with helpers or forks under it gets the fold button; a settled one shows none.
         // `.equatable()` skips the parent's re-evaluation for rows whose value inputs did
         // not change; the row still observes the model's per-thread cells inside its body.
         return archivePopover(for: thread, on: renamePopover(for: thread, on: deletePopover(for: thread, on: SidebarThreadRow(
@@ -949,7 +1122,9 @@ struct SidebarView: View {
             isDragged: isDragged,
             // The popover is another window: no glide can cross into the main one from it.
             listFrame: inPopover ? nil : listFrame,
-            onToggleFold: hasHelpers ? { fold(thread.id) } : nil,
+            hasHelpers: hasHelpers,
+            hasForks: hasForks,
+            onToggleFold: (hasHelpers || hasForks) ? { foldChildren(of: thread.id, hasHelpers: hasHelpers, hasForks: hasForks) } : nil,
             onRename: {
                 // The live record: the item's snapshot does not follow a title change.
                 let live = model.thread(thread.id) ?? thread
@@ -1119,6 +1294,33 @@ enum SidebarHeadRow: Equatable {
     }
 }
 
+/// Pure fork-nesting and ordering rules shared between AppModel and SidebarView.
+enum SidebarForkLayout {
+    static func isNested(_ thread: ChatThread, visibleSources: Set<UUID>) -> Bool {
+        guard thread.isStandaloneListCandidate, !thread.isSettled, !thread.isPinned,
+              let sourceID = thread.forkedFromThreadID else { return false }
+        return visibleSources.contains(sourceID)
+    }
+
+    static func forksBySource(in threads: [ChatThread], visibleSources: Set<UUID>) -> [UUID: [ChatThread]] {
+        var grouped: [UUID: [ChatThread]] = [:]
+        for thread in threads where isNested(thread, visibleSources: visibleSources) {
+            guard let sourceID = thread.forkedFromThreadID else { continue }
+            grouped[sourceID, default: []].append(thread)
+        }
+        return grouped.mapValues { list in
+            list.sorted { lhs, rhs in
+                switch (lhs.sortOrder, rhs.sortOrder) {
+                case let (left?, right?) where left != right: return left < right
+                case (nil, .some): return true
+                case (.some, nil): return false
+                default: return lhs.createdAt > rhs.createdAt
+                }
+            }
+        }
+    }
+}
+
 /// Groups a parent's Hydra heads by provider for the thread-mode sidebar. Providers
 /// lead in the order their first head has in `orderedHeads` (running first, then
 /// newest). Heads of one provider stay in that order. The connector is one line down
@@ -1149,6 +1351,7 @@ enum SidebarHeadGrouping {
     static func threadModeRows(
         plain: [ChatThread],
         heads: [ChatThread],
+        endsOnLastRow: Bool = true,
         isCollapsed: (ProviderKind) -> Bool
     ) -> [SidebarHeadRow] {
         var rows: [SidebarHeadRow] = plain.map { .plain($0.id, isLast: false) }
@@ -1159,7 +1362,7 @@ enum SidebarHeadGrouping {
                 rows.append(.head(head.id, isLast: false))
             }
         }
-        if let last = rows.indices.last {
+        if endsOnLastRow, let last = rows.indices.last {
             rows[last] = rows[last].endingConnector()
         }
         return rows
@@ -1183,14 +1386,18 @@ private struct SidebarItem: Identifiable {
         /// it is the last row still shown. The fold itself lives in settings.
         case headGroup(parent: UUID, provider: ProviderKind, count: Int, endsConnector: Bool)
         /// A thread, with its project's name in the activity layout, the threads it can be
-        /// reordered among, and whether it has helpers to fold away.
-        case thread(ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]?, hasHelpers: Bool)
+        /// reordered among, and whether it has helpers or forks to fold away.
+        case thread(ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]?, hasHelpers: Bool, hasForks: Bool)
         /// A helper under its parent thread; the last one ends the connector.
         case helper(ChatThread, isLast: Bool)
-        /// The parent's Hydra heads as glyph cards, ending the connector.
-        case headCards(parent: ChatThread, heads: [ChatThread])
+        /// The parent's Hydra heads as glyph cards.
+        case headCards(parent: ChatThread, heads: [ChatThread], endsConnector: Bool)
         /// A parent's folded helpers, as one line that unfolds them.
-        case helperStub(parent: ChatThread, helpers: [ChatThread])
+        case helperStub(parent: ChatThread, helpers: [ChatThread], endsConnector: Bool)
+        /// A thread forked from a visible source, nested beneath it with a connector.
+        case fork(ChatThread, rootParentID: UUID, depth: Int, isLast: Bool, hasSubforks: Bool)
+        /// A source's folded forks, as one line that unfolds them.
+        case forkStub(source: ChatThread, forks: [ChatThread], rootParentID: UUID, depth: Int, isLast: Bool)
     }
 
     let id: String
@@ -1458,9 +1665,10 @@ private enum ThreadRowMetrics {
         let rows = max(1, rows)
         return 2 * headCardPadding + CGFloat(rows) * headGlyphSize + CGFloat(rows - 1) * headRowGap
     }
-    /// A head row in thread mode: slightly taller than the helper row so it has room
-    /// for the animated working indicator with task and status.
+    /// A thread in thread mode has a slightly taller row than a plain helper row.
     static let headRowHeight: CGFloat = 28
+    /// Additional horizontal step per deeper fork nesting level (under a head or another fork).
+    static let forkIndentStep: CGFloat = 22
 }
 
 /// A helper under the thread it was spawned from: one small line, joined to its parent by a
@@ -1770,6 +1978,7 @@ private struct HeadCardsRow: View {
     @Environment(AppModel.self) private var model
     let parentSnapshot: ChatThread
     let headSnapshots: [ChatThread]
+    var endsConnector: Bool = true
     let menuRequests: SidebarMenuRequests
     let onFold: () -> Void
 
@@ -1803,7 +2012,7 @@ private struct HeadCardsRow: View {
         let rows = Self.chunk(visible, by: perRow)
         let cardRows = rows.count + (capped ? 1 : 0)
         HStack(spacing: 0) {
-            HelperConnector(endsHere: true, action: onFold)
+            HelperConnector(endsHere: endsConnector, action: onFold)
                 .frame(
                     width: ThreadRowMetrics.connectorWidth,
                     height: ThreadRowMetrics.headCardHeight(rows: cardRows)
@@ -1889,15 +2098,19 @@ private struct HeadCardsRow: View {
     }
 }
 
-/// A parent's folded helpers as one small line: the connector's stub, a chevron and their
-/// count, with a pulse when any of them is still working. Clicking it unfolds them.
+/// A parent's folded helpers or forks as one small line: the connector's stub, a chevron and
+/// their count, with a pulse when any of them is still working. Clicking it unfolds them.
 private struct HelperStubRow: View {
     @Environment(AppModel.self) private var model
     /// The parent as the list last built it; `parent` below is the live record.
     let parentSnapshot: ChatThread
-    /// Handed in by the list, which groups every helper once per pass; the body reads each
+    /// Handed in by the list, which groups every child once per pass; the body reads each
     /// one's live record through the model's per-thread cell.
     let helperSnapshots: [ChatThread]
+    var depth: Int = 0
+    var endsConnector: Bool = true
+    var nounOverride: String? = nil
+    var hideWithID: UUID? = nil
     let action: () -> Void
 
     @State private var isHovering = false
@@ -1915,16 +2128,17 @@ private struct HelperStubRow: View {
             let runtime = model.existingRuntime(for: helper.id)
             return runtime?.isRunning == true || runtime?.isHydraMerging == true || !(runtime?.backgroundTasks.isEmpty ?? true)
         }
-        // A team of heads is called that; merges alone stay "helpers".
-        let noun = if helpers.allSatisfy(\.isHydraHead) { "head" }
-            else { "helper" }
-        // A helper goes out of sight the moment its parent's ghost takes off, so it never
-        // lingers under the rows closing up.
-        let isHidden = RowGlideAnimator.shared.isHiding(parentSnapshot.id)
+        // A team of heads is called that; forks use "fork"; merges alone stay "helpers".
+        let noun = nounOverride ?? (helpers.allSatisfy(\.isHydraHead) ? "head" : "helper")
+        // A child row goes out of sight the moment its top-level parent's ghost takes off.
+        let isHidden = RowGlideAnimator.shared.isHiding(hideWithID ?? parentSnapshot.id)
         let shape = RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
         Button(action: action) {
             HStack(spacing: 0) {
-                HelperConnectorShape(endsHere: true)
+                if depth > 0 {
+                    Color.clear.frame(width: CGFloat(depth) * ThreadRowMetrics.forkIndentStep, height: ThreadRowMetrics.helperHeight)
+                }
+                HelperConnectorShape(endsHere: endsConnector)
                     .stroke(HelperConnector.color(hovering: isHovering), style: HelperConnector.style)
                     .frame(width: ThreadRowMetrics.connectorWidth, height: ThreadRowMetrics.helperHeight)
                 HStack(spacing: 5) {
@@ -1959,6 +2173,116 @@ private struct HelperStubRow: View {
     }
 }
 
+/// Nested row for a forked thread shown directly under its source parent or Hydra head.
+private struct SidebarForkRow: View, Equatable {
+    @Environment(AppModel.self) private var model
+    let snapshot: ChatThread
+    private var thread: ChatThread { model.thread(snapshot.id) ?? snapshot }
+    let depth: Int
+    let isLast: Bool
+    let hasSubforks: Bool
+    let rootParentID: UUID
+    let menuRequests: SidebarMenuRequests
+    let onFoldSource: () -> Void
+    var onToggleSubforks: (() -> Void)?
+    let onRename: () -> Void
+    let onDelete: () -> Void
+
+    @State private var isHovering = false
+    @State private var isMenuPresented = false
+
+    nonisolated static func == (lhs: SidebarForkRow, rhs: SidebarForkRow) -> Bool {
+        lhs.snapshot.id == rhs.snapshot.id
+            && lhs.snapshot.title == rhs.snapshot.title
+            && lhs.snapshot.updatedAt == rhs.snapshot.updatedAt
+            && lhs.snapshot.isPinned == rhs.snapshot.isPinned
+            && lhs.snapshot.isSettled == rhs.snapshot.isSettled
+            && lhs.snapshot.foldsForks == rhs.snapshot.foldsForks
+            && lhs.depth == rhs.depth
+            && lhs.isLast == rhs.isLast
+            && lhs.hasSubforks == rhs.hasSubforks
+    }
+
+    var body: some View {
+        let isSelected = model.isSelected(thread.id)
+        let showsActions = isHovering || isMenuPresented
+        let showsFold = showsActions && onToggleSubforks != nil
+        let isHidden = RowGlideAnimator.shared.isHiding(rootParentID)
+        let shape = RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
+        HStack(spacing: 0) {
+            if depth > 0 {
+                Color.clear.frame(width: CGFloat(depth) * ThreadRowMetrics.forkIndentStep, height: ThreadRowMetrics.helperHeight)
+            }
+            HelperConnector(endsHere: isLast, helpText: "Hide forks", action: onFoldSource)
+                .frame(width: ThreadRowMetrics.connectorWidth, height: ThreadRowMetrics.helperHeight)
+            Button {
+                model.selectedThreadID = thread.id
+            } label: {
+                HStack(spacing: 5) {
+                    ProviderIcon(provider: thread.provider, size: 12)
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(Chrome.secondaryText.opacity(0.8))
+                    Text(verbatim: thread.title)
+                        .font(.system(size: 12, weight: isSelected || thread.hasUnread ? .medium : .regular))
+                        .foregroundStyle(Chrome.primaryText.opacity(isSelected ? 0.96 : 0.85))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                }
+                .padding(.leading, 6)
+                .padding(.trailing, Chrome.rowHorizontalPadding + (showsActions ? (showsFold ? 38 : 20) : 18))
+                .frame(height: ThreadRowMetrics.helperHeight)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background {
+                    shape
+                        .fill(isSelected ? Chrome.overlay(0.12) : (isHovering ? Chrome.overlay(0.06) : Color.clear))
+                        .animation(Chrome.hover, value: isSelected)
+                }
+                .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .overlay(alignment: .trailing) {
+                HStack(spacing: 2) {
+                    if showsFold, let onToggleSubforks {
+                        let folded = thread.foldsForks
+                        Button(action: onToggleSubforks) {
+                            RowAccessoryIcon(folded ? "chevron.right" : "chevron.down")
+                        }
+                        .buttonStyle(.plain)
+                        .help(folded ? "Show forks" : "Hide forks")
+                        .accessibilityLabel(Text(folded ? "Show forks" : "Hide forks"))
+                    }
+                    if showsActions {
+                        RowActionsButton(actions: ThreadActions.make(model: model, thread: thread, onRename: onRename, onDelete: onDelete), isPresented: $isMenuPresented)
+                    } else {
+                        ActivityStatus(thread: thread)
+                    }
+                }
+                .padding(.trailing, 6)
+            }
+            .onHover { hovering in
+                withAnimation(Chrome.hover) { isHovering = hovering }
+                if hovering { model.warmDocuments([thread.id]) }
+            }
+            .contextMenu { [thread, model, menuRequests] in
+                let threadSnapshot = thread
+                let modelSnapshot = model
+                let requestsSnapshot = menuRequests
+                let settleFirstSnapshot = modelSnapshot.settings.threadFinishAction == .settle
+                RowActionMenuButtons(actions: ThreadActions.makeContextMenu(
+                    model: modelSnapshot,
+                    thread: threadSnapshot,
+                    settleFirst: settleFirstSnapshot,
+                    requests: requestsSnapshot
+                ))
+            }
+            .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : .isButton)
+        }
+        .opacity(isHidden ? 0 : 1)
+    }
+}
+
 /// A helper row or the folded line under a thread being dragged moves with it, lifted the
 /// same way, so the thread and its helpers travel as one block.
 private struct RidesWithDraggedParent: ViewModifier {
@@ -1973,10 +2297,11 @@ private struct RidesWithDraggedParent: ViewModifier {
     }
 }
 
-/// The dotted connector beside a helper's row: down from the row above, and a tick to the
-/// row. Where the helpers end it stops at the tick. The whole column folds the helpers away.
+/// The dotted connector beside a helper or fork row: down from the row above, and a tick to
+/// the row. Where the children end it stops at the tick. The whole column folds them away.
 private struct HelperConnector: View {
     let endsHere: Bool
+    var helpText: String = "Hide helpers"
     let action: () -> Void
 
     @State private var isHovering = false
@@ -1996,8 +2321,8 @@ private struct HelperConnector: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
-        .help("Hide helpers")
-        .accessibilityLabel(Text("Hide helpers"))
+        .help(helpText)
+        .accessibilityLabel(Text(helpText))
     }
 }
 
@@ -2044,7 +2369,9 @@ private struct SidebarThreadRow: View, Equatable {
     var isDragged = false
     /// The list's frame in the window, for the glide; nil where no glide can show.
     var listFrame: FrameHolder?
-    /// Folds the helpers under this thread away or brings them back; nil when it has none.
+    var hasHelpers = false
+    var hasForks = false
+    /// Folds the helpers/forks under this thread away or brings them back; nil when it has none.
     var onToggleFold: (() -> Void)?
     let onRename: () -> Void
     let onDelete: () -> Void
@@ -2141,18 +2468,18 @@ private struct SidebarThreadRow: View, Equatable {
             }
             .padding(.trailing, 6)
         }
-        // The helpers under the thread fold away and come back from here, as they do from the
-        // connector beside them. The button sits before the check (or the archive) and the ellipsis.
+        // The helpers or forks under the thread fold away and come back from here, as they do from
+        // the connector beside them. The button sits before the check (or the archive) and the ellipsis.
         .overlay(alignment: .trailing) {
             if showsFold, let onToggleFold {
-                let folded = thread.foldsHelpers
+                let folded = (!hasHelpers || thread.foldsHelpers) && (!hasForks || thread.foldsForks)
                 Button(action: onToggleFold) {
                     RowAccessoryIcon(folded ? "chevron.right" : "chevron.down")
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, ThreadRowMetrics.foldInset)
-                .help(folded ? "Show helpers" : "Hide helpers")
-                .accessibilityLabel(Text(folded ? "Show helpers" : "Hide helpers"))
+                .help(folded ? "Show nested threads" : "Hide nested threads")
+                .accessibilityLabel(Text(folded ? "Show nested threads" : "Hide nested threads"))
             }
         }
         .onHover { hovering in
@@ -2230,6 +2557,8 @@ private struct SidebarThreadRow: View, Equatable {
                 && lhs.snapshot.isSettled == rhs.snapshot.isSettled
                 && lhs.projectName == rhs.projectName
                 && lhs.isDragged == rhs.isDragged
+                && lhs.hasHelpers == rhs.hasHelpers
+                && lhs.hasForks == rhs.hasForks
                 && (lhs.onToggleFold != nil) == (rhs.onToggleFold != nil)
         }
     }
@@ -2527,14 +2856,14 @@ private struct ThreadBadge: View {
 /// strongly: it belongs to the list, so nothing of a row hangs off it, and there is no
 /// cycle back to the menu. Owned by the list's @State, touched on the main thread only.
 @Observable
-private final class SidebarMenuRequests {
+final class SidebarMenuRequests {
     var rename: ChatThread?
     var delete: ChatThread?
 }
 
 /// What a thread row offers from its ellipsis popover and its context menu, in both sidebar layouts.
 @MainActor
-private enum ThreadActions {
+enum ThreadActions {
     static func make(
         model: AppModel,
         thread: ChatThread,
@@ -2553,6 +2882,9 @@ private enum ThreadActions {
                 }
             })
         }
+        items.append(RowAction(title: "Fork", symbol: "arrow.triangle.branch") {
+            withAnimation(Chrome.panelSlide) { _ = model.fork(thread.id) }
+        })
         // Forwarding starts a new thread that continues this one, at the same place in
         // the list rather than under the settle/archive group.
         items.append(RowAction(title: "Forward to new thread", symbol: "arrowshape.turn.up.right") {
@@ -2617,6 +2949,10 @@ private enum ThreadActions {
                 }
             })
         }
+        items.append(RowAction(title: "Fork", symbol: "arrow.triangle.branch") { [weak model, threadID] in
+            guard let model else { return }
+            withAnimation(Chrome.panelSlide) { _ = model.fork(threadID) }
+        })
         // Forwarding starts a new thread that continues this one, at the same place in
         // the list rather than under the settle/archive group.
         items.append(RowAction(title: "Forward to new thread", symbol: "arrowshape.turn.up.right") { [weak model, threadID] in
@@ -2933,6 +3269,7 @@ private final class PlacementCache {
         let projectID: UUID
         let provider: ProviderKind
         let parentThreadID: UUID?
+        let forkedFromThreadID: UUID?
         let isArchived: Bool
         let isInPanel: Bool
         let isSettled: Bool
@@ -2944,6 +3281,8 @@ private final class PlacementCache {
         let createdAt: Date
         let updatedAt: Date
         let foldsHelpers: Bool
+        let foldsForks: Bool
+        let hydraThreadMode: Bool
         let isHydraHead: Bool
         let hydraIndex: Int?
         let hasUnread: Bool
@@ -2953,6 +3292,7 @@ private final class PlacementCache {
             projectID = thread.projectID
             provider = thread.provider
             parentThreadID = thread.parentThreadID
+            forkedFromThreadID = thread.forkedFromThreadID
             isArchived = thread.isArchived
             isInPanel = thread.isInPanel
             isSettled = thread.isSettled
@@ -2964,6 +3304,8 @@ private final class PlacementCache {
             createdAt = thread.createdAt
             updatedAt = thread.updatedAt
             foldsHelpers = thread.foldsHelpers
+            foldsForks = thread.foldsForks
+            hydraThreadMode = thread.hydraThreadMode
             isHydraHead = thread.isHydraHead
             hydraIndex = thread.hydra?.index
             hasUnread = thread.hasUnread
@@ -2992,6 +3334,7 @@ private struct ThreadPlacement: Equatable {
     let projectID: UUID
     let provider: ProviderKind
     let parentThreadID: UUID?
+    let forkedFromThreadID: UUID?
     let isArchived: Bool
     let isInPanel: Bool
     let isSettled: Bool
@@ -3004,6 +3347,8 @@ private struct ThreadPlacement: Equatable {
     let createdAt: Date
     let updatedAt: Date
     let foldsHelpers: Bool
+    let foldsForks: Bool
+    let hydraThreadMode: Bool
     let isHydraHead: Bool
     let hydraIndex: Int?
     let hasUnread: Bool
@@ -3013,6 +3358,7 @@ private struct ThreadPlacement: Equatable {
         projectID = thread.projectID
         provider = thread.provider
         parentThreadID = thread.parentThreadID
+        forkedFromThreadID = thread.forkedFromThreadID
         isArchived = thread.isArchived
         isInPanel = thread.isInPanel
         isSettled = thread.isSettled
@@ -3024,6 +3370,8 @@ private struct ThreadPlacement: Equatable {
         createdAt = thread.createdAt
         updatedAt = thread.updatedAt
         foldsHelpers = thread.foldsHelpers
+        foldsForks = thread.foldsForks
+        hydraThreadMode = thread.hydraThreadMode
         isHydraHead = thread.isHydraHead
         hydraIndex = thread.hydra?.index
         hasUnread = thread.hasUnread

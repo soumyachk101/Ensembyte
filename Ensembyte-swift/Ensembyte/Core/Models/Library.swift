@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation and the provider, interaction, and Hydra value models.
- * [OUTPUT]: Defines projects, the library snapshot, continuation source lineage (`handoffSourceThreadID`), and the ownership and approval evidence saved with turns.
+ * [OUTPUT]: Defines projects, the library snapshot, continuation source lineage (`handoffSourceThreadID`), fork lineage (`forkedFromThreadID`, `foldsForks`), and the ownership and approval evidence saved with turns.
  * [POS]: Supplies persisted library data to Storage and project state to App.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -246,6 +246,15 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
     /// The exhausted thread this continuation thread was spawned from so Hydra unmerged head
     /// landings remain eligible across manual or automatic account switches without sibling locks.
     var handoffSourceThreadID: UUID? = nil
+    /// Source thread or Hydra head this thread was forked from; cleared when that source is deleted.
+    var forkedFromThreadID: UUID? = nil
+    /// Whether forked child threads under this thread render expanded in the sidebar.
+    /// Defaults to true so a newly created fork appears immediately; persisted across relaunches.
+    var expandsForks = true
+    var foldsForks: Bool {
+        get { !expandsForks }
+        set { expandsForks = !newValue }
+    }
     /// Whether the helper is showing in its parent's floating panel. While it is, it is kept
     /// out of the sidebar, the palette, the recent picks and the unread count.
     var isInPanel = false
@@ -372,6 +381,8 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
         lastStatus = container.value(.lastStatus, default: nil)
         parentThreadID = container.value(.parentThreadID, default: nil)
         handoffSourceThreadID = container.value(.handoffSourceThreadID, default: nil)
+        forkedFromThreadID = container.value(.forkedFromThreadID, default: nil)
+        expandsForks = container.value(.expandsForks, default: true)
         isInPanel = container.value(.isInPanel, default: false)
         isVoiceSession = container.value(.isVoiceSession, default: false)
         expandsHelpers = container.value(.expandsHelpers, default: false)
