@@ -14,6 +14,7 @@
 - HydraGoalCheckpoint.swift records owned operations and exact verification evidence and identifies the prerequisite that blocks a task. Recovery retains a publication fence when a recorded request conflicts with the launch flag.
 - HydraTaskScheduler.swift validates dependencies and reserves capacity for live attempts.
 - IDECodeAnalysis.swift reuses line lexer state and emits UTF-16 syntax and outline ranges for a bounded native editor buffer.
+- LicenseNotice.swift defines authoritative `AppContact` endpoints, nonisolated `LicenseNoticeStore`, fenced-code-aware `TrademarkNoticeParser`, and strict canonical `LicenseContactRouter` URL/email validation.
 - Library.swift defines persistent projects and threads (including `handoffSourceThreadID` lineage across continuation switches). Legacy thread records can supply interruption evidence for older turns.
 - MCP.swift defines MCP transport, catalog, and connection models.
 - MCPCatalog.swift declares supported MCP server catalog entries.
