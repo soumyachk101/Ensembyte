@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation, Synchronization, StdioProcess, and CommitCredit for subprocess execution.
- * [OUTPUT]: Provides process launch checks, launch-bound descendant shutdown, command classification, and Git-specific environments.
+ * [OUTPUT]: Provides process launch checks, launch-gate revocation callbacks, launch-bound descendant shutdown, command classification, and Git-specific environments.
  * [POS]: Core process support shared by the app and its services.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -40,19 +40,34 @@ final class HydraPublicationLaunchGate: Sendable {
         var revoked = false
         var launched = false
         var processID: Int32?
+        var onRevoke: (@Sendable () -> Void)?
     }
 
     private let state = Mutex(State())
     var hasLaunched: Bool { state.withLock { $0.launched } }
 
+    func bindRevocation(_ handler: @escaping @Sendable () -> Void) {
+        let alreadyRevoked = state.withLock { state -> Bool in
+            if state.revoked { return true }
+            state.onRevoke = handler
+            return false
+        }
+        if alreadyRevoked {
+            handler()
+        }
+    }
+
     func revoke() {
-        let processID = state.withLock { state -> Int32? in
+        let (processID, handler) = state.withLock { state -> (Int32?, (@Sendable () -> Void)?) in
             state.revoked = true
-            return state.processID
+            let callback = state.onRevoke
+            state.onRevoke = nil
+            return (state.processID, callback)
         }
         if let processID, processID > 0 {
             _ = Darwin.kill(processID, SIGTERM)
         }
+        handler?()
     }
 
     func launch(processID: @autoclosure () -> Int32, _ body: () throws -> Void) throws {

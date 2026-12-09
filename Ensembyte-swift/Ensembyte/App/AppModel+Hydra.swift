@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider routes, thread runtimes, goal checkpoints, and Git worktrees.
- * [OUTPUT]: Prepares heads, resolves handoff ancestor unmerged teams, gates graph worktree and patch effects, validates Mission Control worktree reveal ownership, and excludes recovery-owned copies from startup cleanup.
+ * [OUTPUT]: Prepares heads, resolves handoff ancestor unmerged teams, records landing intent and pre/post-landing checkpoints, gates graph worktree and patch effects, validates Mission Control worktree reveal ownership, and excludes recovery-owned copies from startup cleanup.
  * [POS]: Connects the lead's thread to its heads and owns their checkout preparation.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -1332,6 +1332,26 @@ extension AppModel {
             expectedTree = predictedTree
             updateHydraHead(id) { $0.canStop = false }
         }
+        let patchPaths = patch.files.map(\.path)
+        let preDirtyPaths: [String]?
+        if patchPaths.isEmpty {
+            preDirtyPaths = []
+        } else if await checkoutGit.hasCommits() {
+            if let preTree = try? await checkoutGit.captureTree(paths: patchPaths),
+               let dirty = try? await checkoutGit.changedPaths(from: "HEAD", to: preTree) {
+                let patchSet = Set(patchPaths)
+                preDirtyPaths = dirty.filter { patchSet.contains($0) }.sorted()
+            } else {
+                // Fail closed when pre-landing checkout dirtiness cannot be determined.
+                preDirtyPaths = nil
+            }
+        } else {
+            let checkoutURL = URL(fileURLWithPath: checkout)
+            preDirtyPaths = patchPaths.filter {
+                FileManager.default.fileExists(atPath: checkoutURL.appendingPathComponent($0).path)
+            }.sorted()
+        }
+        var verifiedResultTree: String?
         do {
             landing.conflicts = try await checkoutGit.apply(patch.text, landingTarget: protectedTarget)
             if let protectedTarget, let expectedTree, let batchID = info.batchID,
@@ -1345,11 +1365,23 @@ extension AppModel {
                     HydraTreeCache.invalidate(checkout)
                     return landing
                 }
+                verifiedResultTree = tree
             }
             // Only a clean landing moves the base. With conflict markers in the checkout
             // the work is not settled, so the head keeps its whole diff: steered on, it
             // offers all of it again rather than leaving the unresolved part to nobody.
-            if landing.conflicts.isEmpty { updateHydraHead(id) { $0.baseTree = patch.after } }
+            if landing.conflicts.isEmpty {
+                updateHydraHead(id) { $0.baseTree = patch.after }
+                if !patchPaths.isEmpty {
+                    landing.preLandingDirtyPaths = preDirtyPaths
+                    landing.landedAt = .now
+                    if let verifiedResultTree {
+                        landing.landedCheckpoint = verifiedResultTree
+                    } else {
+                        landing.landedCheckpoint = try? await checkoutGit.captureTree(paths: patchPaths)
+                    }
+                }
+            }
         } catch let rejected as GitLandingTarget.Rejected {
             landing.error = rejected.localizedDescription
         } catch {

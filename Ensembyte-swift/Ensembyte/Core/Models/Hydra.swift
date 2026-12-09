@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation, SwiftUI, Core provider models, and Hydra delegation entry decoding.
- * [OUTPUT]: Provides Hydra configuration, head and merge state, codable delegation briefs, and the admission API.
+ * [OUTPUT]: Provides Hydra configuration, head and merge state, checkpoint-based merge ownership resolution, codable delegation briefs, and the admission API.
  * [POS]: Defines the Core contracts used by Hydra runtime and views.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -506,6 +506,12 @@ struct HydraLanding: Codable, Hashable, Sendable {
     /// Where the patch went when none of it could be applied.
     var patchPath: String?
     var error: String?
+    /// Git tree hash capturing the landed files in the target checkout right after clean application.
+    var landedCheckpoint: String?
+    /// Timestamp when the head's patch landed cleanly into the target checkout.
+    var landedAt: Date?
+    /// Landed relative paths that were already dirty in the target checkout prior to landing.
+    var preLandingDirtyPaths: [String]?
 
     /// The head changed nothing.
     var isEmpty: Bool { files.isEmpty && patchPath == nil && error == nil }
@@ -520,6 +526,9 @@ struct HydraLanding: Codable, Hashable, Sendable {
         droppedBuildOutputFiles = container.value(.droppedBuildOutputFiles, default: 0)
         patchPath = container.value(.patchPath, default: nil)
         error = container.value(.error, default: nil)
+        landedCheckpoint = container.value(.landedCheckpoint, default: nil)
+        landedAt = container.value(.landedAt, default: nil)
+        preLandingDirtyPaths = container.value(.preLandingDirtyPaths, default: nil)
     }
 
     init() {}
@@ -1355,5 +1364,105 @@ enum HydraPrompts {
         let trimmed = text.trimmed
         let cut = trimmed.count > limit ? String(trimmed.prefix(limit)) + "…" : trimmed
         return "“\(cut)”"
+    }
+}
+
+/// Pure ownership-checkpoint resolution and shared-checkout contention rules for Hydra merges.
+enum HydraMergeOwnership {
+    struct LandedHeadEvidence: Sendable {
+        var files: [String]
+        var landedCheckpoint: String?
+        var landedAt: Date?
+        var cleanBasePaths: Set<String>
+    }
+
+    struct SiblingCheckoutActivity: Sendable {
+        var effectiveCheckout: String
+        var isRunning: Bool
+        var hasInterruptedLocalEdits: Bool
+    }
+
+    struct CheckpointResolution: Equatable, Sendable {
+        var groups: [String: [String]]
+        var missingCheckpointPaths: [String]
+    }
+
+    /// Groups candidate paths by the newest authoritative checkpoint that recorded them cleanly.
+    static func checkpointGroups(
+        for paths: [String],
+        lastTurnEndCheckpoint: String?,
+        lastTurnCompletedAt: Date?,
+        landedHeads: [LandedHeadEvidence]
+    ) -> CheckpointResolution {
+        var latestHeadByPath: [String: (checkpoint: String, landedAt: Date?, order: Int)] = [:]
+        for (order, head) in landedHeads.enumerated() {
+            guard let checkpoint = head.landedCheckpoint, !checkpoint.isEmpty else { continue }
+            for path in head.files where head.cleanBasePaths.contains(path) {
+                if let existing = latestHeadByPath[path] {
+                    let existingDate = existing.landedAt ?? .distantPast
+                    let candidateDate = head.landedAt ?? .distantPast
+                    if candidateDate > existingDate || (candidateDate == existingDate && order > existing.order) {
+                        latestHeadByPath[path] = (checkpoint, head.landedAt, order)
+                    }
+                } else {
+                    latestHeadByPath[path] = (checkpoint, head.landedAt, order)
+                }
+            }
+        }
+
+        let turnCheckpoint = lastTurnEndCheckpoint.flatMap { $0.isEmpty ? nil : $0 }
+        let turnDate = lastTurnCompletedAt ?? .distantPast
+        var groups: [String: [String]] = [:]
+        var missing: [String] = []
+        var seen = Set<String>()
+
+        for path in paths where seen.insert(path).inserted {
+            if let headMatch = latestHeadByPath[path] {
+                if let turnCheckpoint {
+                    if let headDate = headMatch.landedAt, headDate > turnDate {
+                        groups[headMatch.checkpoint, default: []].append(path)
+                    } else {
+                        groups[turnCheckpoint, default: []].append(path)
+                    }
+                } else {
+                    groups[headMatch.checkpoint, default: []].append(path)
+                }
+            } else if let turnCheckpoint {
+                groups[turnCheckpoint, default: []].append(path)
+            } else {
+                missing.append(path)
+            }
+        }
+
+        return CheckpointResolution(groups: groups, missingCheckpointPaths: missing)
+    }
+
+    /// Returns true when any non-team sibling chat is actively running or holds interrupted edits in the same checkout.
+    static func hasSharedCheckoutContention(checkout: String, siblings: [SiblingCheckoutActivity]) -> Bool {
+        let target = canonicalCheckoutPath(checkout)
+        guard !target.isEmpty else { return false }
+        return siblings.contains { sibling in
+            guard sibling.isRunning || sibling.hasInterruptedLocalEdits else { return false }
+            return canonicalCheckoutPath(sibling.effectiveCheckout) == target
+        }
+    }
+
+    private static func canonicalCheckoutPath(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let resolvedURL = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL
+        var canonical = resolvedURL.path
+        while canonical.count > 1 && canonical.hasSuffix("/") {
+            canonical.removeLast()
+        }
+        if canonical.hasPrefix("/private/tmp/") || canonical == "/private/tmp"
+            || canonical.hasPrefix("/private/var/") || canonical == "/private/var" {
+            canonical = String(canonical.dropFirst("/private".count))
+        }
+        if (try? resolvedURL.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) == false {
+            canonical = canonical.lowercased()
+        }
+        return canonical
     }
 }

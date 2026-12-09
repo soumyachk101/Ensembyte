@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The umbrella version tracks cross-project work. Each subproject (Ensembyte-swift,
 Ensembyte-rust) keeps its own changelog for platform-specific changes.
 
+## [1.1.27] - 2026-12-09
+
+Ensembyte 1.1.27 fixes false unverified-ownership pauses during Hydra merges in solo `.local` workspaces and post-turn head landings, and fixes manual **Create pull request** and automated Hydra PR creation failures across GitHub repositories (`HydraMergeOwnership`, `AppModel+Hydra`, `AppModel+HydraMerge`, `Git`, `GitHubAPI`, `Shell`).
+
+### macOS Updates (`Ensembyte-swift/`)
+- **Hydra Local-Checkout & Post-Turn Ownership Verification (`Hydra.swift`, `AppModel+Hydra.swift`, `AppModel+HydraMerge.swift`)**: Records pre-landing dirty baselines (`preLandingDirtyPaths`) and post-landing checkpoints (`landedCheckpoint`) per head and validates candidate paths across their newest authoritative checkpoint group (`HydraMergeOwnership`), eliminating false pauses on uncontended `.local` workspaces and multi-project checkouts while continuing to reject pre-existing WIP, external post-landing edits, and active/evicted sibling contention (including symlinked and case-insensitive paths).
+- **GitHub Pull Request Creation & HTTPS REST Fallback (`Git.swift`, `GitHubAPI.swift`, `ChatView.swift`, `AppModel+HydraMerge.swift`, `Shell.swift`)**: Passes explicit `--repo`, `--head`, and `--base` flags, safely creates `ensembyte/...` PR branches from commits on default or detached `HEAD` without stranding on push failures, extracts repository-bound PR URLs while ignoring `gh` CLI upgrade banners, adds direct HTTPS REST API PR creation/lookup with `HydraPublicationLaunchGate` revocation cancellation and secret redaction across forge errors, and validates both paths under 2,500-task concurrency load suites.
+
+## [1.1.26] - 2026-12-09
+
+Ensembyte 1.1.26 updates trademark contact destinations inside Settings → About → Credits → Licenses to `contact@soumyachakraborty.dev` and `https://ensembyte.vercel.app`, converts inline contact lines into Liquid Glass **Email** and **Website** buttons with clipboard fallback, and enforces strict URL/bundle parity validation.
+
+### macOS Updates (`Ensembyte-swift/`)
+- **Interactive Licenses Contact Buttons & URL Hardening (`LicenseNotice`, `LicensesRow`, `SettingsView`, `TRADEMARK.md`, `check_swift_release_bundle.py`)**: Replaces legacy `hi@ensembyte.app` and `https://ensembyte.app` text with native **Email** / **Website** action buttons, adds automatic clipboard copy feedback when no mail handler is configured, enforces canonical `mailto:` and allowlisted `https:` validation across fenced Markdown, and checks `TRADEMARK.md` parity in release builds.
+
+## [1.1.25] - 2026-12-09
+
+Ensembyte 1.1.25 introduces synthesized semantic event sound cues (`SoundCueKind`, `EventChimes`), Play / Pause composer controls with exact mid-task auto-resume (`PausedTurnResumeBuilder`, `ThreadRuntime`), and bounded concurrency/security hardening across sound routing and resumed context.
+
+### macOS Updates (`Ensembyte-swift/`)
+- **Distinct Event Sound Effects & Settings (`SoundCueKind`, `EventChimes`, `AppSettings`, `SettingsView`)**: Adds distinct acoustic cues for turn completion, errors, approvals/questions/plans, quota ceilings, account failover hops, Hydra updates, and thread settlement, with per-event toggles and preview buttons.
+- **Play / Pause & Exact Auto-Resume (`ComposerView`, `ThreadRuntime`, `PausedTurnResumeBuilder`, `AppCommands`)**: Converts the composer stop control into **Pause** while active and **Play / Resume** when paused with an empty draft, preserving interrupted context safely inside bounded redacted snapshot delimiters.
+
 ## [1.1.24] - 2026-12-09
 
 Ensembyte 1.1.24 fixes sticky exhausted-account routing on both automatic and manual account switches (`AutoContinue`, `ThreadRuntime`, `ProviderAccountStore`, `ProviderRegistry+Accounts`, `CodexSession`), adds one-click continuation controls with attachment preservation, isolates non-default accounts from shell auth overrides, and hardens concurrency, identity, and project scoping.

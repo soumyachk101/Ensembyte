@@ -98,7 +98,7 @@ Ensembyte connects to the CLI tools installed on your machine. Sign in once with
 | **Hermes** | `hermes` | local agent | — | ✅ |
 | **DeepSeek** | `DEEPSEEK_API_KEY` | Native API (OpenAI-compatible) | ✅ | — |
 | **Meta** | `MODEL_API_KEY` | Native API (Muse Spark) | ✅ | — |
-| **GitHub** | `gh` / PAT | GitHub API & Repo Cloning | ✅ | — |
+| **GitHub** | `gh` / PAT / API | GitHub CLI & HTTPS REST PRs, Repo Cloning | ✅ | — |
 
 ---
 
@@ -120,7 +120,7 @@ Ensembyte for macOS ships with **Hydra** — a unique multi-agent system where o
 
 - **Lead agent** plans the work and delegates to parallel heads
 - **Each head** operates in its own **isolated git worktree** — no conflicts, no race conditions
-- **Automatic merge** — completed work is merged back with a single review step
+- **Verified ownership & automatic merge** — post-landing checkpoints (`HydraMergeOwnership`) verify local, multi-turn, and multi-repository edits before publishing via `gh` CLI or GitHub HTTPS REST API
 - **Full visibility** — monitor progress, output, and status of every head in real-time
 
 No more sequential "fix → run → fail → repeat" loops. Fire off 8 agents and let them do the heavy lifting in parallel.
@@ -382,7 +382,7 @@ Ensembyte is open source under the **MIT License** and actively welcomes contrib
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the full release history.
 
-**Latest documented version:** v1.1.24. See [`CHANGELOG.md`](CHANGELOG.md) for the version history and GitHub Releases for downloadable builds.
+**Latest documented version:** v1.1.27. See [`CHANGELOG.md`](CHANGELOG.md) for the version history and GitHub Releases for downloadable builds.
 
 ---
 

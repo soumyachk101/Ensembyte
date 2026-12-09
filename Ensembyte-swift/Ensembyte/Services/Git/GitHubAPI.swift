@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses GitHub Core models, Foundation HTTP, APIKeychain, and the login shell.
- * [OUTPUT]: Provides GitHub requests, user token persistence, process overlays, and cloning.
+ * [INPUT]: Uses GitHub Core models, Foundation HTTP, APIKeychain, MergeRequestLink, and the login shell.
+ * [OUTPUT]: Provides GitHub REST/auth requests, pull request creation/lookup with secret redaction, user token persistence, process overlays, and cloning.
  * [POS]: Git service boundary for GitHub HTTPS, Keychain tokens, and Git diagnostics.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -18,11 +18,15 @@ struct GitHubAPI {
         self.transport = transport
     }
 
-    private static func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+    nonisolated static func sendUnisolated(_ request: URLRequest) async throws -> (Data, URLResponse) {
         try await URLSession.shared.data(for: request, delegate: GitHubRedirects())
     }
 
-    private final class GitHubRedirects: NSObject, URLSessionTaskDelegate {
+    private static func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        try await sendUnisolated(request)
+    }
+
+    private final class GitHubRedirects: NSObject, URLSessionTaskDelegate, Sendable {
         nonisolated func urlSession(
             _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
             newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
@@ -166,6 +170,134 @@ struct GitHubAPI {
         decoder.dateDecodingStrategy = .iso8601
         do { return try decoder.decode(Value.self, from: data) }
         catch { throw GitHubError.invalidResponse }
+    }
+
+    typealias SendableTransport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+
+    private struct PullRequestResponse: Decodable {
+        let html_url: URL
+    }
+
+    private struct PullRequestErrorPayload: Decodable {
+        struct Detail: Decodable { let message: String? }
+        let message: String?
+        let errors: [Detail]?
+
+        var summary: String? {
+            let details = (errors ?? []).compactMap(\.message).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !details.isEmpty { return details.joined(separator: "; ") }
+            let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed?.isEmpty == false ? trimmed : nil
+        }
+    }
+
+    /// Creates a GitHub pull request over HTTPS, resolving already-open PRs cleanly on HTTP 422.
+    nonisolated static func createPullRequest(
+        ownerRepo: String,
+        title: String,
+        body: String,
+        head: String,
+        base: String,
+        token: String,
+        transport: SendableTransport = GitHubAPI.sendUnisolated
+    ) async throws -> URL {
+        guard let verifiedRepo = GitHubRepoReference.fullName(from: "https://github.com/\(ownerRepo)"),
+              let url = URL(string: "https://api.github.com/repos/\(verifiedRepo)/pulls"),
+              isGitHubHTTPS(url) else {
+            throw GitHubError.invalidResponse
+        }
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        request.httpMethod = "POST"
+        request.setValue("Ensembyte", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode([
+            "title": title,
+            "body": body,
+            "head": head,
+            "base": base,
+        ])
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await transport(request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            throw GitHubError.network((error as? URLError)?.errorCode)
+        }
+        guard let http = response as? HTTPURLResponse, data.count <= 1_048_576 else { throw GitHubError.invalidResponse }
+        if (200..<300).contains(http.statusCode) {
+            guard let created = try? JSONDecoder().decode(PullRequestResponse.self, from: data),
+                  isPullRequestURL(created.html_url, forOwnerRepo: verifiedRepo) else {
+                throw GitHubError.invalidResponse
+            }
+            return created.html_url
+        }
+
+        let apiError = try? JSONDecoder().decode(PullRequestErrorPayload.self, from: data)
+        let rawDetail = apiError?.summary ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+        let boundedDetail = String(rawDetail.prefix(800))
+        let detail = GitHubError.redact(boundedDetail, secrets: [token])
+        if http.statusCode == 422, detail.lowercased().contains("already exist"),
+           let existing = try? await findOpenPullRequestURL(
+               ownerRepo: verifiedRepo, head: head, base: base, token: token, transport: transport
+           ) {
+            return existing
+        }
+        switch http.statusCode {
+        case 401: throw GitHubError.unauthorized
+        case 404: throw GitHubError.notFound
+        default: throw GitHubError.http(http.statusCode, detail)
+        }
+    }
+
+    nonisolated private static func isPullRequestURL(_ url: URL, forOwnerRepo ownerRepo: String) -> Bool {
+        guard isGitHubHTTPS(url), url.host?.lowercased() == "github.com",
+              MergeRequestLink(url: url)?.forge == .github else {
+            return false
+        }
+        let repoParts = ownerRepo.split(separator: "/").map(String.init)
+        let linkParts = url.pathComponents.filter { $0 != "/" }
+        guard repoParts.count == 2, linkParts.count >= 4 else { return false }
+        return linkParts[0].caseInsensitiveCompare(repoParts[0]) == .orderedSame
+            && linkParts[1].caseInsensitiveCompare(repoParts[1]) == .orderedSame
+    }
+
+    nonisolated private static func findOpenPullRequestURL(
+        ownerRepo: String,
+        head: String,
+        base: String,
+        token: String,
+        transport: SendableTransport
+    ) async throws -> URL? {
+        guard let owner = ownerRepo.split(separator: "/").first.map(String.init),
+              var components = URLComponents(string: "https://api.github.com/repos/\(ownerRepo)/pulls") else {
+            return nil
+        }
+        let qualifiedHead = head.contains(":") ? head : "\(owner):\(head)"
+        components.queryItems = [
+            URLQueryItem(name: "state", value: "open"),
+            URLQueryItem(name: "head", value: qualifiedHead),
+            URLQueryItem(name: "base", value: base),
+        ]
+        guard let url = components.url, isGitHubHTTPS(url) else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        request.setValue("Ensembyte", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await transport(request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              data.count <= 1_048_576,
+              let prs = try? JSONDecoder().decode([PullRequestResponse].self, from: data) else {
+            return nil
+        }
+        return prs.first { isPullRequestURL($0.html_url, forOwnerRepo: ownerRepo) }?.html_url
     }
 }
 

@@ -7,7 +7,7 @@
 - ContinuationCheckpoint.swift records account-bound waits, claims, and authorized manual or automatic handoff intents.
 - FileChangeSummary.swift counts file changes for turn summaries.
 - GitHub.swift defines GitHub resource, authentication, pre-compiled redaction rules, and safe error models.
-- Hydra.swift defines Hydra configuration, head records, delegation briefs, and prompt admission.
+- Hydra.swift defines Hydra configuration, head records, landing checkpoint metadata (`HydraLanding`), checkpoint/contention ownership rules (`HydraMergeOwnership`), delegation briefs, and prompt admission.
 - HydraCandidateVerification.swift binds locally approved commands and observed results to the exact candidate, target, and project.
 - HydraCookbook.swift defines provider and model recipes for Hydra pairs.
 - HydraDelegationStream.swift decodes legacy delegation entries as they arrive.

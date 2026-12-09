@@ -313,7 +313,7 @@ Lead agent (your chat)
 - Heads can be queued (run one at a time) or launched in parallel.
 - The lead's floating panel shows each head's status, tool calls, and token spend.
 
-In the Swift app, the Hydra model lives in Core (`Hydra.swift`, `HydraCookbook.swift`, `HydraDelegationStream.swift`) and is orchestrated by `AppModel+Hydra.swift`, `AppModel+HydraPairs.swift`, and `AppModel+HydraMerge.swift`. The CookBook recipe resolution and delegation stream are pure support code that any layer can depend on.
+In the Swift app, the Hydra model lives in Core (`Hydra.swift`, `HydraCookbook.swift`, `HydraDelegationStream.swift`, including `HydraMergeOwnership`) and is orchestrated by `AppModel+Hydra.swift`, `AppModel+HydraPairs.swift`, and `AppModel+HydraMerge.swift`. Each clean head landing records `preLandingDirtyPaths` and a post-landing `landedCheckpoint` tree so merge verification validates candidate files against their newest authoritative checkpoint group across solo local checkouts, worktrees, and multi-repository edits, while pull request publication supports both explicit `gh` CLI invocation and verified GitHub HTTPS REST API creation with strict repo URL matching and launch-gate cancellation. The CookBook recipe resolution and delegation stream are pure support code that any layer can depend on.
 
 ---
 

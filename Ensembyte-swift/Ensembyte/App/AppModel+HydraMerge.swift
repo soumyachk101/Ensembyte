@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses approved project verification, worktree evidence, Hydra journals, and guarded forge operations.
- * [OUTPUT]: Publishes verified candidates, reconciles interrupted publications, and records Hydra details in the lead transcript.
+ * [INPUT]: Uses approved project verification, HydraMergeOwnership, worktree/landing evidence, Hydra journals, GitHubAPI, and guarded forge operations.
+ * [OUTPUT]: Verifies per-checkpoint ownership across local/worktree/multi-project checkouts, publishes verified candidates with resilient PR creation/lookup, reconciles interrupted publications, and records Hydra details in the lead transcript.
  * [POS]: Coordinates Hydra's optional repository publication.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -347,10 +347,28 @@ extension AppModel {
                     return .alreadyOnMain
                 }
 
-                guard let checkpoint = runtime.hydraUnmergedTurns.last?.endCheckpoint,
-                      try Set(sorted).isDisjoint(with: await git.changedPaths(from: checkpoint, to: sourceTree))
-                else {
+                let sweepsCheckout = (lead.projectID == project.id)
+                let leadCheckout = lead.worktreePath ?? self.project(lead.projectID)?.path ?? checkout
+                let ownershipEvidence = hydraHeadOwnershipEvidence(
+                    for: leadID,
+                    in: checkout,
+                    leadCheckout: leadCheckout,
+                    leadProjectID: lead.projectID
+                )
+                let lastTurn = runtime.hydraUnmergedTurns.last
+                let resolution = HydraMergeOwnership.checkpointGroups(
+                    for: sorted,
+                    lastTurnEndCheckpoint: sweepsCheckout ? lastTurn?.endCheckpoint : nil,
+                    lastTurnCompletedAt: sweepsCheckout ? lastTurn?.completedAt : nil,
+                    landedHeads: ownershipEvidence.landedHeads
+                )
+                guard resolution.missingCheckpointPaths.isEmpty else {
                     return fail("Hydra paused the merge.", "The captured files differ from the turn checkpoint. Review them before publishing.")
+                }
+                for (checkpoint, groupPaths) in resolution.groups where !groupPaths.isEmpty {
+                    guard try Set(groupPaths).isDisjoint(with: await git.changedPaths(from: checkpoint, to: sourceTree)) else {
+                        return fail("Hydra paused the merge.", "The captured files differ from the turn checkpoint. Review them before publishing.")
+                    }
                 }
                 let patch = (try? await git.diff(from: parent, to: captured)) ?? ""
                 let files = await Task.detached(priority: .utility) { DiffParser.parse(patch) }.value
@@ -619,7 +637,8 @@ extension AppModel {
         let tool: String
         let args: [String]
         let environment: [String: String]?
-        switch Self.hydraPublicationForge(repository) {
+        let forge = Self.hydraPublicationForge(repository)
+        switch forge {
         case .github:
             guard let host = repository.host else { throw GitError.unexpectedMergeTarget }
             tool = "gh"
@@ -635,19 +654,88 @@ extension AppModel {
         default:
             throw GitError.mergeNeedsManualReview
         }
-        guard let executable = LoginEnvironment.which(tool) else { throw ShellError("\(tool) was not found on your PATH.") }
+        let secrets = Git.credentialSecrets(in: environment ?? [:])
+        guard let executable = LoginEnvironment.which(tool) else {
+            if forge == .github, repository.host?.lowercased() == "github.com",
+               let token = (environment?["GH_TOKEN"] ?? environment?["GITHUB_TOKEN"] ?? GitHubAuth.resolveToken()),
+               !token.isEmpty {
+                let ownerRepo = repository.pathComponents.filter { $0 != "/" }.prefix(2).joined(separator: "/")
+                guard await authorize(), !Task.isCancelled else { throw CancellationError() }
+                let requestTask = Task {
+                    try await GitHubAPI.createPullRequest(
+                        ownerRepo: ownerRepo,
+                        title: title,
+                        body: body,
+                        head: source,
+                        base: target,
+                        token: token
+                    )
+                }
+                remoteLaunch.bindRevocation { requestTask.cancel() }
+                try remoteLaunch.launch {}
+                do {
+                    return try await requestTask.value
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw ShellError(Git.redactedBounded(error.localizedDescription, secrets: secrets + [token]))
+                }
+            }
+            throw ShellError("\(tool) was not found on your PATH.")
+        }
         guard await authorize(), !Task.isCancelled else { throw CancellationError() }
         let result = try await Shell.run(executable, args, in: git.directory, environment: environment, timeout: 300,
                                          launchGate: remoteLaunch)
         if !result.succeeded, let existing = Git.existingRequestURL(in: result, web: repository) {
             return existing
         }
+        if !result.succeeded, tool == "gh",
+           (result.output + "\n" + result.errorOutput).lowercased().contains("already exist"),
+           let host = repository.host {
+            if let existing = await existingPinnedGitHubPR(executable: executable, repo: host + repository.path, source: source, directory: git.directory, environment: environment) {
+                return existing
+            }
+        }
         if !result.succeeded, tool == "glab", Self.isGitLabAuthFailure(result) {
             throw HydraMergeRequestError.gitLabAuth(host: repository.host ?? "GitLab", branch: source,
-                                                     detail: result.failureMessage)
+                                                     detail: GitHubError.redact(result.failureMessage, secrets: secrets))
         }
-        try Git.check(result)
-        return Self.hydraMergeRequestURL(from: result)
+        if !result.succeeded {
+            throw ShellError(GitHubError.redact(result.failureMessage, secrets: secrets))
+        }
+        if let url = Self.hydraMergeRequestURL(from: result) {
+            return url
+        }
+        if tool == "gh", let host = repository.host {
+            return await existingPinnedGitHubPR(executable: executable, repo: host + repository.path, source: source, directory: git.directory, environment: environment)
+        }
+        return nil
+    }
+
+    private func existingPinnedGitHubPR(
+        executable: URL,
+        repo: String,
+        source: String,
+        directory: URL,
+        environment: [String: String]?
+    ) async -> URL? {
+        guard let result = try? await Shell.run(
+            executable,
+            ["pr", "view", source, "--repo", repo, "--json", "url"],
+            in: directory,
+            environment: environment,
+            timeout: 20
+        ), result.succeeded else {
+            return nil
+        }
+        let repoURL = URL(string: "https://\(repo)")
+        struct ViewPayload: Decodable { let url: URL }
+        if let decoded = try? JSONDecoder().decode(ViewPayload.self, from: result.stdout),
+           MergeRequestLink(url: decoded.url)?.forge == .github,
+           Git.pullRequestURL(in: decoded.url.absoluteString, matching: repoURL) != nil {
+            return decoded.url
+        }
+        return Git.pullRequestURL(in: result.output + "\n" + result.errorOutput, matching: repoURL)
     }
 
     /// Read-only reconciliation. An optional known request covers a crash before its URL was recorded.
@@ -820,9 +908,12 @@ extension AppModel {
             || (text.contains("authentication") && (text.contains("failed") || text.contains("expired") || text.contains("invalid") || text.contains("required")))
     }
 
-    /// The merge request's page in glab's output, parsed the same way `Git` does.
+    /// The merge request's page in forge output, prioritizing pull/merge request URLs over CLI banners.
     private static func hydraMergeRequestURL(from result: ShellResult) -> URL? {
         let text = result.output + "\n" + result.errorOutput
+        if let prURL = Git.pullRequestURL(in: text) {
+            return prURL
+        }
         let match = text.firstMatch(of: #/https://\S+/#)
         return match.flatMap { URL(string: String($0.output)) }
     }
@@ -871,15 +962,14 @@ extension AppModel {
             // a path resolves against this pass's checkout or counts as outside it, so a
             // head's work in another project reaches that project's merge instead of
             // reading as this project's, and its copy never shows up as a stray folder.
-            let headRoot = head.projectID == leadProjectID ? leadCheckout : (project(head.projectID)?.path ?? leadCheckout)
+            let headRoot = Self.hydraHeadRoot(
+                for: head,
+                leadCheckout: leadCheckout,
+                leadProjectID: leadProjectID,
+                projectPath: project(head.projectID)?.path
+            )
             func anchored(_ path: String) -> String {
-                let trimmed = path.trimmed
-                guard !trimmed.isEmpty else { return "" }
-                if let copy = head.worktreePath, let inCopy = TouchedPaths.relative(trimmed, root: copy) {
-                    return (headRoot as NSString).appendingPathComponent(inCopy)
-                }
-                if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.contains("://") { return trimmed }
-                return (headRoot as NSString).appendingPathComponent(trimmed)
+                Self.anchoredHydraPath(path, head: head, root: headRoot)
             }
             var own: [String] = []
             var seen = Set<String>()
@@ -949,29 +1039,51 @@ extension AppModel {
         // this job: a file only a finished, idle sibling job ranks behind this one owns is
         // settled by the ordering instead, and this job's own record of it may go out (see
         // `siblingOwnedPaths`).
+        let ownershipEvidence = hydraHeadOwnershipEvidence(
+            for: leadID,
+            in: checkout,
+            leadCheckout: leadCheckout,
+            leadProjectID: leadProjectID
+        )
         let siblingFiles = siblingOwnedPaths(in: checkout, projectID: projectID, excluding: leadID)
         let siblingClaims = Set(siblingFiles.reserved.keys)
         let blockingClaims = siblingFiles.blocking
         let ownEdits = Set(edited.compactMap { TouchedPaths.relative($0, root: checkout) })
         var unverified = paths.subtracting(ownEdits).subtracting(siblingClaims)
-        if sweepsCheckout, let base = turns.first?.baseCheckpoint,
+        var baseDirtyPaths = Set<String>()
+        if sweepsCheckout, let base = turns.first?.baseCheckpoint, await git.hasCommits(),
            let alreadyDirty = try? await git.changedPaths(from: "HEAD", to: base) {
-            unverified.formUnion(paths.subtracting(inheritedLandedPaths).intersection(alreadyDirty))
+            baseDirtyPaths = Set(alreadyDirty)
+            let safeExemptions = inheritedLandedPaths.union(ownershipEvidence.cleanLandedPaths)
+            unverified.formUnion(paths.subtracting(safeExemptions).intersection(alreadyDirty))
+        }
+        if sweepsCheckout, turns.first?.baseCheckpoint != nil {
+            unverified.formUnion(paths.intersection(ownershipEvidence.preLandingDirtyPaths).intersection(baseDirtyPaths))
+        } else {
+            unverified.formUnion(paths.intersection(ownershipEvidence.preLandingDirtyPaths))
         }
         paths.formIntersection(ownEdits)
         paths.subtract(Set(blockingClaims.keys))
         paths.subtract(unverified)
         if !paths.isEmpty {
-            // Shared checkouts cannot establish exclusive ownership of simultaneous edits.
-            let isolated = thread(leadID)?.worktreePath == checkout && sweepsCheckout
-            let checkpoint = turns.last?.endCheckpoint
-            if isolated, let checkpoint,
-               (try? await git.hasReviewableChanges(paths: paths.sorted(), at: checkpoint)) == true {
-                // The reviewed paths still match the isolated turn checkpoint.
-            } else {
-                unverified.formUnion(paths)
-                paths.removeAll()
+            let contended = await hasSharedSiblingContention(in: checkout, excluding: leadID)
+            let resolution = HydraMergeOwnership.checkpointGroups(
+                for: paths.sorted(),
+                lastTurnEndCheckpoint: sweepsCheckout ? turns.last?.endCheckpoint : nil,
+                lastTurnCompletedAt: sweepsCheckout ? turns.last?.completedAt : nil,
+                landedHeads: ownershipEvidence.landedHeads
+            )
+            var checkpointVerified = Set<String>()
+            if !contended {
+                for (checkpoint, groupPaths) in resolution.groups where !groupPaths.isEmpty {
+                    if (try? await git.hasReviewableChanges(paths: groupPaths, at: checkpoint)) == true {
+                        checkpointVerified.formUnion(groupPaths)
+                    }
+                }
             }
+            let failedPaths = paths.subtracting(checkpointVerified)
+            unverified.formUnion(failedPaths)
+            paths = checkpointVerified
         }
         paths = paths.filter { !TouchedPaths.isBuildOutput($0) }
         paths.subtract(await git.ignoredPaths(among: paths.sorted()))
@@ -1048,6 +1160,161 @@ extension AppModel {
             }
         }
         return (reserved, blocking)
+    }
+
+    private struct HydraHeadOwnershipEvidence {
+        var cleanLandedPaths: Set<String>
+        var preLandingDirtyPaths: Set<String>
+        var landedHeads: [HydraMergeOwnership.LandedHeadEvidence]
+    }
+
+    private static func hydraHeadRoot(
+        for head: ChatThread,
+        leadCheckout: String,
+        leadProjectID: UUID,
+        projectPath: String?
+    ) -> String {
+        head.projectID == leadProjectID ? leadCheckout : (projectPath ?? leadCheckout)
+    }
+
+    private static func anchoredHydraPath(_ path: String, head: ChatThread, root: String) -> String {
+        let trimmed = path.trimmed
+        guard !trimmed.isEmpty else { return "" }
+        if let copy = head.worktreePath, let inCopy = TouchedPaths.relative(trimmed, root: copy) {
+            return (root as NSString).appendingPathComponent(inCopy)
+        }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.contains("://") { return trimmed }
+        return (root as NSString).appendingPathComponent(trimmed)
+    }
+
+    private func hydraHeadOwnershipEvidence(
+        for leadID: UUID,
+        in checkout: String,
+        leadCheckout: String,
+        leadProjectID: UUID
+    ) -> HydraHeadOwnershipEvidence {
+        let sortedHeads = hydraUnmergedTeam(of: leadID).sorted { lhs, rhs in
+            let leftDate = lhs.hydra?.landing?.landedAt ?? .distantFuture
+            let rightDate = rhs.hydra?.landing?.landedAt ?? .distantFuture
+            if leftDate != rightDate { return leftDate < rightDate }
+            return (lhs.hydra?.index ?? 0) < (rhs.hydra?.index ?? 0)
+        }
+        var cleanLandedPaths = Set<String>()
+        var preLandingDirtyPaths = Set<String>()
+        var landedHeads: [HydraMergeOwnership.LandedHeadEvidence] = []
+
+        for head in sortedHeads {
+            guard let info = head.hydra, info.mergedAt == nil,
+                  let landing = info.landing, landing.patchPath == nil, landing.error == nil else { continue }
+            let headRoot = Self.hydraHeadRoot(
+                for: head,
+                leadCheckout: leadCheckout,
+                leadProjectID: leadProjectID,
+                projectPath: project(head.projectID)?.path
+            )
+            let landedRel = landing.files.compactMap {
+                TouchedPaths.relative(Self.anchoredHydraPath($0.path, head: head, root: headRoot), root: checkout)
+            }
+            let unexemptedPreDirty: Set<String>
+            if landing.preLandingDirtyPaths == nil, landing.landedCheckpoint != nil {
+                // Fail closed when a checkpointed landing has missing pre-landing dirtiness evidence.
+                unexemptedPreDirty = Set(landedRel).subtracting(cleanLandedPaths)
+            } else {
+                let rawDirtyBeforeLanding = Set((landing.preLandingDirtyPaths ?? []).compactMap {
+                    TouchedPaths.relative(Self.anchoredHydraPath($0, head: head, root: headRoot), root: checkout)
+                })
+                unexemptedPreDirty = rawDirtyBeforeLanding.subtracting(cleanLandedPaths)
+            }
+            preLandingDirtyPaths.formUnion(unexemptedPreDirty)
+
+            let cleanPathsForHead = Set(landedRel).subtracting(unexemptedPreDirty)
+            if landing.landed && landing.conflicts.isEmpty {
+                cleanLandedPaths.formUnion(cleanPathsForHead)
+            }
+            if let checkpoint = landing.landedCheckpoint, !landedRel.isEmpty {
+                landedHeads.append(
+                    HydraMergeOwnership.LandedHeadEvidence(
+                        files: landedRel,
+                        landedCheckpoint: checkpoint,
+                        landedAt: landing.landedAt,
+                        cleanBasePaths: cleanPathsForHead
+                    )
+                )
+            }
+        }
+        return HydraHeadOwnershipEvidence(
+            cleanLandedPaths: cleanLandedPaths,
+            preLandingDirtyPaths: preLandingDirtyPaths,
+            landedHeads: landedHeads
+        )
+    }
+
+    private func hasSharedSiblingContention(in checkout: String, excluding leadID: UUID) async -> Bool {
+        let ancestors = handoffAncestors(of: leadID)
+        let team = Set(hydraUnmergedTeam(of: leadID).map(\.id))
+        let cutoff = Date.now.addingTimeInterval(-Self.hydraMergeWindow)
+        var siblings: [HydraMergeOwnership.SiblingCheckoutActivity] = []
+        var coldCandidateIDs: [(id: UUID, effectiveCheckout: String)] = []
+        for other in threads where other.id != leadID && !team.contains(other.id) && !ancestors.contains(other.id) {
+            let live = existingRuntime(for: other.id)
+            if other.isHydraHead {
+                if let parentID = other.parentThreadID, ancestors.contains(parentID) { continue }
+                let parentCheckout = other.parentThreadID.flatMap { parentID -> String? in
+                    guard let parent = thread(parentID) else { return nil }
+                    return parent.worktreePath ?? project(parent.projectID)?.path
+                }
+                guard let effectiveCheckout = other.worktreePath ?? parentCheckout ?? project(other.projectID)?.path else { continue }
+                let isLanding = other.hydra?.landingStartedAt != nil && other.hydra?.landingFinishedAt == nil
+                let isRunningLocal = other.worktreePath == nil && (live?.isRunning ?? (other.hydra?.status == .running))
+                guard isLanding || isRunningLocal else { continue }
+                siblings.append(
+                    HydraMergeOwnership.SiblingCheckoutActivity(
+                        effectiveCheckout: isLanding ? (parentCheckout ?? effectiveCheckout) : effectiveCheckout,
+                        isRunning: true,
+                        hasInterruptedLocalEdits: false
+                    )
+                )
+            } else {
+                guard let effectiveCheckout = other.worktreePath ?? project(other.projectID)?.path else { continue }
+                let isRunning = (live?.isRunning == true) || (live?.isHydraMerging == true) || (other.lastStatus == .running)
+                let hasInterruptedLocalEdits: Bool
+                if let live {
+                    hasInterruptedLocalEdits = live.hydraUnmergedTurns.contains(where: { $0.status != .completed })
+                } else {
+                    hasInterruptedLocalEdits = false
+                    if !other.isArchived, other.updatedAt > cutoff, other.lastStatus != .completed {
+                        coldCandidateIDs.append((other.id, effectiveCheckout))
+                    }
+                }
+                siblings.append(
+                    HydraMergeOwnership.SiblingCheckoutActivity(
+                        effectiveCheckout: effectiveCheckout,
+                        isRunning: isRunning,
+                        hasInterruptedLocalEdits: hasInterruptedLocalEdits
+                    )
+                )
+            }
+        }
+        if HydraMergeOwnership.hasSharedCheckoutContention(checkout: checkout, siblings: siblings) {
+            return true
+        }
+        for candidate in coldCandidateIDs {
+            guard HydraMergeOwnership.hasSharedCheckoutContention(
+                checkout: checkout,
+                siblings: [.init(effectiveCheckout: candidate.effectiveCheckout, isRunning: true, hasInterruptedLocalEdits: true)]
+            ) else { continue }
+            let candidateID = candidate.id
+            let hasInterruptedUnmergedTurns = await Task.detached(priority: .utility) {
+                guard let doc = Storage.decodeDocument(candidateID) else { return false }
+                return doc.turns.contains {
+                    $0.status != .completed && !$0.hydraMerged && !($0.touchedPaths ?? []).isEmpty
+                }
+            }.value
+            if hasInterruptedUnmergedTurns {
+                return true
+            }
+        }
+        return false
     }
 
     /// Whether a lead is a finished job that can still land its own work and so takes part

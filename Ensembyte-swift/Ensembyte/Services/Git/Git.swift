@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses Shell, LoginEnvironment, and synchronization to invoke and bound native Git processes.
- * [OUTPUT]: Exposes repository commands, forge operations, worktrees, diffs, and checkpoints.
+ * [INPUT]: Uses Shell, LoginEnvironment, GitHubAPI, MergeRequestLink, and synchronization to invoke and bound native Git processes.
+ * [OUTPUT]: Exposes repository commands, branch-aware forge PR creation/parsing, worktrees, diffs, and checkpoints.
  * [POS]: Keeps repository I/O in Services and limits app credentials to network operations.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -44,6 +44,24 @@ enum GitError: LocalizedError, Sendable {
         case .unexpectedMergeTarget: "The merge request does not match this repository, branch, or prepared commit."
         case .mergeNeedsManualReview: "Open the merge request in the forge to review and merge it there."
 
+        }
+    }
+}
+
+enum GitPullRequestError: LocalizedError, Sendable {
+    case missingRemote
+    case noCommits
+    case uncommittedChanges
+    case noCommitsAhead(branch: String, target: String)
+    case missingPullRequestURL
+
+    var errorDescription: String? {
+        switch self {
+        case .missingRemote: "This repository has no origin remote configured."
+        case .noCommits: "Commit your changes first using Commit… before opening a pull request."
+        case .uncommittedChanges: "Commit your changes first using Commit… before opening a pull request."
+        case let .noCommitsAhead(branch, target): "Branch `\(branch)` has no commits ahead of `\(target)` to open a pull request."
+        case .missingPullRequestURL: "The forge created the pull request, but did not return its URL."
         }
     }
 }
@@ -326,37 +344,428 @@ struct Git: Sendable {
     }
 
     func push() async throws {
-        try Self.check(await run(["push", "-u", "origin", "HEAD"], timeout: 300))
+        do {
+            try Self.check(await run(["push", "-u", "origin", "HEAD"], timeout: 300))
+        } catch {
+            let secrets = Self.credentialSecrets(in: LoginEnvironment.gitHub, remote: await remoteURL())
+            throw ShellError(Self.redactedBounded(error.localizedDescription, secrets: secrets))
+        }
+    }
+
+    private func pushWithManualFallback(branch: String? = nil, tokenProvider: @Sendable () -> String?) async throws {
+        let targetSpec = branch ?? "HEAD"
+        do {
+            try Self.check(await run(["push", "-u", "origin", targetSpec], timeout: 300))
+        } catch {
+            let overlayEnv = LoginEnvironment.gitHub
+            let primaryMessage = error.localizedDescription
+            let lower = primaryMessage.lowercased()
+            let looksLikeAuthOrPermissionFailure = lower.contains("403")
+                || lower.contains("401")
+                || lower.contains("permission")
+                || lower.contains("denied")
+                || lower.contains("not accessible")
+                || lower.contains("authentication")
+            let fallbackToken = tokenProvider()?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if looksLikeAuthOrPermissionFailure,
+               let fallbackToken, !fallbackToken.isEmpty,
+               fallbackToken != overlayEnv["GH_TOKEN"] {
+                let extraEnv = GitHubCredentials.environment(token: fallbackToken)
+                do {
+                    try Self.check(await run(["push", "-u", "origin", targetSpec], environment: extraEnv, timeout: 300))
+                    return
+                } catch {
+                    let secrets = Self.credentialSecrets(in: overlayEnv, extra: fallbackToken, remote: await remoteURL())
+                    throw ShellError(Self.redactedBounded(error.localizedDescription, secrets: secrets))
+                }
+            }
+            let secrets = Self.credentialSecrets(in: overlayEnv, extra: fallbackToken, remote: await remoteURL())
+            throw ShellError(Self.redactedBounded(primaryMessage, secrets: secrets))
+        }
+    }
+
+    /// Pushes the checkout safely (creating a PR branch without stranding on push failure when on default/detached HEAD) and opens a pull request.
+    func openPullRequest(
+        tokenProvider: @Sendable () -> String? = {
+            LoginEnvironment.gitHub["GH_TOKEN"] ?? GitHubAuth.resolveToken()
+        },
+        runForge: (@Sendable (String, [String], URL, [String: String]?) async throws -> ShellResult)? = nil,
+        requestGitHubAPI: GitHubAPI.SendableTransport? = nil
+    ) async throws -> URL {
+        guard let origin = await remoteURL() else {
+            throw GitPullRequestError.missingRemote
+        }
+        guard await hasCommits() else {
+            throw GitPullRequestError.noCommits
+        }
+        let target = await originDefaultOrLocalBranch(origin: origin)
+        // Best-effort quick sync of remote target ref if reachable without stalling offline callers.
+        _ = try? await run(["fetch", "--quiet", "origin", target], timeout: 10)
+        let currentStatus = await status()
+        let currentBranch = currentStatus?.branch
+        let changedFiles = currentStatus?.changedFiles ?? 0
+
+        let baseRef: String?
+        if await hasRef("refs/remotes/origin/\(target)") {
+            baseRef = "refs/remotes/origin/\(target)"
+        } else if currentBranch != target, await hasRef("refs/heads/\(target)") {
+            baseRef = "refs/heads/\(target)"
+        } else {
+            baseRef = nil
+        }
+        let revRange = baseRef.map { "\($0)..HEAD" } ?? "HEAD"
+        let aheadCount = Int((try? await output(["rev-list", "--count", revRange]).trimmed) ?? "0") ?? 0
+        guard aheadCount > 0 else {
+            if changedFiles > 0 {
+                throw GitPullRequestError.uncommittedChanges
+            }
+            throw GitPullRequestError.noCommitsAhead(branch: currentBranch ?? "HEAD", target: target)
+        }
+
+        let headCommit = try await commitHash()
+        let subject = (try? await output(["log", "-1", "--pretty=%s"]).trimmed) ?? ""
+        let body = (try? await output(["log", "-1", "--pretty=%b"]).trimmed) ?? ""
+
+        let sourceBranch: String
+        let createdTempBranch: Bool
+        if let currentBranch, currentBranch != target {
+            sourceBranch = currentBranch
+            createdTempBranch = false
+            try await pushWithManualFallback(tokenProvider: tokenProvider)
+        } else {
+            let candidate = await uniquePullRequestBranch(
+                base: Self.sanitizedPullRequestBranch(title: subject, commitHash: headCommit),
+                origin: origin
+            )
+            // Create the branch without switching HEAD first so push failure never leaves the user stranded.
+            try Self.check(await run(["branch", candidate, "HEAD"]))
+            do {
+                try await pushWithManualFallback(branch: candidate, tokenProvider: tokenProvider)
+                try await switchBranch(candidate)
+            } catch {
+                _ = try? await run(["branch", "-D", candidate])
+                throw error
+            }
+            sourceBranch = candidate
+            createdTempBranch = true
+        }
+        _ = createdTempBranch
+
+        guard let url = try await createPullRequest(
+            title: subject.isEmpty ? "Update" : subject,
+            body: body.isEmpty ? "Opened from Ensembyte." : body,
+            source: sourceBranch,
+            target: target,
+            tokenProvider: tokenProvider,
+            runForge: runForge,
+            requestGitHubAPI: requestGitHubAPI
+        ) else {
+            throw GitPullRequestError.missingPullRequestURL
+        }
+        return url
     }
 
     /// Opens a pull request (GitHub) or merge request (GitLab) for the current branch, or
     /// for `source` into `target` when those are given.
-    func createPullRequest(title: String, body: String, source: String? = nil, target: String? = nil) async throws -> URL? {
-        let result: ShellResult
+    func createPullRequest(
+        title: String,
+        body: String,
+        source: String? = nil,
+        target: String? = nil,
+        tokenProvider: @Sendable () -> String? = {
+            LoginEnvironment.gitHub["GH_TOKEN"] ?? GitHubAuth.resolveToken()
+        },
+        runForge: (@Sendable (String, [String], URL, [String: String]?) async throws -> ShellResult)? = nil,
+        requestGitHubAPI: GitHubAPI.SendableTransport? = nil
+    ) async throws -> URL? {
+        let origin = await remoteURL()
+        let web = origin.flatMap(Self.webURL(for:))
+        let resolvedSource: String?
+        if let source {
+            resolvedSource = source
+        } else {
+            resolvedSource = await status()?.branch
+        }
+        let resolvedTarget: String?
+        if let target {
+            resolvedTarget = target
+        } else if let origin {
+            resolvedTarget = await originDefaultOrLocalBranch(origin: origin)
+        } else {
+            resolvedTarget = await defaultBranch()
+        }
+
         switch await forge() {
         case .gitlab:
             var arguments = ["mr", "create", "--title", title, "--description", body, "--yes"]
-            if let source { arguments += ["--source-branch", source] }
-            if let target { arguments += ["--target-branch", target] }
-            result = try await Shell.run(tool: "glab", arguments, in: directory, timeout: 300)
-        case .github:
-            var arguments = ["pr", "create", "--title", title, "--body", body]
-            if let source { arguments += ["--head", source] }
-            if let target { arguments += ["--base", target] }
-            result = try await Shell.run(tool: "gh", arguments, in: directory, environment: LoginEnvironment.gitHub, timeout: 300)
+            if let resolvedSource { arguments += ["--source-branch", resolvedSource] }
+            if let resolvedTarget { arguments += ["--target-branch", resolvedTarget] }
+            let result = try await invokeForge("glab", arguments: arguments, environment: nil, runForge: runForge)
+            if !result.succeeded, let existing = Self.existingRequestURL(in: result, web: web) {
+                return existing
+            }
+            if !result.succeeded {
+                let secrets = Self.credentialSecrets(in: LoginEnvironment.withoutOverlay, remote: origin)
+                throw ShellError(Self.redactedBounded(result.failureMessage, secrets: secrets))
+            }
+            let text = result.output + "\n" + result.errorOutput
+            return Self.pullRequestURL(in: text, matching: web) ?? text.firstMatch(of: #/https://\S+/#).flatMap { URL(string: String($0.output)) }
+
         case .gitea:
             var arguments = ["pulls", "create", "--title", title, "--description", body]
-            if let source { arguments += ["--head", source] }
-            if let target { arguments += ["--base", target] }
-            result = try await Shell.run(tool: "tea", arguments, in: directory, timeout: 300)
+            if let resolvedSource { arguments += ["--head", resolvedSource] }
+            if let resolvedTarget { arguments += ["--base", resolvedTarget] }
+            let result = try await invokeForge("tea", arguments: arguments, environment: nil, runForge: runForge)
+            if !result.succeeded, let existing = Self.existingRequestURL(in: result, web: web) {
+                return existing
+            }
+            if !result.succeeded {
+                let secrets = Self.credentialSecrets(in: LoginEnvironment.withoutOverlay, remote: origin)
+                throw ShellError(Self.redactedBounded(result.failureMessage, secrets: secrets))
+            }
+            let text = result.output + "\n" + result.errorOutput
+            return Self.pullRequestURL(in: text, matching: web) ?? text.firstMatch(of: #/https://\S+/#).flatMap { URL(string: String($0.output)) }
+
+        case .github:
+            let spec = origin.flatMap(Self.gitHubRepositorySpecifier(from:))
+            var arguments = ["pr", "create", "--title", title, "--body", body]
+            if let spec { arguments += ["--repo", "\(spec.host)/\(spec.ownerRepo)"] }
+            if let resolvedSource { arguments += ["--head", resolvedSource] }
+            if let resolvedTarget { arguments += ["--base", resolvedTarget] }
+            let environment = LoginEnvironment.gitHub
+            let fallbackUserToken = tokenProvider()
+            let secrets = Self.credentialSecrets(in: environment, extra: fallbackUserToken, remote: origin)
+
+            var cliFailure: String?
+            if runForge != nil || LoginEnvironment.which("gh") != nil {
+                var candidateEnvs: [[String: String]] = [environment]
+                if let fallbackUserToken, !fallbackUserToken.isEmpty, fallbackUserToken != environment["GH_TOKEN"] {
+                    var alt = LoginEnvironment.withoutOverlay
+                    alt.merge(GitHubCredentials.humanOverlay(token: fallbackUserToken)) { _, new in new }
+                    candidateEnvs.append(alt)
+                }
+                for candidateEnv in candidateEnvs {
+                    do {
+                        let result = try await invokeForge("gh", arguments: arguments, environment: candidateEnv, runForge: runForge)
+                        if result.succeeded {
+                            if let created = Self.pullRequestURL(in: result.output + "\n" + result.errorOutput, matching: web) {
+                                return created
+                            }
+                            if let resolvedSource,
+                               let existing = await existingGitHubPullRequestURL(
+                                   source: resolvedSource, spec: spec, web: web, environment: candidateEnv, runForge: runForge
+                               ) {
+                                return existing
+                            }
+                        } else {
+                            if let existing = Self.existingRequestURL(in: result, web: web) {
+                                return existing
+                            }
+                            let combined = result.output + "\n" + result.errorOutput
+                            if combined.lowercased().contains("already exist"), let resolvedSource,
+                               let existing = await existingGitHubPullRequestURL(
+                                   source: resolvedSource, spec: spec, web: web, environment: candidateEnv, runForge: runForge
+                               ) {
+                                return existing
+                            }
+                            cliFailure = Self.redactedBounded(result.failureMessage, secrets: secrets)
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        cliFailure = Self.redactedBounded(error.localizedDescription, secrets: secrets)
+                    }
+                }
+            }
+
+            if let spec, spec.host == "github.com", let resolvedSource, let resolvedTarget {
+                var tokens: [String] = []
+                for candidate in [environment["GH_TOKEN"], environment["GITHUB_TOKEN"], fallbackUserToken].compactMap({ $0 }) {
+                    let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty && !tokens.contains(trimmed) {
+                        tokens.append(trimmed)
+                    }
+                }
+                for apiToken in tokens {
+                    do {
+                        return try await GitHubAPI.createPullRequest(
+                            ownerRepo: spec.ownerRepo,
+                            title: title,
+                            body: body,
+                            head: resolvedSource,
+                            base: resolvedTarget,
+                            token: apiToken,
+                            transport: requestGitHubAPI ?? GitHubAPI.sendUnisolated
+                        )
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        cliFailure = Self.redactedBounded(error.localizedDescription, secrets: secrets)
+                    }
+                }
+            }
+
+            throw ShellError(cliFailure ?? "gh was not found on your PATH, and no GitHub account is connected.")
         }
-        if !result.succeeded, let existing = Self.existingRequestURL(in: result, web: await remoteWebURL()) {
-            return existing
+    }
+
+    private func invokeForge(
+        _ tool: String,
+        arguments: [String],
+        environment: [String: String]?,
+        runForge: (@Sendable (String, [String], URL, [String: String]?) async throws -> ShellResult)?
+    ) async throws -> ShellResult {
+        if let runForge {
+            return try await runForge(tool, arguments, directory, environment)
         }
-        try Self.check(result)
-        let text = result.output + "\n" + result.errorOutput
-        let match = text.firstMatch(of: #/https://\S+/#)
-        return match.flatMap { URL(string: String($0.output)) }
+        return try await Shell.run(tool: tool, arguments, in: directory, environment: environment, timeout: 300)
+    }
+
+    private func existingGitHubPullRequestURL(
+        source: String,
+        spec: (host: String, ownerRepo: String)?,
+        web: URL?,
+        environment: [String: String],
+        runForge: (@Sendable (String, [String], URL, [String: String]?) async throws -> ShellResult)?
+    ) async -> URL? {
+        var arguments = ["pr", "view", source, "--json", "url"]
+        if let spec {
+            arguments += ["--repo", "\(spec.host)/\(spec.ownerRepo)"]
+        }
+        guard let result = try? await invokeForge("gh", arguments: arguments, environment: environment, runForge: runForge),
+              result.succeeded else {
+            return nil
+        }
+        struct ViewPayload: Decodable { let url: URL }
+        if let decoded = try? JSONDecoder().decode(ViewPayload.self, from: result.stdout),
+           Self.pullRequestMatchesRepository(decoded.url, repository: web) {
+            return decoded.url
+        }
+        return Self.pullRequestURL(in: result.output + "\n" + result.errorOutput, matching: web)
+    }
+
+    /// Extracts the first valid pull or merge request URL, skipping CLI update banner links and mismatched repositories.
+    static func pullRequestURL(in text: String, matching repositoryURL: URL? = nil) -> URL? {
+        let trimCharacters = CharacterSet(charactersIn: ".,;:)>]!'\"")
+        for match in text.matches(of: #/https://[^\s<>"'\)\]]+/#) {
+            let raw = String(match.output).trimmingCharacters(in: trimCharacters)
+            guard let url = URL(string: raw),
+                  pullRequestMatchesRepository(url, repository: repositoryURL) else { continue }
+            return url
+        }
+        return nil
+    }
+
+    private static func pullRequestMatchesRepository(_ url: URL, repository: URL?) -> Bool {
+        guard let link = MergeRequestLink(url: url) else { return false }
+        guard let repository else { return true }
+        guard let expectedHost = repository.host?.lowercased(),
+              link.url.host?.lowercased() == expectedHost else {
+            return false
+        }
+        let repoParts = repository.pathComponents.filter { $0 != "/" }
+        guard repoParts.count >= 2 else { return true }
+        let suffix: [String] = switch link.forge {
+        case .github: ["pull", String(link.number)]
+        case .gitlab: ["-", "merge_requests", String(link.number)]
+        case .gitea: ["pulls", String(link.number)]
+        }
+        let actualParts = link.url.pathComponents.filter { $0 != "/" }
+        let expected = repoParts + suffix
+        guard actualParts.count == expected.count else { return false }
+        return zip(actualParts, expected).allSatisfy { lhs, rhs in
+            link.forge == .github ? lhs.caseInsensitiveCompare(rhs) == .orderedSame : lhs == rhs
+        }
+    }
+
+    /// Parses a normalized GitHub host and `owner/repo` pair from an origin remote string.
+    static func gitHubRepositorySpecifier(from remote: String) -> (host: String, ownerRepo: String)? {
+        guard let web = webURL(for: remote),
+              var components = URLComponents(url: web, resolvingAgainstBaseURL: false),
+              components.scheme == "https" || components.scheme == "http",
+              let host = components.host?.lowercased(),
+              host == "github.com" || host.hasPrefix("github.") || host.hasSuffix(".github.com") else {
+            return nil
+        }
+        components.user = nil
+        components.password = nil
+        components.port = nil
+        guard let cleanURL = components.url else { return nil }
+        let parts = cleanURL.pathComponents.filter { $0 != "/" }
+        guard parts.count >= 2 else { return nil }
+        let owner = parts[0]
+        let repo = parts[1]
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+        guard !owner.isEmpty, !repo.isEmpty, owner != ".", owner != "..", repo != ".", repo != "..",
+              owner.unicodeScalars.allSatisfy({ allowed.contains($0) }),
+              repo.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            return nil
+        }
+        return (host, "\(owner)/\(repo)")
+    }
+
+    /// Builds a valid `ensembyte/...` Git branch name from a commit title and hash.
+    static func sanitizedPullRequestBranch(title: String, commitHash: String) -> String {
+        let hexSuffix = String(commitHash.lowercased().filter(\.isHexDigit).prefix(7))
+        let suffix = hexSuffix.isEmpty ? "head" : hexSuffix
+        var slug = title.lowercased().map { char -> String in
+            guard char.isASCII && (char.isLetter || char.isNumber) else { return "-" }
+            return String(char)
+        }.joined()
+        while slug.contains("--") {
+            slug = slug.replacingOccurrences(of: "--", with: "-")
+        }
+        slug = slug.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        if slug.count > 40 {
+            slug = String(slug.prefix(40)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        }
+        let stem = slug.isEmpty ? "pr" : slug
+        return "ensembyte/\(stem)-\(suffix)"
+    }
+
+    static func credentialSecrets(in environment: [String: String], extra: String? = nil, remote: String? = nil) -> [String] {
+        var secrets = [
+            "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+            "GITLAB_TOKEN", "GLAB_TOKEN", "GITEA_TOKEN", "TEA_TOKEN",
+        ].compactMap { environment[$0] }
+        if let extra, !extra.isEmpty {
+            secrets.append(extra)
+        }
+        if let remote, let password = URLComponents(string: remote)?.password, !password.isEmpty {
+            secrets.append(password)
+        }
+        return secrets.filter { !$0.isEmpty }
+    }
+
+    static func redactedBounded(_ message: String, secrets: [String], limit: Int = 800) -> String {
+        let redacted = GitHubError.redact(message, secrets: secrets).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard redacted.count > limit else { return redacted }
+        return String(redacted.prefix(limit)) + "…"
+    }
+
+    private func hasRef(_ ref: String) async -> Bool {
+        (try? await run(["rev-parse", "--verify", "--quiet", ref]))?.succeeded ?? false
+    }
+
+    private func originDefaultOrLocalBranch(origin: String) async -> String {
+        if let remoteDefault = try? await remoteDefaultBranch(at: origin) {
+            return remoteDefault
+        }
+        return await defaultBranch()
+    }
+
+    private func uniquePullRequestBranch(base: String, origin: String) async -> String {
+        var attempt = 1
+        while attempt < 50 {
+            let candidate = attempt == 1 ? base : "\(base)-\(attempt)"
+            let localExists = await hasRef("refs/heads/\(candidate)")
+            let remoteExists = (try? await remoteBranchHead(candidate, at: origin)) != nil
+            if !localExists && !remoteExists {
+                return candidate
+            }
+            attempt += 1
+        }
+        return "\(base)-\(UUID().uuidString.lowercased().prefix(6))"
     }
 
     /// The open request a forge names when creating another for the same branch fails:
@@ -365,8 +774,8 @@ struct Git: Sendable {
     static func existingRequestURL(in result: ShellResult, web: URL?) -> URL? {
         let text = result.output + "\n" + result.errorOutput
         guard text.lowercased().contains("already exist") else { return nil }
-        if let match = text.firstMatch(of: #/https://\S+/#), let url = URL(string: String(match.output)) {
-            return url
+        if let prURL = pullRequestURL(in: text, matching: web) {
+            return prURL
         }
         guard let match = text.firstMatch(of: #/!(\d+)/#), var web else { return nil }
         if web.user != nil, var components = URLComponents(url: web, resolvingAgainstBaseURL: false) {

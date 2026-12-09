@@ -6218,6 +6218,35 @@ extension ThreadRuntime {
         )
     }
 
+    func seedTurnForHydraTesting(
+        baseCheckpoint: String?,
+        endCheckpoint: String?,
+        completedAt: Date? = .now,
+        touchedPaths: [String] = [],
+        editedPaths: [String]? = nil
+    ) {
+        var turn = TurnRecord(index: (turns.map(\.index).max() ?? -1) + 1)
+        turn.status = .completed
+        turn.completedAt = completedAt
+        turn.baseCheckpoint = baseCheckpoint
+        turn.endCheckpoint = endCheckpoint
+        turn.touchedPaths = touchedPaths
+        turns.append(turn)
+
+        let toolPaths = editedPaths ?? touchedPaths
+        if !toolPaths.isEmpty {
+            let edits = toolPaths.map { FileEdit(path: $0, additions: 1, deletions: 0) }
+            let item = TimelineItem(
+                id: "hydra-seed-\(turn.id.uuidString)",
+                turnID: turn.id,
+                content: .tool(ToolCall(kind: .edit, title: "Seeded edits", edits: edits))
+            )
+            let entry = TimelineEntry(item)
+            entries.append(entry)
+            entryIndex[item.id] = entry
+        }
+    }
+
     func seedCompletedEntriesForTesting(count: Int) {
         guard count > 0 else { return }
         var turn = TurnRecord(index: (turns.map(\.index).max() ?? -1) + 1)

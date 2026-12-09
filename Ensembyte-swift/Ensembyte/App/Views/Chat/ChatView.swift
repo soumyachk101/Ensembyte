@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses the selected thread, its runtime, and the saved Hydra goal checkpoint.
- * [OUTPUT]: Displays chat controls, provider and Hydra recovery, and publication verification.
+ * [INPUT]: Uses the selected thread, its runtime, Git repository state, and the saved Hydra goal checkpoint.
+ * [OUTPUT]: Displays chat controls, provider and Hydra recovery, branch-safe pull request actions, and publication verification.
  * [POS]: Connects chat controls to the selected thread runtime.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -1940,15 +1940,7 @@ private struct GitActionsMenu: View {
             let repository = Git(directory)
             var url: URL?
             let error = await git.perform(directory, "Opening pull request") {
-                try await repository.push()
-                let subject = (try? await repository.output(["log", "-1", "--pretty=%s"]))?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let body = (try? await repository.output(["log", "-1", "--pretty=%b"]))?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                url = try await repository.createPullRequest(
-                    title: subject.isEmpty ? "Update" : subject,
-                    body: body.isEmpty ? "Opened from Ensembyte." : body
-                )
+                url = try await repository.openPullRequest()
             }
             if let error {
                 model.alert = AppAlert(title: "Could not open a pull request", message: error.localizedDescription)
