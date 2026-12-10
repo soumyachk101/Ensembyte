@@ -16,13 +16,13 @@ struct SidebarView: View {
     @State private var newGroupForThreadID: UUID?
     @State private var renamingGroup: SidebarGroup?
     @State private var groupNameText = ""
-    @State private var renaming: ChatThread?
+    @State private var renaming: RenamingThreadPopover?
     @State private var renameText = ""
-    /// The thread whose delete popover is open, by id: the popover's binding compares two
-    /// UUIDs and never reaches into a thread snapshot that may since have changed hands.
-    @State private var pendingDeletionID: UUID?
-    /// The thread whose archive question is open, by id, the same way.
-    @State private var pendingArchiveID: UUID?
+    /// The thread row whose delete popover is open, keyed by both thread id and item id so
+    /// mirrored running rows never present duplicate popovers.
+    @State private var pendingDeletion: PendingThreadPopover?
+    /// The thread row whose archive question is open, keyed by item id the same way.
+    @State private var pendingArchive: PendingThreadPopover?
     /// A delete the popover confirmed, carried out once the popover has closed (see
     /// `confirmDeletion` and `deletePopover`).
     @State private var confirmedDeletion: ConfirmedDeletion?
@@ -111,7 +111,9 @@ struct SidebarView: View {
             .padding(.horizontal, Chrome.listInset)
             .padding(.top, inPopover ? 12 : 14)
 
-            let builtItems = query.isEmpty ? listItems(placements: placements, helpers: helpers) : []
+            let runningEntries = query.isEmpty ? SidebarRunningProminence.entries(threads: model.threads, isRuntimeRunning: isThreadRunning) : []
+            let runningTriggerIDs = SidebarRunningProminence.runningSet(from: runningEntries)
+            let builtItems = query.isEmpty ? listItems(placements: placements, helpers: helpers, runningEntries: runningEntries, runningSet: runningTriggerIDs) : []
             let focusRows = query.isEmpty ? focusableRows(from: builtItems) : searchFocusableRows(helpers: helpers)
 
             ScrollViewReader { proxy in
@@ -139,7 +141,9 @@ struct SidebarView: View {
                             settledCollapsed: model.settings.settledCollapsed,
                             collapsedHeadGroups: model.settings.collapsedSidebarGroups,
                             sidebarActivityView: model.settings.sidebarActivityView,
-                            hydraAutoHidesIdleHeads: model.settings.hydraAutoHidesIdleHeads
+                            hydraAutoHidesIdleHeads: model.settings.hydraAutoHidesIdleHeads,
+                            runningIDs: runningTriggerIDs,
+                            runningCollapsed: model.settings.runningSectionCollapsed
                         )
                     )
                     .padding(.horizontal, Chrome.listInset)
@@ -265,20 +269,32 @@ struct SidebarView: View {
         .background { if !inPopover { WindowDragArea() } }
         // Read only in the popover: the list itself has no reason to re-render on selection.
         .onChange(of: inPopover ? model.selectedThreadID : nil) { if inPopover { dismiss?() } }
-        .onChange(of: menuRequests.rename) { _, thread in
-            guard let thread else { return }
+        .onChange(of: menuRequests.rename) { _, request in
+            guard let request else { return }
             menuRequests.rename = nil
-            renameText = thread.title
-            renaming = thread
+            let itemID = SidebarRunningProminence.resolvePopoverItemID(
+                threadID: request.thread.id,
+                explicitItemID: request.itemID,
+                focusedItemID: focusedItemID,
+                visibleItemIDs: currentVisibleItemIDs()
+            )
+            renameText = request.thread.title
+            renaming = RenamingThreadPopover(thread: request.thread, itemID: itemID)
         }
-        .onChange(of: menuRequests.delete) { _, thread in
-            guard let thread else { return }
+        .onChange(of: menuRequests.delete) { _, request in
+            guard let request else { return }
             menuRequests.delete = nil
             if model.settings.confirmBeforeDeleting {
-                pendingDeletionID = thread.id
+                let itemID = SidebarRunningProminence.resolvePopoverItemID(
+                    threadID: request.thread.id,
+                    explicitItemID: request.itemID,
+                    focusedItemID: focusedItemID,
+                    visibleItemIDs: currentVisibleItemIDs()
+                )
+                pendingDeletion = PendingThreadPopover(threadID: request.thread.id, itemID: itemID)
             } else {
                 withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
-                    model.delete(thread.id)
+                    model.delete(request.thread.id)
                 }
             }
         }
@@ -295,11 +311,17 @@ struct SidebarView: View {
             groupNameText = group.name
             renamingGroup = group
         }
-        // The shortcut's question lands on the thread's own row.
+        // The shortcut's question lands on the thread's resolved visible row.
         .onChange(of: model.archiveRequest) { _, request in
             guard let request, model.thread(request.threadID) != nil else { return }
             model.archiveRequest = nil
-            pendingArchiveID = request.threadID
+            let itemID = SidebarRunningProminence.resolvePopoverItemID(
+                threadID: request.threadID,
+                explicitItemID: nil,
+                focusedItemID: focusedItemID,
+                visibleItemIDs: currentVisibleItemIDs()
+            )
+            pendingArchive = PendingThreadPopover(threadID: request.threadID, itemID: itemID)
         }
         .onAppear {
             if inPopover {
@@ -340,17 +362,26 @@ struct SidebarView: View {
     /// popover hangs on, and in the Threads popover the whole list with it (the delete
     /// selects a neighbour, which dismisses the list); the popover's dismissal then read
     /// this binding on a view already torn down and crashed in the getter.
-    private func deletePopover<Row: View>(for thread: ChatThread, on row: Row) -> some View {
-        let threadID = thread.id
+    private func currentVisibleItemIDs() -> [String] {
+        let placements = threadPlacements
+        let helpers = helpersByParent(placements: placements)
+        if query.isEmpty {
+            return listItems(placements: placements, helpers: helpers).map(\.id)
+        }
+        return searchResults(helpers: helpers).flatMap(\.threads).map(\.sidebarItemID)
+    }
+
+    private func deletePopover<Row: View>(for thread: ChatThread, itemID: String, on row: Row) -> some View {
+        let target = PendingThreadPopover(threadID: thread.id, itemID: itemID)
         return row.popover(
             isPresented: Binding(
-                get: { pendingDeletionID == threadID },
-                set: { if !$0, pendingDeletionID == threadID { pendingDeletionID = nil } }
+                get: { pendingDeletion == target },
+                set: { if !$0, pendingDeletion == target { pendingDeletion = nil } }
             ),
             arrowEdge: .trailing
         ) {
-            DeleteThreadPopover(thread: model.thread(threadID) ?? thread) { removeWorktree in
-                confirmDeletion(of: threadID, removeWorktree: removeWorktree)
+            DeleteThreadPopover(thread: model.thread(target.threadID) ?? thread) { removeWorktree in
+                confirmDeletion(of: target.threadID, removeWorktree: removeWorktree)
             }
             .onAppear { isDeletePopoverShown = true }
             .onDisappear {
@@ -362,12 +393,12 @@ struct SidebarView: View {
 
     /// The rename field, asked in a popover on the row itself like the delete question.
     /// Clicking away keeps the thread's title.
-    private func renamePopover<Row: View>(for thread: ChatThread, on row: Row) -> some View {
+    private func renamePopover<Row: View>(for thread: ChatThread, itemID: String, on row: Row) -> some View {
         let threadID = thread.id
         return row.popover(
             isPresented: Binding(
-                get: { renaming?.id == threadID },
-                set: { if !$0 { renaming = nil } }
+                get: { renaming?.thread.id == threadID && renaming?.itemID == itemID },
+                set: { if !$0, renaming?.itemID == itemID { renaming = nil } }
             ),
             arrowEdge: .bottom
         ) {
@@ -382,31 +413,31 @@ struct SidebarView: View {
     /// instead confirms nothing.
     private func confirmDeletion(of id: UUID, removeWorktree: Bool) {
         confirmedDeletion = ConfirmedDeletion(threadID: id, removeWorktree: removeWorktree)
-        pendingDeletionID = nil
-        pendingArchiveID = nil
+        pendingDeletion = nil
+        pendingArchive = nil
         if !isDeletePopoverShown { carryOutConfirmedDeletion() }
     }
 
     /// The shortcut's question on a row: archive, which Return answers, or delete. The
     /// delete goes the delete popover's way (see `confirmDeletion`), so the row the
     /// question hangs on is gone only once the popover is.
-    private func archivePopover<Row: View>(for thread: ChatThread, on row: Row) -> some View {
-        let threadID = thread.id
+    private func archivePopover<Row: View>(for thread: ChatThread, itemID: String, on row: Row) -> some View {
+        let target = PendingThreadPopover(threadID: thread.id, itemID: itemID)
         return row.popover(
             isPresented: Binding(
-                get: { pendingArchiveID == threadID },
-                set: { if !$0, pendingArchiveID == threadID { pendingArchiveID = nil } }
+                get: { pendingArchive == target },
+                set: { if !$0, pendingArchive == target { pendingArchive = nil } }
             ),
             arrowEdge: .trailing
         ) {
             ArchiveThreadPopover(
-                thread: model.thread(threadID) ?? thread,
+                thread: model.thread(target.threadID) ?? thread,
                 onArchive: {
-                    pendingArchiveID = nil
-                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.archive(threadID) }
+                    pendingArchive = nil
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.archive(target.threadID) }
                 },
-                onDelete: { confirmDeletion(of: threadID, removeWorktree: false) },
-                onDismiss: { pendingArchiveID = nil }
+                onDelete: { confirmDeletion(of: target.threadID, removeWorktree: false) },
+                onDismiss: { pendingArchive = nil }
             )
             .onAppear { isDeletePopoverShown = true }
             .onDisappear {
@@ -439,13 +470,23 @@ struct SidebarView: View {
         let removeWorktree: Bool
     }
 
+    private struct PendingThreadPopover: Equatable {
+        let threadID: UUID
+        let itemID: String
+    }
+
+    private struct RenamingThreadPopover: Equatable {
+        let thread: ChatThread
+        let itemID: String
+    }
+
     /// How a row enters and leaves the list. A settled thread's row, headers and
     /// gaps ride the list's own motion: under Reduce Motion every row uses opacity-only.
     private func rowTransition(_ item: SidebarItem) -> AnyTransition {
         let settledOrStructural: Bool = switch item.kind {
         case .thread(let thread, _, _, _, _, _, _):
             thread.isSettled
-        case .settledHeader(_, _), .userGroup(_, _, _), .gap(_):
+        case .settledHeader(_, _), .userGroup(_, _, _), .runningHeader(_, _, _), .gap(_):
             true
         default:
             false
@@ -458,6 +499,31 @@ struct SidebarView: View {
         switch item.kind {
         case .gap(let height):
             Color.clear.frame(height: height)
+        case .runningHeader(let count, let isCollapsed, let isFirst):
+            RunningHeader(count: count, isCollapsed: isCollapsed, isFirst: isFirst)
+        case .runningThread(let thread, let projectName, let projectIcon, let isNested, let runningChildCount):
+            archivePopover(for: thread, itemID: item.id, on: renamePopover(for: thread, itemID: item.id, on: deletePopover(for: thread, itemID: item.id, on: RunningThreadRow(
+                snapshot: thread,
+                projectName: projectName,
+                projectIcon: projectIcon,
+                isNested: isNested,
+                runningChildCount: runningChildCount,
+                menuRequests: menuRequests,
+                onRename: {
+                    let live = model.thread(thread.id) ?? thread
+                    renameText = live.title
+                    renaming = RenamingThreadPopover(thread: live, itemID: item.id)
+                },
+                onDelete: {
+                    if model.settings.confirmBeforeDeleting {
+                        pendingDeletion = PendingThreadPopover(threadID: thread.id, itemID: item.id)
+                    } else {
+                        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                            model.delete(thread.id)
+                        }
+                    }
+                }
+            ))))
         case .project(let project, let count):
             ProjectRow(snapshot: project, count: count)
         case .header(let title, let isFirst):
@@ -524,7 +590,7 @@ struct SidebarView: View {
                 }
         case .helper(let thread, let isLast):
             let groupID = thread.parentThreadID.flatMap { trackedUserGroupID(forID: $0) }
-            archivePopover(for: thread, on: deletePopover(for: thread, on: SidebarHelperRow(
+            archivePopover(for: thread, itemID: item.id, on: renamePopover(for: thread, itemID: item.id, on: deletePopover(for: thread, itemID: item.id, on: SidebarHelperRow(
                 snapshot: thread,
                 isLast: isLast,
                 menuRequests: menuRequests,
@@ -533,18 +599,18 @@ struct SidebarView: View {
                     // The live record: the item's snapshot does not follow a title change.
                     let live = model.thread(thread.id) ?? thread
                     renameText = live.title
-                    renaming = live
+                    renaming = RenamingThreadPopover(thread: live, itemID: item.id)
                 },
                 onDelete: {
                     if model.settings.confirmBeforeDeleting {
-                        pendingDeletionID = thread.id
+                        pendingDeletion = PendingThreadPopover(threadID: thread.id, itemID: item.id)
                     } else {
                         withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
                             model.delete(thread.id)
                         }
                     }
                 }
-            ).equatable()))
+            ).equatable())))
             .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(Self.listSpace)) }) { frame in
                 rowHeights.note(item.id, frame.height)
                 groupFrames.noteMember(groupID: groupID, itemID: item.id, frame: frame)
@@ -571,7 +637,7 @@ struct SidebarView: View {
                 .modifier(RidesWithDraggedParent(parentID: parent.id, drag: drag))
         case .fork(let thread, let rootParentID, let depth, let isLast, let hasSubforks):
             let groupID = trackedUserGroupID(for: thread)
-            archivePopover(for: thread, on: renamePopover(for: thread, on: deletePopover(for: thread, on: SidebarForkRow(
+            archivePopover(for: thread, itemID: item.id, on: renamePopover(for: thread, itemID: item.id, on: deletePopover(for: thread, itemID: item.id, on: SidebarForkRow(
                 snapshot: thread,
                 depth: depth,
                 isLast: isLast,
@@ -583,11 +649,11 @@ struct SidebarView: View {
                 onRename: {
                     let live = model.thread(thread.id) ?? thread
                     renameText = live.title
-                    renaming = live
+                    renaming = RenamingThreadPopover(thread: live, itemID: item.id)
                 },
                 onDelete: {
                     if model.settings.confirmBeforeDeleting {
-                        pendingDeletionID = thread.id
+                        pendingDeletion = PendingThreadPopover(threadID: thread.id, itemID: item.id)
                     } else {
                         withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
                             model.delete(thread.id)
@@ -665,23 +731,38 @@ struct SidebarView: View {
         }
     }
 
+    private func isThreadRunning(_ id: UUID) -> Bool {
+        guard let runtime = model.existingRuntime(for: id) else { return false }
+        return runtime.isRunning || runtime.isHydraMerging || runtime.hasWorkingHelpers || !runtime.backgroundTasks.isEmpty
+    }
+
     /// The list in the current layout, built only when something that places a row has
     /// changed: where the threads sit (`ThreadPlacement`), the projects, which threads need
-    /// attention (they head the activity layout), the layout flag, the settled fold or a
-    /// provider group's fold. A title or a head's progress note reaches its row through
-    /// the model's per-thread cell (see `SidebarThreadRow.thread`) without the list being
-    /// built again.
-    private func listItems(placements: [ThreadPlacement], helpers: [UUID: [ChatThread]]) -> [SidebarItem] {
+    /// attention (they head the activity layout), active running threads/heads, the layout
+    /// flag, the settled fold or a provider group's fold. A title or a head's progress note
+    /// reaches its row through the model's per-thread cell (see `SidebarThreadRow.thread`)
+    /// without the list being built again.
+    private func listItems(
+        placements: [ThreadPlacement],
+        helpers: [UUID: [ChatThread]],
+        runningEntries: [SidebarRunningProminence.Entry]? = nil,
+        runningSet: Set<UUID>? = nil
+    ) -> [SidebarItem] {
         let activity = model.settings.sidebarActivityView
         let autoHidesIdleHeads = model.settings.hydraAutoHidesIdleHeads
         let parentsShowingHeads = autoHidesIdleHeads
             ? Set(helpers.compactMap { parent, heads in hasRunningHead(heads) ? parent : nil })
             : []
+        let resolvedRunningEntries = runningEntries ?? SidebarRunningProminence.entries(threads: model.threads, isRuntimeRunning: isThreadRunning)
+        let resolvedRunningSet = runningSet ?? SidebarRunningProminence.runningSet(from: resolvedRunningEntries)
+        let runningCollapsed = model.settings.runningSectionCollapsed
         let key = SidebarItemCache.Key(
             placements: placements,
             projects: model.projects,
             sidebarGroups: model.sidebarGroups,
             attention: activity ? Set(model.threads.filter { needsAttention($0) }.map(\.id)) : [],
+            running: resolvedRunningSet,
+            runningCollapsed: runningCollapsed,
             activityView: activity,
             activityThreadStyle: model.settings.activityThreadStyle,
             settledCollapsed: model.settings.settledCollapsed,
@@ -690,8 +771,37 @@ struct SidebarView: View {
             parentsShowingHeads: parentsShowingHeads
         )
         return itemCache.items(for: key) {
-            activity ? activityItems(helpers: helpers) : projectItems(helpers: helpers)
+            activity
+                ? activityItems(helpers: helpers, runningEntries: resolvedRunningEntries)
+                : projectItems(helpers: helpers, runningEntries: resolvedRunningEntries)
         }
+    }
+
+    private func runningSectionItems(entries: [SidebarRunningProminence.Entry]) -> [SidebarItem] {
+        guard !entries.isEmpty else { return [] }
+        let collapsed = model.settings.runningSectionCollapsed
+        var items: [SidebarItem] = [
+            SidebarItem(
+                id: SidebarRunningProminence.headerItemID,
+                kind: .runningHeader(count: entries.count, isCollapsed: collapsed, isFirst: true)
+            )
+        ]
+        guard !collapsed else { return items }
+        let compact = model.settings.activityThreadStyle == .icon
+        for entry in entries {
+            let project = model.project(entry.thread.projectID)
+            items.append(SidebarItem(
+                id: SidebarRunningProminence.itemID(for: entry.thread.id),
+                kind: .runningThread(
+                    entry.thread,
+                    projectName: compact ? nil : project?.name,
+                    projectIcon: project?.icon,
+                    isNested: entry.isNestedUnderParent,
+                    runningChildCount: entry.runningChildCount
+                )
+            ))
+        }
+        return items
     }
 
     /// Whether any of these heads is still running. Read through the model rather than the
@@ -807,7 +917,7 @@ struct SidebarView: View {
 
     /// Hydra heads in card order: running heads first, newest `createdAt` first among
     /// them, then finished heads, newest first.
-    fileprivate static func orderedHeads(_ heads: [ChatThread]) -> [ChatThread] {
+    nonisolated fileprivate static func orderedHeads(_ heads: [ChatThread]) -> [ChatThread] {
         heads.sorted { lhs, rhs in
             let lhsRunning = lhs.hydra?.status == .running
             let rhsRunning = rhs.hydra?.status == .running
@@ -866,16 +976,21 @@ struct SidebarView: View {
 
     // MARK: Project layout
 
-    private func projectItems(helpers: [UUID: [ChatThread]]) -> [SidebarItem] {
-        var items: [SidebarItem] = []
+    private func projectItems(helpers: [UUID: [ChatThread]], runningEntries: [SidebarRunningProminence.Entry] = []) -> [SidebarItem] {
+        var items: [SidebarItem] = runningSectionItems(entries: runningEntries)
+        if !items.isEmpty && (!model.orderedSidebarGroups.isEmpty || !model.projects.isEmpty) {
+            items.append(SidebarItem(id: "gap-after-running", kind: .gap(Chrome.groupGap)))
+        }
         let validGroupIDs = Set(model.sidebarGroups.map(\.id))
         let allStandalone = model.threads.filter(\.isStandaloneListCandidate)
         let allGroupByID = Dictionary(uniqueKeysWithValues: allStandalone.map { ($0.id, SidebarForkLayout.effectiveGroupID(of: $0, validGroupIDs: validGroupIDs)) })
         let allVisibleSources = Set(allStandalone.filter { !$0.isSettled }.map(\.id))
             .union(model.visibleThreadModeHeadIDs(in: allStandalone))
         let allForksBySource = SidebarForkLayout.forksBySource(in: allStandalone, visibleSources: allVisibleSources, groupByID: allGroupByID)
-        items.append(contentsOf: userGroupSectionItems(helpers: helpers, forksBySource: allForksBySource, validGroupIDs: validGroupIDs))
-        if !items.isEmpty && !model.projects.isEmpty {
+        let hadRunning = !items.isEmpty
+        let userGroupItems = userGroupSectionItems(helpers: helpers, forksBySource: allForksBySource, validGroupIDs: validGroupIDs, startsAfterItems: hadRunning)
+        items.append(contentsOf: userGroupItems)
+        if !userGroupItems.isEmpty && !model.projects.isEmpty {
             items.append(SidebarItem(id: "gap-after-user-groups", kind: .gap(Chrome.groupGap)))
         }
         for (index, project) in model.projects.enumerated() {
@@ -987,7 +1102,7 @@ struct SidebarView: View {
 
     // MARK: Activity layout
 
-    private func activityItems(helpers: [UUID: [ChatThread]]) -> [SidebarItem] {
+    private func activityItems(helpers: [UUID: [ChatThread]], runningEntries: [SidebarRunningProminence.Entry] = []) -> [SidebarItem] {
         let shown = model.threads.filter { !$0.isArchived && !$0.isInPanel }
         let validGroupIDs = Set(model.sidebarGroups.map(\.id))
         // A helper whose parent is here sits under it (see helperItems); one whose parent is
@@ -1009,9 +1124,9 @@ struct SidebarView: View {
         let attention = Self.placed(active.filter { needsAttention($0) && !$0.isSettled })
         let attentionIDs = Set(attention.map(\.id))
         let rest = active.filter { !needsAttention($0) || $0.isSettled }
-        var items: [SidebarItem] = []
+        var items: [SidebarItem] = runningSectionItems(entries: runningEntries)
         if !attention.isEmpty {
-            items.append(SidebarItem(id: "attention", kind: .header("Needs attention", isFirst: true)))
+            items.append(SidebarItem(id: "attention", kind: .header("Needs attention", isFirst: items.isEmpty)))
             items.append(contentsOf: activityThreadItems(attention, helpers: helpers, forksBySource: forksBySource))
         }
         items.append(contentsOf: userGroupSectionItems(
@@ -1421,11 +1536,12 @@ struct SidebarView: View {
         }
     }
 
-    private func threadRow(_ thread: ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]? = nil, movesInActivity: Bool = false, hasHelpers: Bool, hasForks: Bool = false, isDragged: Bool = false) -> some View {
+    private func threadRow(_ thread: ChatThread, itemID: String? = nil, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]? = nil, movesInActivity: Bool = false, hasHelpers: Bool, hasForks: Bool = false, isDragged: Bool = false) -> some View {
+        let resolvedItemID = itemID ?? thread.sidebarItemID
         // A thread with helpers or forks under it gets the fold button; a settled one shows none.
         // `.equatable()` skips the parent's re-evaluation for rows whose value inputs did
         // not change; the row still observes the model's per-thread cells inside its body.
-        return archivePopover(for: thread, on: renamePopover(for: thread, on: deletePopover(for: thread, on: SidebarThreadRow(
+        return archivePopover(for: thread, itemID: resolvedItemID, on: renamePopover(for: thread, itemID: resolvedItemID, on: deletePopover(for: thread, itemID: resolvedItemID, on: SidebarThreadRow(
             snapshot: thread,
             projectName: projectName,
             projectIcon: projectIcon,
@@ -1442,11 +1558,11 @@ struct SidebarView: View {
                 // The live record: the item's snapshot does not follow a title change.
                 let live = model.thread(thread.id) ?? thread
                 renameText = live.title
-                renaming = live
+                renaming = RenamingThreadPopover(thread: live, itemID: resolvedItemID)
             },
             onDelete: {
                 if model.settings.confirmBeforeDeleting {
-                    pendingDeletionID = thread.id
+                    pendingDeletion = PendingThreadPopover(threadID: thread.id, itemID: resolvedItemID)
                 } else {
                     withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
                         model.delete(thread.id)
@@ -1459,7 +1575,7 @@ struct SidebarView: View {
     // MARK: Keyboard navigation
 
     private var hasActiveModalPopover: Bool {
-        isCreatingGroup || isAddingProject || renaming != nil || renamingGroup != nil || pendingDeletionID != nil || pendingArchiveID != nil
+        isCreatingGroup || isAddingProject || renaming != nil || renamingGroup != nil || pendingDeletion != nil || pendingArchive != nil
     }
 
     private func searchFocusableRows(helpers: [UUID: [ChatThread]]) -> [SidebarFocusableRow] {
@@ -1540,6 +1656,9 @@ struct SidebarView: View {
         case .toggleSettled:
             withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.settings.settledCollapsed.toggle() }
             return .handled
+        case .toggleRunning:
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.settings.runningSectionCollapsed.toggle() }
+            return .handled
         case .toggleHeadGroup(let parentID, let provider):
             withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.settings.toggleSidebarGroupCollapsed(parent: parentID, provider: provider) }
             return .handled
@@ -1562,6 +1681,8 @@ struct SidebarView: View {
             withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.toggleSidebarGroupCollapsed(id) }
         case .toggleSettled:
             withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.settings.settledCollapsed.toggle() }
+        case .toggleRunning:
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.settings.runningSectionCollapsed.toggle() }
         case .toggleHeadGroup(let parentID, let provider):
             withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.settings.toggleSidebarGroupCollapsed(parent: parentID, provider: provider) }
         case .expandHelpersAndForks(let id):
@@ -1658,6 +1779,8 @@ struct SidebarAnimationTrigger: Equatable {
     private let collapsedHeadGroups: Set<String>
     private let sidebarActivityView: Bool
     private let hydraAutoHidesIdleHeads: Bool
+    private let runningIDs: Set<UUID>
+    private let runningCollapsed: Bool
 
     init(
         threads: [ChatThread],
@@ -1666,7 +1789,9 @@ struct SidebarAnimationTrigger: Equatable {
         settledCollapsed: Bool,
         collapsedHeadGroups: Set<String>,
         sidebarActivityView: Bool = false,
-        hydraAutoHidesIdleHeads: Bool = false
+        hydraAutoHidesIdleHeads: Bool = false,
+        runningIDs: Set<UUID> = [],
+        runningCollapsed: Bool = false
     ) {
         entries = threads.map {
             ThreadEntry(
@@ -1692,6 +1817,8 @@ struct SidebarAnimationTrigger: Equatable {
         self.collapsedHeadGroups = collapsedHeadGroups
         self.sidebarActivityView = sidebarActivityView
         self.hydraAutoHidesIdleHeads = hydraAutoHidesIdleHeads
+        self.runningIDs = runningIDs
+        self.runningCollapsed = runningCollapsed
     }
 }
 
@@ -1975,6 +2102,8 @@ enum SidebarHeadGrouping {
 struct SidebarItem: Identifiable {
     enum Kind {
         case gap(CGFloat)
+        case runningHeader(count: Int, isCollapsed: Bool, isFirst: Bool)
+        case runningThread(ChatThread, projectName: String?, projectIcon: ProjectIcon?, isNested: Bool, runningChildCount: Int)
         /// A project, with what a folded one shows: its threads and their helpers.
         case project(Project, count: Int)
         case header(String, isFirst: Bool)
@@ -2399,7 +2528,8 @@ private struct SidebarHelperRow: View, Equatable {
                     model: modelSnapshot,
                     thread: threadSnapshot,
                     settleFirst: settleFirstSnapshot,
-                    requests: requestsSnapshot
+                    requests: requestsSnapshot,
+                    itemID: threadSnapshot.sidebarItemID
                 ))
             }
             .accessibilityElement(children: .ignore)
@@ -2500,9 +2630,8 @@ private struct SidebarHelperRow: View, Equatable {
 /// finished the spinner freezes, the rotating word becomes a status label and
 /// the row mutes.
 ///
-/// Reads the head's running word off a steady 0.5 s tick so the word "Thinking" /
-/// "Pondering" / etc. rotates at the same cadence the chat uses, without a
-/// per-row timeline.
+/// Reads the head's running word off a shared 1 s ticker managed via `.task(id: isRunning)`
+/// so leaving the row or finishing the head tears down its subscription automatically.
 private struct ThreadModeHeadRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -2515,18 +2644,9 @@ private struct ThreadModeHeadRow: View {
     let isHovering: Bool
     let shape: RoundedRectangle
 
-    /// A clock the row reads to keep the working word in step with the chat. The
-    /// clock is shared across rows, so every running head in the sidebar rotates
-    /// its word at the same moment.
-    @State private var elapsedSeconds: Int64 = 0
-    /// Whether the row is currently running its word-tick loop. The loop turns
-    /// off when the head finishes so the row's right edge settles.
-    @State private var wordTaskRunning = false
-
-    /// The word the row prints while the head is running, drawn from the same
-    /// vocabulary the chat uses for the same head. A stable seed keeps two
-    /// heads from reading the same word on the same tick.
     private var workingWord: String {
+        let started = hydra?.startedAt ?? head.createdAt
+        let elapsedSeconds = isRunning ? Int64(max(0, SidebarWorkingTicker.shared.now.timeIntervalSince(started))) : 0
         let seed = WorkingWords.seed(head.id.uuidString)
         return WorkingWords.word(seed: seed, elapsedSeconds: elapsedSeconds)
     }
@@ -2590,39 +2710,15 @@ private struct ThreadModeHeadRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onAppear { initialiseClock() }
-        .onChange(of: isRunning) { _, newValue in
-            if newValue { startWordLoop() } else { stopWordLoop() }
-        }
-        .animation(SidebarMotion.hover(reduceMotion: reduceMotion), value: isFinished)
-    }
-
-    /// Reads the start time off the head's hydra state and walks the word
-    /// clock to the right place. Called once when the row first appears;
-    /// thereafter the timer is what keeps the word in step.
-    private func initialiseClock() {
-        let started = hydra?.startedAt ?? head.createdAt
-        elapsedSeconds = Int64(Date().timeIntervalSince(started))
-        if isRunning { startWordLoop() }
-    }
-
-    /// Starts a 0.5 s tick that walks the working word. Cancellable so
-    /// leaving the row tears it down cleanly.
-    private func startWordLoop() {
-        guard !wordTaskRunning else { return }
-        wordTaskRunning = true
-        Task { @MainActor in
-            while !Task.isCancelled, wordTaskRunning, isRunning {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                if Task.isCancelled { return }
-                guard wordTaskRunning, isRunning else { return }
-                elapsedSeconds &+= 1
+        .task(id: isRunning) {
+            guard isRunning else { return }
+            let token = SidebarWorkingTicker.shared.acquire()
+            defer { SidebarWorkingTicker.shared.release(token) }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
             }
         }
-    }
-
-    private func stopWordLoop() {
-        wordTaskRunning = false
+        .animation(SidebarMotion.hover(reduceMotion: reduceMotion), value: isFinished)
     }
 }
 
@@ -2713,8 +2809,8 @@ private struct HeadCardsRow: View {
                                     Button("Fork") {
                                         withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { _ = model.fork(head.id) }
                                     }
-                                    Button("Rename") { menuRequests.rename = head }
-                                    Button("Delete") { menuRequests.delete = head }
+                                    Button("Rename") { menuRequests.rename = SidebarMenuRequests.ThreadTarget(thread: head) }
+                                    Button("Delete") { menuRequests.delete = SidebarMenuRequests.ThreadTarget(thread: head) }
                                 }
                             }
                         }
@@ -2951,7 +3047,8 @@ private struct SidebarForkRow: View, Equatable {
                     model: modelSnapshot,
                     thread: threadSnapshot,
                     settleFirst: settleFirstSnapshot,
-                    requests: requestsSnapshot
+                    requests: requestsSnapshot,
+                    itemID: threadSnapshot.sidebarItemID
                 ))
             }
             .accessibilityElement(children: .ignore)
@@ -3266,7 +3363,8 @@ private struct SidebarThreadRow: View, Equatable {
                 model: modelSnapshot,
                 thread: threadSnapshot,
                 settleFirst: settleFirstSnapshot,
-                requests: requestsSnapshot
+                requests: requestsSnapshot,
+                itemID: threadSnapshot.sidebarItemID
             ))
         }
         // A settle or reopen asked for from the menu, the shortcut or the palette lands here,
@@ -3671,8 +3769,18 @@ private struct ThreadBadge: View {
 /// cycle back to the menu. Owned by the list's @State, touched on the main thread only.
 @Observable
 final class SidebarMenuRequests {
-    var rename: ChatThread?
-    var delete: ChatThread?
+    struct ThreadTarget: Equatable {
+        let thread: ChatThread
+        let itemID: String?
+
+        init(thread: ChatThread, itemID: String? = nil) {
+            self.thread = thread
+            self.itemID = itemID
+        }
+    }
+
+    var rename: ThreadTarget?
+    var delete: ThreadTarget?
     var newGroupForThreadID: UUID?
     var renameGroup: SidebarGroup?
 }
@@ -3788,12 +3896,13 @@ enum ThreadActions {
         model: AppModel,
         thread: ChatThread,
         settleFirst: Bool,
-        requests: SidebarMenuRequests
+        requests: SidebarMenuRequests,
+        itemID: String? = nil
     ) -> [RowAction] {
         let threadID = thread.id
-        var items = [RowAction(title: "Rename", symbol: "pencil") { [weak model, requests, thread] in
+        var items = [RowAction(title: "Rename", symbol: "pencil") { [weak model, requests, thread, itemID] in
             guard model != nil else { return }
-            requests.rename = thread
+            requests.rename = SidebarMenuRequests.ThreadTarget(thread: thread, itemID: itemID)
         }]
         // A helper keeps its place under its parent, and a settled thread its place at the
         // bottom; pinning would pull either out of it.
@@ -3852,9 +3961,9 @@ enum ThreadActions {
             }
             items += settleFirst ? [settle, archive] : [archive, settle]
         }
-        items.append(RowAction(title: "Delete…", symbol: "trash", isDestructive: true) { [weak model, requests, thread] in
+        items.append(RowAction(title: "Delete…", symbol: "trash", isDestructive: true) { [weak model, requests, thread, itemID] in
             guard model != nil else { return }
-            requests.delete = thread
+            requests.delete = SidebarMenuRequests.ThreadTarget(thread: thread, itemID: itemID)
         })
         return items
     }
@@ -4093,6 +4202,232 @@ private struct UserGroupHeader: View {
         }
         .contextMenu { [current, model, menuRequests] in
             RowActionMenuButtons(actions: Self.actions(group: current, model: model, requests: menuRequests))
+        }
+    }
+}
+
+/// Collapsible "Running" section header at the top of the sidebar showing live running count.
+private struct RunningHeader: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let count: Int
+    let isCollapsed: Bool
+    let isFirst: Bool
+
+    var body: some View {
+        Button {
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                model.settings.runningSectionCollapsed.toggle()
+            }
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .rotationEffect(SidebarMotion.chevronAngle(collapsed: isCollapsed))
+                    .animation(SidebarMotion.slide(reduceMotion: reduceMotion), value: isCollapsed)
+                MiniSpinner(cellSize: 2.0)
+                Text(verbatim: "Running")
+                    .font(.system(size: 12, weight: .semibold))
+                Text(verbatim: "\(count)")
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .opacity(0.8)
+                    .fixedSize()
+                    .contentTransition(.identity)
+                Spacer(minLength: 4)
+            }
+            .foregroundStyle(Chrome.secondaryText)
+            .padding(.horizontal, Chrome.rowHorizontalPadding)
+            .padding(.top, isFirst ? 2 : 14)
+            .padding(.bottom, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help(isCollapsed ? "Show running threads" : "Hide running threads")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(SidebarAccessibility.runningLabel(count: count)))
+        .accessibilityValue(Text(SidebarAccessibility.collapseValue(collapsed: isCollapsed)))
+        .accessibilityAddTraits(SidebarAccessibility.headerTraits(interactive: true))
+        .accessibilityAction {
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                model.settings.runningSectionCollapsed.toggle()
+            }
+        }
+        .accessibilityAction(named: Text(SidebarAccessibility.foldActionTitle(collapsed: isCollapsed))) {
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                model.settings.runningSectionCollapsed.toggle()
+            }
+        }
+    }
+}
+
+/// Prominent live running row surfacing active Hydra heads and parent/standalone threads.
+private struct RunningThreadRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let snapshot: ChatThread
+    let projectName: String?
+    let projectIcon: ProjectIcon?
+    let isNested: Bool
+    let runningChildCount: Int
+    let menuRequests: SidebarMenuRequests
+    let onRename: () -> Void
+    let onDelete: () -> Void
+
+    @State private var isHovering = false
+    @State private var isMenuPresented = false
+
+    private var thread: ChatThread { model.thread(snapshot.id) ?? snapshot }
+
+    private var workingWord: String {
+        let runtime = model.existingRuntime(for: thread.id)
+        let started = thread.hydra?.startedAt ?? runtime?.turnStartedAt ?? thread.createdAt
+        let elapsedSeconds = Int64(max(0, SidebarWorkingTicker.shared.now.timeIntervalSince(started)))
+        let seed = WorkingWords.seed(thread.id.uuidString)
+        return WorkingWords.word(seed: seed, elapsedSeconds: elapsedSeconds)
+    }
+
+    private var statusDetail: String {
+        if runningChildCount > 0 {
+            let noun = runningChildCount == 1 ? "head" : "heads"
+            return "\(workingWord) · \(runningChildCount) \(noun)"
+        }
+        if let projectName, !projectName.isEmpty {
+            return "\(workingWord) · \(projectName)"
+        }
+        return workingWord
+    }
+
+    var body: some View {
+        let isSelected = model.isSelected(thread.id)
+        let showsActions = isHovering || isMenuPresented
+        let shape = RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
+        Button {
+            model.selectedThreadID = thread.id
+        } label: {
+            HStack(spacing: 8) {
+                if let hydra = thread.hydra {
+                    HydraGlyph(
+                        persona: hydra.persona,
+                        size: 14,
+                        isRunning: hydra.status == .running,
+                        status: hydra.status
+                    )
+                    .frame(width: Chrome.iconSize)
+                } else if let projectIcon {
+                    ProjectIconMark(icon: projectIcon, size: 12)
+                        .frame(width: Chrome.iconSize)
+                } else {
+                    ProviderIcon(provider: thread.provider, size: 13)
+                        .frame(width: Chrome.iconSize)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: thread.title)
+                        .font(.system(size: isNested ? 12 : 12.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(Chrome.primaryText.opacity(isSelected ? 1 : 0.92))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(verbatim: statusDetail)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Chrome.secondaryText.opacity(0.85))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .id(statusDetail)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.leading, Chrome.rowHorizontalPadding + (isNested ? 14 : 0))
+            .padding(.trailing, Chrome.rowHorizontalPadding + (showsActions ? 26 : 18))
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                shape
+                    .fill(isSelected ? Chrome.overlay(0.12) : (isHovering ? Chrome.overlay(0.06) : Color.clear))
+                    .animation(SidebarMotion.hover(reduceMotion: reduceMotion), value: isSelected)
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .overlay(alignment: .trailing) {
+            Group {
+                if showsActions {
+                    RowActionsButton(
+                        actions: ThreadActions.make(model: model, thread: thread, requests: menuRequests, onRename: onRename, onDelete: onDelete),
+                        isPresented: $isMenuPresented
+                    )
+                } else {
+                    MiniSpinner(cellSize: 2.4)
+                        .help(workingWord)
+                }
+            }
+            .padding(.trailing, 6)
+        }
+        .onHover { hovering in
+            withAnimation(SidebarMotion.hover(reduceMotion: reduceMotion)) { isHovering = hovering }
+            if hovering { model.warmDocuments([thread.id]) }
+        }
+        .contextMenu { [thread, model, menuRequests] in
+            let settleFirstSnapshot = !thread.isHelper && model.settings.threadFinishAction == .settle
+            RowActionMenuButtons(actions: ThreadActions.makeContextMenu(
+                model: model,
+                thread: thread,
+                settleFirst: settleFirstSnapshot,
+                requests: menuRequests,
+                itemID: SidebarRunningProminence.itemID(for: thread.id)
+            ))
+        }
+        .task(id: thread.id) {
+            let token = SidebarWorkingTicker.shared.acquire()
+            defer { SidebarWorkingTicker.shared.release(token) }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(SidebarAccessibility.runningRowLabel(thread: thread, projectName: projectName)))
+        .accessibilityValue(Text(SidebarAccessibility.runningRowValue(workingWord: workingWord, runningChildCount: runningChildCount)))
+        .accessibilityAddTraits(SidebarAccessibility.rowTraits(isSelected: isSelected))
+        .accessibilityAction { model.selectedThreadID = thread.id }
+        .accessibilityActions {
+            Button("Rename") { onRename() }
+            Button("Delete") { onDelete() }
+            Button("Fork") {
+                withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { _ = model.fork(thread.id) }
+            }
+            if !thread.isHelper, !thread.isSettled {
+                Button(thread.isPinned ? "Unpin" : "Pin") {
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                        model.updateThread(thread.id) { $0.isPinned.toggle() }
+                    }
+                }
+                ForEach(SidebarAccessibility.moveToGroupTargets(for: thread, groups: model.orderedSidebarGroups), id: \.group.id) { target in
+                    Button(target.actionTitle) {
+                        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                            _ = model.moveThread(thread.id, toSidebarGroup: target.group.id)
+                        }
+                    }
+                }
+                Button("Move to group: New group") { menuRequests.newGroupForThreadID = thread.id }
+                if thread.groupID != nil {
+                    Button("Remove from group") {
+                        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                            _ = model.moveThread(thread.id, toSidebarGroup: nil)
+                        }
+                    }
+                }
+            }
+            if !thread.isHelper {
+                Button(thread.isSettled ? "Reopen" : "Settle") {
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                        if thread.isSettled { model.reopen(thread.id) } else { model.settle(thread.id) }
+                    }
+                }
+            }
+            Button("Archive") {
+                withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.archive(thread.id) }
+            }
         }
     }
 }
@@ -4398,7 +4733,7 @@ private final class PlacementCache {
 /// pinned or folded, and the dates and orders the sorts read. A title, an unread flag or
 /// a head's progress note changes none of them, so those never rebuild the list; the rows
 /// read them through the model's per-thread cells instead.
-private struct ThreadPlacement: Equatable {
+struct ThreadPlacement: Equatable {
     let id: UUID
     let projectID: UUID
     let provider: ProviderKind
@@ -4454,13 +4789,16 @@ private struct ThreadPlacement: Equatable {
 /// or a progress note is the row's to pick up) and the project array itself, so a render
 /// that moved nothing costs one pass of comparisons and no filter or sort, and one that
 /// did rebuilds exactly once. Owned by the list's @State, main thread only.
-private final class SidebarItemCache {
+final class SidebarItemCache {
     struct Key: Equatable {
         var placements: [ThreadPlacement]
         var projects: [Project]
         var sidebarGroups: [SidebarGroup]
         /// The threads heading the activity layout under "Needs attention".
         var attention: Set<UUID>
+        /// Active running threads/heads and parents shown in the prominent Running section.
+        var running: Set<UUID>
+        var runningCollapsed: Bool
         var activityView: Bool
         var activityThreadStyle: ActivityThreadStyle
         var settledCollapsed: Bool
@@ -4505,7 +4843,7 @@ private final class SidebarItemCache {
         return helpers
     }
 
-    func search(for wanted: SearchKey, find: ([UUID: String]) -> [SidebarSearchResult]) -> [SidebarSearchResult] {
+    fileprivate func search(for wanted: SearchKey, find: ([UUID: String]) -> [SidebarSearchResult]) -> [SidebarSearchResult] {
         if wanted == searchKey { return found }
         found = find(lowercasedTitles(for: wanted.threads))
         searchKey = wanted
@@ -4584,6 +4922,22 @@ enum SidebarAccessibility {
 
     static func settledLabel(count: Int) -> String {
         "Settled, \(count) \(count == 1 ? "thread" : "threads")"
+    }
+
+    static func runningLabel(count: Int) -> String {
+        "Running, \(count) \(count == 1 ? "thread" : "threads")"
+    }
+
+    static func runningRowLabel(thread: ChatThread, projectName: String?) -> String {
+        thread.isHelper ? helperLabel(thread: thread) : threadLabel(thread: thread, projectName: projectName)
+    }
+
+    static func runningRowValue(workingWord: String, runningChildCount: Int) -> String {
+        if runningChildCount > 0 {
+            let noun = runningChildCount == 1 ? "head" : "heads"
+            return "Working, \(workingWord), \(runningChildCount) \(noun)"
+        }
+        return "Working, \(workingWord)"
     }
 
     static func headGroupLabel(providerName: String, count: Int) -> String {
@@ -4721,6 +5075,8 @@ enum SidebarAccessibility {
 
 /// Interactive visible sidebar rows visited by keyboard Up/Down/Left/Right/Return navigation.
 enum SidebarFocusableRow: Equatable {
+    case runningHeader(itemID: String, isCollapsed: Bool)
+    case runningThread(id: UUID, itemID: String, parentItemID: String?)
     case project(id: UUID, itemID: String, isExpanded: Bool, togglesExpansion: Bool)
     case userGroup(id: UUID, itemID: String, isCollapsed: Bool)
     case settledHeader(parentItemID: String? = nil, itemID: String, isCollapsed: Bool)
@@ -4734,7 +5090,9 @@ enum SidebarFocusableRow: Equatable {
 
     var itemID: String {
         switch self {
-        case .project(_, let itemID, _, _),
+        case .runningHeader(let itemID, _),
+             .runningThread(_, let itemID, _),
+             .project(_, let itemID, _, _),
              .userGroup(_, let itemID, _),
              .settledHeader(_, let itemID, _),
              .headGroup(_, _, let itemID, _),
@@ -4750,9 +5108,10 @@ enum SidebarFocusableRow: Equatable {
 
     var parentItemID: String? {
         switch self {
-        case .project, .userGroup:
+        case .runningHeader, .project, .userGroup:
             nil
-        case .settledHeader(let parentItemID, _, _):
+        case .runningThread(_, _, let parentItemID),
+             .settledHeader(let parentItemID, _, _):
             parentItemID
         case .headGroup(let parentID, _, _, _):
             parentID.uuidString
@@ -4770,7 +5129,8 @@ enum SidebarFocusableRow: Equatable {
 
     var threadID: UUID? {
         switch self {
-        case .thread(let id, _, _, _, _),
+        case .runningThread(let id, _, _),
+             .thread(let id, _, _, _, _),
              .helper(let id, _, _, _, _),
              .fork(let id, _, _, _, _):
             id
@@ -4790,6 +5150,7 @@ enum SidebarKeyboardNavigation {
     }
 
     enum HorizontalAction: Equatable {
+        case toggleRunning
         case toggleProject(UUID)
         case toggleUserGroup(UUID)
         case toggleSettled
@@ -4806,6 +5167,7 @@ enum SidebarKeyboardNavigation {
 
     enum ActivateAction: Equatable {
         case openThread(UUID)
+        case toggleRunning
         case toggleProject(UUID)
         case toggleUserGroup(UUID)
         case toggleSettled
@@ -4844,6 +5206,13 @@ enum SidebarKeyboardNavigation {
 
     static func horizontalAction(for row: SidebarFocusableRow, direction: HorizontalDirection) -> HorizontalAction {
         switch row {
+        case .runningHeader(_, let isCollapsed):
+            switch direction {
+            case .left: return isCollapsed ? .none : .toggleRunning
+            case .right: return isCollapsed ? .toggleRunning : .focusFirstChild
+            }
+        case .runningThread(_, _, let parentItemID):
+            return direction == .left ? (parentItemID.map(HorizontalAction.focusParent) ?? .none) : .none
         case .project(let id, _, let isExpanded, let togglesExpansion):
             guard togglesExpansion else { return .none }
             switch direction {
@@ -4903,7 +5272,10 @@ enum SidebarKeyboardNavigation {
 
     static func activateAction(for row: SidebarFocusableRow) -> ActivateAction {
         switch row {
-        case .thread(let id, _, _, _, _),
+        case .runningHeader:
+            return .toggleRunning
+        case .runningThread(let id, _, _),
+             .thread(let id, _, _, _, _),
              .helper(let id, _, _, _, _),
              .fork(let id, _, _, _, _):
             return .openThread(id)
@@ -4943,6 +5315,16 @@ enum SidebarKeyboardNavigation {
             switch item.kind {
             case .gap, .header:
                 continue
+            case .runningHeader(_, let isCollapsed, _):
+                sectionItemID = item.id
+                settledItemID = nil
+                parentThreadItemID = nil
+                headGroupItemID = nil
+                currentHelperItemID = nil
+                forkStack = []
+                rows.append(.runningHeader(itemID: item.id, isCollapsed: isCollapsed))
+            case .runningThread(let thread, _, _, _, _):
+                rows.append(.runningThread(id: thread.id, itemID: item.id, parentItemID: SidebarRunningProminence.headerItemID))
             case .userGroup(let group, _, _):
                 sectionItemID = item.id
                 settledItemID = nil
@@ -5022,5 +5404,161 @@ enum SidebarKeyboardNavigation {
             }
         }
         return rows
+    }
+}
+
+/// Single shared 1 s clock for active sidebar working words. Only runs while at least one
+/// running row holds a subscription token via structured `.task(id:)` cleanup.
+@MainActor
+@Observable
+final class SidebarWorkingTicker {
+    static let shared = SidebarWorkingTicker()
+
+    private(set) var now: Date = .now
+    @ObservationIgnored private var activeTokens: Set<UUID> = []
+    @ObservationIgnored private var tickTask: Task<Void, Never>?
+
+    var activeSubscriberCount: Int { activeTokens.count }
+    var isTicking: Bool { tickTask != nil }
+
+    init() {}
+
+    @discardableResult
+    func acquire() -> UUID {
+        let token = UUID()
+        activeTokens.insert(token)
+        if tickTask == nil {
+            now = .now
+            tickTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled, let self, !self.activeTokens.isEmpty else { return }
+                    self.now = .now
+                }
+            }
+        }
+        return token
+    }
+
+    func release(_ token: UUID) {
+        activeTokens.remove(token)
+        if activeTokens.isEmpty {
+            tickTask?.cancel()
+            tickTask = nil
+        }
+    }
+}
+
+/// Pure selection and ordering of threads and Hydra heads surfaced in the top Running section.
+/// Uses a mirror-at-top visibility rule (`running-<uuid>` item IDs) so running Hydra heads and
+/// active parents surface prominently even when projects, groups, or helper folds are collapsed,
+/// without disrupting project/group counts or drag-reorder peer lists underneath.
+enum SidebarRunningProminence {
+    static let headerItemID = "running-section-header"
+
+    static func itemID(for threadID: UUID) -> String {
+        "running-\(threadID.uuidString)"
+    }
+
+    struct Entry: Equatable {
+        let thread: ChatThread
+        let isNestedUnderParent: Bool
+        let runningChildCount: Int
+    }
+
+    static func entries(
+        threads: [ChatThread],
+        isRuntimeRunning: (UUID) -> Bool
+    ) -> [Entry] {
+        let byID = Dictionary(uniqueKeysWithValues: threads.map { ($0.id, $0) })
+        var runningChildrenByParent: [UUID: [ChatThread]] = [:]
+        var runningStandalone: [ChatThread] = []
+        var orphanRunningChildren: [ChatThread] = []
+
+        for thread in threads where !thread.isArchived {
+            if thread.isHydraHead {
+                let running = thread.hydra?.status == .running || isRuntimeRunning(thread.id)
+                guard running else { continue }
+                if let parentID = thread.parentThreadID,
+                   let parent = byID[parentID],
+                   !parent.isArchived,
+                   !parent.isSettled,
+                   !parent.isInPanel {
+                    runningChildrenByParent[parentID, default: []].append(thread)
+                } else {
+                    orphanRunningChildren.append(thread)
+                }
+            } else if thread.isHelper {
+                guard !thread.isInPanel, isRuntimeRunning(thread.id) else { continue }
+                if let parentID = thread.parentThreadID,
+                   let parent = byID[parentID],
+                   !parent.isArchived,
+                   !parent.isSettled,
+                   !parent.isInPanel {
+                    runningChildrenByParent[parentID, default: []].append(thread)
+                } else {
+                    orphanRunningChildren.append(thread)
+                }
+            } else {
+                guard !thread.isSettled, !thread.isInPanel, isRuntimeRunning(thread.id) else { continue }
+                runningStandalone.append(thread)
+            }
+        }
+
+        var topParentsByID: [UUID: ChatThread] = Dictionary(uniqueKeysWithValues: runningStandalone.map { ($0.id, $0) })
+        for parentID in runningChildrenByParent.keys {
+            if let parent = byID[parentID] {
+                topParentsByID[parentID] = parent
+            }
+        }
+
+        let orderedParents = topParentsByID.values.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+            return lhs.createdAt > rhs.createdAt
+        }
+
+        var result: [Entry] = []
+        var emittedIDs: Set<UUID> = []
+        for parent in orderedParents {
+            guard emittedIDs.insert(parent.id).inserted else { continue }
+            let children = SidebarView.orderedHeads(runningChildrenByParent[parent.id] ?? [])
+            result.append(Entry(thread: parent, isNestedUnderParent: false, runningChildCount: children.count))
+            for child in children where emittedIDs.insert(child.id).inserted {
+                result.append(Entry(thread: child, isNestedUnderParent: true, runningChildCount: 0))
+            }
+        }
+        for orphan in SidebarView.orderedHeads(orphanRunningChildren) where emittedIDs.insert(orphan.id).inserted {
+            result.append(Entry(thread: orphan, isNestedUnderParent: false, runningChildCount: 0))
+        }
+        return result
+    }
+
+    static func runningSet(from entries: [Entry]) -> Set<UUID> {
+        Set(entries.map(\.thread.id))
+    }
+
+    static func resolvePopoverItemID(
+        threadID: UUID,
+        explicitItemID: String?,
+        focusedItemID: String?,
+        visibleItemIDs: [String]
+    ) -> String {
+        let canonicalItemID = threadID.uuidString
+        if let explicitItemID {
+            return explicitItemID
+        }
+        let mirroredItemID = itemID(for: threadID)
+        if let focusedItemID,
+           (focusedItemID == mirroredItemID || focusedItemID == canonicalItemID),
+           visibleItemIDs.contains(focusedItemID) {
+            return focusedItemID
+        }
+        if visibleItemIDs.contains(canonicalItemID) {
+            return canonicalItemID
+        }
+        if visibleItemIDs.contains(mirroredItemID) {
+            return mirroredItemID
+        }
+        return canonicalItemID
     }
 }

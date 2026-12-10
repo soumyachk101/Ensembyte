@@ -158,6 +158,7 @@ final class AppSettings {
         static let codexVoice = "codexVoice"
         static let activityThreadStyle = "activityThreadStyle"
         static let settledCollapsed = "settledSectionCollapsed"
+        static let runningSectionCollapsed = "runningSectionCollapsed"
         static let collapsedSidebarGroups = "collapsedSidebarGroups"
         static let appTheme = "appTheme"
         static let backdropOpacity = "backdropOpacity"
@@ -350,6 +351,11 @@ final class AppSettings {
     /// The sidebar's Settled section is folded away. Expanded by default.
     var settledCollapsed: Bool {
         didSet { defaults.set(settledCollapsed, forKey: Key.settledCollapsed) }
+    }
+
+    /// The sidebar's Running section is folded away. Expanded by default.
+    var runningSectionCollapsed: Bool {
+        didSet { defaults.set(runningSectionCollapsed, forKey: Key.runningSectionCollapsed) }
     }
 
     /// Hydra head groups folded away in the sidebar, one entry per parent thread and
@@ -979,6 +985,7 @@ final class AppSettings {
         codexVoice = defaults.string(forKey: Key.codexVoice)
         activityThreadStyle = ActivityThreadStyle(rawValue: defaults.string(forKey: Key.activityThreadStyle) ?? "") ?? .icon
         settledCollapsed = defaults.object(forKey: Key.settledCollapsed) as? Bool ?? true
+        runningSectionCollapsed = defaults.object(forKey: Key.runningSectionCollapsed) as? Bool ?? false
         let loadedHeadGroups = Self.loadCollapsedSidebarGroups(from: defaults)
         collapsedSidebarGroups = loadedHeadGroups.groups
         backdropOpacity = defaults.object(forKey: Key.backdropOpacity) as? Double ?? Self.defaultBackdropOpacity
