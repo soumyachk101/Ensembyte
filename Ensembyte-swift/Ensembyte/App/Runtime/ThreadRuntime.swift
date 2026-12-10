@@ -931,7 +931,18 @@ final class ThreadRuntime {
     /// Installs context only while the destination has no conversation of its own.
     func installContinuation(_ value: ThreadContinuation) async -> Bool {
         await ensureLoaded()
+        return installForkContinuation(value)
+    }
+
+    /// Synchronously installs context when the thread has no conversation of its own yet.
+    @discardableResult
+    func installForkContinuation(_ value: ThreadContinuation) -> Bool {
         guard let thread, turns.isEmpty, entries.isEmpty, thread.providerSessionID == nil else { return false }
+        if isLoadingHistory {
+            historyLoad?.cancel()
+            historyLoad = nil
+            isLoadingHistory = false
+        }
         // Selecting the new row can warm a session before the snapshot is installed.
         releaseSession(stop: true)
         continuation = value

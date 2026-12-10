@@ -939,8 +939,15 @@ final class AppModel {
         let shown = (threadIndex.projects[project.id] ?? []).map { threads[$0] }
             .filter(\.isStandaloneListCandidate)
         let shownIDs = Set(shown.map(\.id))
+        let shownOpenIDs = Set(shown.filter { !$0.isSettled }.map(\.id))
+        let visibleHeadIDs = visibleThreadModeHeadIDs(in: shown)
+        let visibleForkSources = shownOpenIDs.union(visibleHeadIDs)
         return shown
-            .filter { $0.parentThreadID.map { !shownIDs.contains($0) } ?? true }
+            .filter { thread in
+                if let parent = thread.parentThreadID, shownIDs.contains(parent) { return false }
+                if isNestedFork(thread, visibleSources: visibleForkSources) { return false }
+                return true
+            }
             .sorted { lhs, rhs in
                 if lhs.isSettled != rhs.isSettled { return rhs.isSettled }
                 if lhs.isSettled { return Self.settledFirst(lhs, rhs) }
@@ -953,6 +960,39 @@ final class AppModel {
                 default: return lhs.createdAt > rhs.createdAt
                 }
             }
+    }
+
+    /// Standalone open, unpinned threads forked directly from `sourceID`, newest first.
+    func forks(of sourceID: UUID) -> [ChatThread] {
+        threads
+            .filter { $0.isStandaloneListCandidate && !$0.isSettled && !$0.isPinned && $0.forkedFromThreadID == sourceID }
+            .sorted { lhs, rhs in
+                switch (lhs.sortOrder, rhs.sortOrder) {
+                case let (left?, right?) where left != right: return left < right
+                case (nil, .some): return true
+                case (.some, nil): return false
+                default: return lhs.createdAt > rhs.createdAt
+                }
+            }
+    }
+
+    /// Whether `thread` renders nested beneath one of `visibleSources` rather than top-level.
+    func isNestedFork(_ thread: ChatThread, visibleSources: Set<UUID>) -> Bool {
+        guard thread.isStandaloneListCandidate, !thread.isSettled, !thread.isPinned,
+              let sourceID = thread.forkedFromThreadID else { return false }
+        return visibleSources.contains(sourceID)
+    }
+
+    /// IDs of Hydra heads visibly rendered as rows under an open thread-mode parent in `parents`.
+    func visibleThreadModeHeadIDs(in parents: [ChatThread]) -> Set<UUID> {
+        var visible = Set<UUID>()
+        for parent in parents where !parent.isSettled && !parent.foldsHelpers && parent.hydraThreadMode {
+            for helper in helpers(of: parent.id) where helper.isHydraHead {
+                guard !settings.isSidebarGroupCollapsed(parent: parent.id, provider: helper.provider) else { continue }
+                visible.insert(helper.id)
+            }
+        }
+        return visible
     }
 
     /// Places a thread directly above or below another thread in the same project.
@@ -1004,12 +1044,36 @@ final class AppModel {
     }
 
     /// Threads in the order the sidebar shows them, for keyboard navigation: each thread
-    /// followed by the helpers under it, unless they are folded away.
+    /// followed by its helpers and un-folded nested forks.
     var sidebarThreads: [ChatThread] {
-        projects.filter(\.isExpanded).flatMap { project in
-            threads(in: project).flatMap { thread in
-                thread.foldsHelpers || thread.isSettled ? [thread] : [thread] + helpers(of: thread.id)
+        var result: [ChatThread] = []
+        for project in projects where project.isExpanded {
+            let shown = (threadIndex.projects[project.id] ?? []).map { threads[$0] }
+                .filter(\.isStandaloneListCandidate)
+            let visibleSources = Set(shown.filter { !$0.isSettled }.map(\.id))
+                .union(visibleThreadModeHeadIDs(in: shown))
+            for thread in threads(in: project) {
+                result.append(thread)
+                guard !thread.isSettled else { continue }
+                if !thread.foldsHelpers {
+                    for helper in helpers(of: thread.id) {
+                        result.append(helper)
+                        appendNestedForks(of: helper.id, visibleSources: visibleSources, visited: [thread.id, helper.id], into: &result)
+                    }
+                }
+                appendNestedForks(of: thread.id, visibleSources: visibleSources, visited: [thread.id], into: &result)
             }
+        }
+        return result
+    }
+
+    private func appendNestedForks(of sourceID: UUID, visibleSources: Set<UUID>, visited: Set<UUID>, into result: inout [ChatThread]) {
+        guard visibleSources.contains(sourceID), !(thread(sourceID)?.foldsForks ?? false) else { return }
+        for forked in forks(of: sourceID) where !visited.contains(forked.id) {
+            result.append(forked)
+            var nextVisited = visited
+            nextVisited.insert(forked.id)
+            appendNestedForks(of: forked.id, visibleSources: visibleSources, visited: nextVisited, into: &result)
         }
     }
 
@@ -1044,6 +1108,10 @@ final class AppModel {
 
     func toggleHelpersFold(_ parentID: UUID) {
         updateThread(parentID) { $0.foldsHelpers.toggle() }
+    }
+
+    func toggleForksFold(_ sourceID: UUID) {
+        updateThread(sourceID) { $0.foldsForks.toggle() }
     }
 
     func runtime(for id: UUID) -> ThreadRuntime {
@@ -1362,6 +1430,87 @@ final class AppModel {
         return thread
     }
 
+    /// Forks a thread or Hydra head into a new independent persisted thread linked to its source.
+    @discardableResult
+    func fork(_ sourceID: UUID) -> ChatThread? {
+        guard libraryRecovery == nil, libraryStartupError == nil,
+              let source = thread(sourceID),
+              let project = project(source.projectID) else { return nil }
+        let resolvedModel = source.model ?? providers.defaultModel(for: source.provider)?.id
+        var forked = ChatThread(
+            projectID: project.id,
+            provider: source.provider,
+            model: resolvedModel,
+            effort: source.effort,
+            runtimeMode: source.runtimeMode,
+            fastMode: source.fastMode
+        )
+        forked.title = Self.forkTitle(from: source)
+        forked.hasCustomTitle = true
+        forked.speedTier = source.speedTier
+        forked.interactionMode = source.interactionMode
+        forked.providerAccountID = source.providerAccountID
+        forked.providerAccountPrincipal = source.providerAccountPrincipal
+        forked.hydraEnabled = source.hydraEnabled
+        forked.hydraPairID = source.hydraPairID
+        forked.hydraThreadMode = source.hydraThreadMode
+        forked.singleAgentMode = source.singleAgentMode
+        forked.forkedFromThreadID = source.id
+
+        if source.foldsForks {
+            updateThread(source.id) { $0.foldsForks = false }
+        }
+        threads.append(forked)
+        updateProject(project.id) { $0.isExpanded = true }
+        rememberLastProject(project.id)
+
+        let sourceRuntime = existingRuntime(for: sourceID)
+        if let sourceRuntime, !sourceRuntime.isLoadingHistory {
+            let continuation = ThreadContinuation.capture(
+                sourceID: sourceID,
+                title: source.title,
+                document: sourceRuntime.snapshotForPersistence()
+            )
+            if !continuation.context.isEmpty || !continuation.attachments.isEmpty {
+                _ = runtime(for: forked.id).installForkContinuation(continuation)
+            }
+        } else if sourceRuntime == nil, let disk = Storage.readDocument(sourceID)?.document {
+            let continuation = ThreadContinuation.capture(
+                sourceID: sourceID,
+                title: source.title,
+                document: disk
+            )
+            if !continuation.context.isEmpty || !continuation.attachments.isEmpty {
+                _ = runtime(for: forked.id).installForkContinuation(continuation)
+            }
+        } else if let sourceRuntime {
+            let forkID = forked.id
+            let fallbackTitle = source.title
+            Task { @MainActor [weak self] in
+                await sourceRuntime.ensureLoaded()
+                guard let self, self.thread(forkID) != nil else { return }
+                let currentTitle = self.thread(sourceID)?.title ?? fallbackTitle
+                let continuation = ThreadContinuation.capture(
+                    sourceID: sourceID,
+                    title: currentTitle,
+                    document: sourceRuntime.snapshotForPersistence()
+                )
+                guard !continuation.context.isEmpty || !continuation.attachments.isEmpty else { return }
+                _ = await self.runtime(for: forkID).installContinuation(continuation)
+            }
+        }
+
+        selectedThreadID = forked.id
+        saveLibrary()
+        return forked
+    }
+
+    private static func forkTitle(from source: ChatThread) -> String {
+        let base = source.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return "Fork: \(ChatThread.untitled)" }
+        return "Fork: \(base)"
+    }
+
     /// Copies conversation context into an unsent thread with independent provider state.
     @discardableResult
     func forwardThread(_ sourceID: UUID) async -> ChatThread? {
@@ -1489,6 +1638,9 @@ final class AppModel {
     private static func structureChanged(_ previous: ChatThread, _ thread: ChatThread) -> Bool {
         previous.id != thread.id || previous.projectID != thread.projectID
             || previous.parentThreadID != thread.parentThreadID
+            || previous.forkedFromThreadID != thread.forkedFromThreadID
+            || previous.foldsForks != thread.foldsForks
+            || previous.hydraThreadMode != thread.hydraThreadMode
             || previous.isArchived != thread.isArchived || previous.isSettled != thread.isSettled
             || previous.isInPanel != thread.isInPanel || previous.isHydraHead != thread.isHydraHead
             || previous.hydra?.index != thread.hydra?.index
@@ -1763,6 +1915,7 @@ final class AppModel {
         }
         preserveHydraProjectFence(for: id)
         discardThreadState(thread)
+        promoteForks(of: Set([id]))
         threads.removeAll { $0.id == id }
         if thread.hydra?.graphTaskID == nil, let project = project(thread.projectID) {
             let git = Git(project.path)
@@ -1872,6 +2025,7 @@ final class AppModel {
                 if let copy = item.copy { try? await git.removeWorktree(at: copy) }
             }
         }
+        promoteForks(of: removedIDs)
         threads.removeAll { removedIDs.contains($0.id) }
         updateDockBadge()
         scheduleSave()
@@ -1879,6 +2033,21 @@ final class AppModel {
 
     private static func canonicalWorktreePath(_ path: String) -> String {
         URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    /// Promotes direct forks of any deleted thread or head to top-level instead of deleting them.
+    private func promoteForks(of deletedIDs: Set<UUID>) {
+        guard !deletedIDs.isEmpty else { return }
+        var changed = false
+        var updated = threads
+        for index in updated.indices {
+            guard !deletedIDs.contains(updated[index].id),
+                  let source = updated[index].forkedFromThreadID,
+                  deletedIDs.contains(source) else { continue }
+            updated[index].forkedFromThreadID = nil
+            changed = true
+        }
+        if changed { threads = updated }
     }
 
     // MARK: - Subagents

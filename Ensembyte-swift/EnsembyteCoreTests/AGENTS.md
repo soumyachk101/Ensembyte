@@ -70,6 +70,8 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ProviderWorkloadFixture.swift drives synthetic Codex children through the production adapter and reads resource counters for the owned children.
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.
 - ReorderLayoutTests.swift tests index changes during reordering.
+- SidebarForkTests.swift checks lenient fork decoding, thread and Hydra head forking with continuation and persistence across relaunch, source deletion promotion without cascading deletes, fold persistence, context menu actions, and 2,500-item layout nesting.
+- SidebarHeadGroupingTests.swift checks Hydra heads group by provider, connector end flags after a fold, bounded collapse persistence, and repeated grouping of large head lists.
 - RuntimeLifecycleTests.swift checks terminal turn claims, live approval ownership, retirement of interrupted-turn reads and retired sessions, buffered stream preservation across teardown, scroll-aware flush non-starvation, extracted approval evidence, and stream pacing rules.
 - SoundCueTests.swift checks bounded PCM synthesis, distinct multi-event acoustic recipes, bounded cache reuse, simplified master/settle sound controls, forced-key legacy `disabledSoundCues` guard, `GeneralSettingsContent`/`ConversationSettingsSection` hidden row and keyword checks, coalescing cooldowns, live voice/archived/plan-dedupe/Hydra failure guards, and 2,000-task / 2,500-task high-concurrency synthesis, settings copy, and playback bursts.
 - StdioFramerTests.swift tests line and length-prefixed framing, limits, and reset.
