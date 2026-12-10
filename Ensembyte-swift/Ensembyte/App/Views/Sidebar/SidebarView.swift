@@ -1049,8 +1049,6 @@ struct SidebarView: View {
             var hasOpen = false
             var reachedSettled = false
             let openThreads = SidebarAutoPin.orderedOpenThreads(projectThreads.filter { !$0.isSettled }, autoPinnedIDs: autoPinnedIDs)
-            let autoPinnedPeers = openThreads.filter { SidebarAutoPin.isRowAutoPinned($0, autoPinnedIDs: autoPinnedIDs) }.map(\.id)
-            let nonAutoPinnedPeers = openThreads.filter { !SidebarAutoPin.isRowAutoPinned($0, autoPinnedIDs: autoPinnedIDs) }.map(\.id)
             let orderedThreads = openThreads + projectThreads.filter(\.isSettled)
             for thread in orderedThreads {
                 if thread.isSettled, !reachedSettled {
@@ -1070,7 +1068,7 @@ struct SidebarView: View {
                 let hasHelpers = !thread.isSettled && !own.isEmpty
                 let hasForks = !thread.isSettled && !ownForks.isEmpty
                 let isAutoPinned = SidebarAutoPin.isRowAutoPinned(thread, autoPinnedIDs: autoPinnedIDs)
-                let rowPeers: [UUID]? = thread.isSettled ? nil : (isAutoPinned ? autoPinnedPeers : nonAutoPinnedPeers)
+                let rowPeers: [UUID]? = thread.isSettled ? nil : SidebarAutoPin.reorderPeers(for: thread, in: openThreads, autoPinnedIDs: autoPinnedIDs)
                 items.append(SidebarItem(
                     id: SidebarItem.id(for: thread),
                     kind: .thread(thread, projectName: nil, projectIcon: nil, peers: rowPeers, movesInActivity: false, hasHelpers: hasHelpers, hasForks: hasForks),
@@ -1104,8 +1102,6 @@ struct SidebarView: View {
                 kind: .userGroup(group, count: totalCount, isFirst: !startsAfterItems && items.isEmpty)
             ))
             guard !group.collapsed else { continue }
-            let autoPinnedPeers = members.filter { SidebarAutoPin.isRowAutoPinned($0, autoPinnedIDs: autoPinnedIDs) }.map(\.id)
-            let nonAutoPinnedPeers = members.filter { !SidebarAutoPin.isRowAutoPinned($0, autoPinnedIDs: autoPinnedIDs) }.map(\.id)
             for member in members {
                 let own = helpers[member.id] ?? []
                 let ownForks = forksBySource[member.id] ?? []
@@ -1113,7 +1109,7 @@ struct SidebarView: View {
                 let hasForks = !ownForks.isEmpty
                 let project = model.project(member.projectID)
                 let isAutoPinned = SidebarAutoPin.isRowAutoPinned(member, autoPinnedIDs: autoPinnedIDs)
-                let peers = isAutoPinned ? autoPinnedPeers : nonAutoPinnedPeers
+                let peers = SidebarAutoPin.reorderPeers(for: member, in: members, autoPinnedIDs: autoPinnedIDs)
                 items.append(SidebarItem(
                     id: SidebarItem.id(for: member),
                     kind: .thread(
@@ -1501,7 +1497,11 @@ struct SidebarView: View {
     private func peers(of id: UUID) -> (order: [UUID], group: [UUID]?) {
         let autoPinnedIDs = currentAutoPinnedIDs()
         if let thread = model.thread(id), let groupID = trackedUserGroupID(for: thread) {
-            return (model.threads(inSidebarGroup: groupID, extraAutoPinnedIDs: autoPinnedIDs).map(\.id), nil)
+            let members = SidebarAutoPin.orderedOpenThreads(
+                model.threads(inSidebarGroup: groupID, extraAutoPinnedIDs: autoPinnedIDs),
+                autoPinnedIDs: autoPinnedIDs
+            )
+            return (SidebarAutoPin.reorderPeers(for: thread, in: members, autoPinnedIDs: autoPinnedIDs), nil)
         }
         if model.settings.sidebarActivityView {
             let placements = threadPlacements
@@ -1513,7 +1513,11 @@ struct SidebarView: View {
             return ([], nil)
         }
         guard let thread = model.thread(id), let project = model.project(thread.projectID) else { return ([], nil) }
-        return (model.threads(in: project, excludingGrouped: true, extraAutoPinnedIDs: autoPinnedIDs).filter { !$0.isSettled }.map(\.id), nil)
+        let openThreads = SidebarAutoPin.orderedOpenThreads(
+            model.threads(in: project, excludingGrouped: true, extraAutoPinnedIDs: autoPinnedIDs).filter { !$0.isSettled },
+            autoPinnedIDs: autoPinnedIDs
+        )
+        return (SidebarAutoPin.reorderPeers(for: thread, in: openThreads, autoPinnedIDs: autoPinnedIDs), nil)
     }
 
     /// Each peer's slot: its row, the helper/fork rows or folded line under it, and the list's
@@ -5836,5 +5840,27 @@ enum SidebarAutoPin {
         if isPinned { return "pin.fill" }
         if isAutoPinned { return "pin" }
         return nil
+    }
+
+    enum PinTier: Equatable {
+        case manual
+        case autoPinned
+        case normal
+    }
+
+    static func pinTier(of thread: ChatThread, autoPinnedIDs: Set<UUID>) -> PinTier {
+        if thread.isPinned { return .manual }
+        if !thread.isSettled && autoPinnedIDs.contains(thread.id) { return .autoPinned }
+        return .normal
+    }
+
+    static func reorderPeers(
+        for thread: ChatThread,
+        in openThreads: [ChatThread],
+        autoPinnedIDs: Set<UUID>
+    ) -> [UUID] {
+        guard !thread.isSettled else { return [] }
+        let tier = pinTier(of: thread, autoPinnedIDs: autoPinnedIDs)
+        return openThreads.filter { !$0.isSettled && pinTier(of: $0, autoPinnedIDs: autoPinnedIDs) == tier }.map(\.id)
     }
 }

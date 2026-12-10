@@ -1160,6 +1160,10 @@ final class AppModel {
     func moveThread(_ id: UUID, to targetID: UUID, placeAfter: Bool, extraAutoPinnedIDs: Set<UUID> = []) -> Bool {
         guard id != targetID, let moving = thread(id), let target = thread(targetID),
               !moving.isSettled, !target.isSettled else { return false }
+        if !moving.isPinned, !target.isPinned,
+           extraAutoPinnedIDs.contains(id) != extraAutoPinnedIDs.contains(targetID) {
+            return false
+        }
         let validGroupIDs = Set(sidebarGroups.map(\.id))
         let movingGroup = effectiveGroupID(of: moving, validGroupIDs: validGroupIDs)
         let targetGroup = effectiveGroupID(of: target, validGroupIDs: validGroupIDs)

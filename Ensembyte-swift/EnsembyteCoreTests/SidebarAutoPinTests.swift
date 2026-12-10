@@ -400,4 +400,46 @@ final class SidebarAutoPinTests: XCTestCase {
         XCTAssertTrue(ordered.first?.isPinned == true)
         XCTAssertTrue(autoIDs.contains(ordered[1].id))
     }
+
+    func testCrossTierMoveThreadRejectsAutoPinnedBoundaryWhileTierPeersIsolateManualAutoAndNormal() throws {
+        let suite = "SidebarAutoPinTests.Move.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+
+        let settings = AppSettings(defaults: defaults)
+        let app = AppModel(settings: settings)
+        let project = app.addProject(at: workspace.directory)
+        defer { app.removeProject(project) }
+
+        let manual = try XCTUnwrap(app.newThread(in: project, workspace: .local))
+        app.updateThread(manual.id) { $0.isPinned = true }
+        let autoA = try XCTUnwrap(app.newThread(in: project, workspace: .local))
+        let autoB = try XCTUnwrap(app.newThread(in: project, workspace: .local))
+        let normal = try XCTUnwrap(app.newThread(in: project, workspace: .local))
+        let autoIDs: Set<UUID> = [autoA.id, autoB.id]
+
+        let ordered = app.threads(in: project, excludingGrouped: true, extraAutoPinnedIDs: autoIDs)
+        let manualPinned = try XCTUnwrap(app.thread(manual.id))
+        XCTAssertEqual(SidebarAutoPin.reorderPeers(for: manualPinned, in: ordered, autoPinnedIDs: autoIDs), [manual.id])
+        XCTAssertEqual(SidebarAutoPin.reorderPeers(for: autoA, in: ordered, autoPinnedIDs: autoIDs), [autoB.id, autoA.id])
+        XCTAssertEqual(SidebarAutoPin.reorderPeers(for: normal, in: ordered, autoPinnedIDs: autoIDs), [normal.id])
+
+        // Moving across unpinned autoPinned <-> normal boundaries returns false without mutating sortOrder or isPinned
+        XCTAssertFalse(app.moveThread(normal.id, to: autoA.id, placeAfter: false, extraAutoPinnedIDs: autoIDs))
+        XCTAssertFalse(app.moveThread(autoA.id, to: normal.id, placeAfter: true, extraAutoPinnedIDs: autoIDs))
+        XCTAssertNil(app.thread(normal.id)?.sortOrder)
+        XCTAssertNil(app.thread(autoA.id)?.sortOrder)
+        XCTAssertFalse(try XCTUnwrap(app.thread(autoA.id)).isPinned)
+
+        // Intra-tier reordering between two auto-pinned threads succeeds cleanly without mutating isPinned
+        XCTAssertTrue(app.moveThread(autoA.id, to: autoB.id, placeAfter: false, extraAutoPinnedIDs: autoIDs))
+        let afterSwap = app.threads(in: project, excludingGrouped: true, extraAutoPinnedIDs: autoIDs)
+        XCTAssertEqual(afterSwap.map(\.id), [manual.id, autoA.id, autoB.id, normal.id])
+        XCTAssertFalse(try XCTUnwrap(app.thread(autoA.id)).isPinned)
+        XCTAssertFalse(try XCTUnwrap(app.thread(autoB.id)).isPinned)
+    }
 }
