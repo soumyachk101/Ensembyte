@@ -113,8 +113,15 @@ struct SidebarView: View {
 
             let runningEntries = query.isEmpty ? SidebarRunningProminence.entries(threads: model.threads, isRuntimeRunning: isThreadRunning) : []
             let runningTriggerIDs = SidebarRunningProminence.runningSet(from: runningEntries)
-            let builtItems = query.isEmpty ? listItems(placements: placements, helpers: helpers, runningEntries: runningEntries, runningSet: runningTriggerIDs) : []
-            let focusRows = query.isEmpty ? focusableRows(from: builtItems) : searchFocusableRows(helpers: helpers)
+            let autoPinnedTriggerIDs = query.isEmpty ? currentAutoPinnedIDs() : []
+            let builtItems = query.isEmpty ? listItems(
+                placements: placements,
+                helpers: helpers,
+                runningEntries: runningEntries,
+                runningSet: runningTriggerIDs,
+                autoPinnedIDs: autoPinnedTriggerIDs
+            ) : []
+            let focusRows = query.isEmpty ? focusableRows(from: builtItems, autoPinnedIDs: autoPinnedTriggerIDs) : searchFocusableRows(helpers: helpers, autoPinnedIDs: autoPinnedTriggerIDs)
 
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
@@ -143,7 +150,8 @@ struct SidebarView: View {
                             sidebarActivityView: model.settings.sidebarActivityView,
                             hydraAutoHidesIdleHeads: model.settings.hydraAutoHidesIdleHeads,
                             runningIDs: runningTriggerIDs,
-                            runningCollapsed: model.settings.runningSectionCollapsed
+                            runningCollapsed: model.settings.runningSectionCollapsed,
+                            autoPinnedIDs: autoPinnedTriggerIDs
                         )
                     )
                     .padding(.horizontal, Chrome.listInset)
@@ -508,6 +516,7 @@ struct SidebarView: View {
                 projectIcon: projectIcon,
                 isNested: isNested,
                 runningChildCount: runningChildCount,
+                isAutoPinned: item.isAutoPinned,
                 menuRequests: menuRequests,
                 onRename: {
                     let live = model.thread(thread.id) ?? thread
@@ -576,7 +585,7 @@ struct SidebarView: View {
                 .modifier(RidesWithDraggedParent(parentID: parent, drag: drag))
         case .thread(let thread, let projectName, let projectIcon, let peers, let movesInActivity, let hasHelpers, let hasForks):
             let groupID = thread.isSettled ? nil : trackedUserGroupID(for: thread)
-            reorderableRow(thread, projectName: projectName, projectIcon: projectIcon, peers: peers, movesInActivity: movesInActivity, hasHelpers: hasHelpers, hasForks: hasForks)
+            reorderableRow(thread, projectName: projectName, projectIcon: projectIcon, peers: peers, movesInActivity: movesInActivity, hasHelpers: hasHelpers, hasForks: hasForks, isAutoPinned: item.isAutoPinned)
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(Self.listSpace)) }) { frame in
                     rowHeights.note(item.id, frame.height)
                     // A settled row keeps its place among the settled; there is nothing to reorder.
@@ -742,11 +751,25 @@ struct SidebarView: View {
     /// flag, the settled fold or a provider group's fold. A title or a head's progress note
     /// reaches its row through the model's per-thread cell (see `SidebarThreadRow.thread`)
     /// without the list being built again.
+    private func currentAutoPinnedIDs() -> Set<UUID> {
+        let mode = model.settings.sidebarAutoPinMode
+        guard mode != .off else { return [] }
+        let now = mode == .runningOrRecent ? MinuteClock.shared.now : .distantPast
+        return SidebarAutoPin.autoPinnedIDs(
+            threads: model.threads,
+            isRuntimeRunning: isThreadRunning,
+            mode: mode,
+            windowMinutes: model.settings.sidebarAutoPinWindowMinutes,
+            now: now
+        )
+    }
+
     private func listItems(
         placements: [ThreadPlacement],
         helpers: [UUID: [ChatThread]],
         runningEntries: [SidebarRunningProminence.Entry]? = nil,
-        runningSet: Set<UUID>? = nil
+        runningSet: Set<UUID>? = nil,
+        autoPinnedIDs: Set<UUID>? = nil
     ) -> [SidebarItem] {
         let activity = model.settings.sidebarActivityView
         let autoHidesIdleHeads = model.settings.hydraAutoHidesIdleHeads
@@ -756,6 +779,7 @@ struct SidebarView: View {
         let resolvedRunningEntries = runningEntries ?? SidebarRunningProminence.entries(threads: model.threads, isRuntimeRunning: isThreadRunning)
         let resolvedRunningSet = runningSet ?? SidebarRunningProminence.runningSet(from: resolvedRunningEntries)
         let runningCollapsed = model.settings.runningSectionCollapsed
+        let resolvedAutoPinnedIDs = autoPinnedIDs ?? currentAutoPinnedIDs()
         let key = SidebarItemCache.Key(
             placements: placements,
             projects: model.projects,
@@ -768,16 +792,19 @@ struct SidebarView: View {
             settledCollapsed: model.settings.settledCollapsed,
             collapsedHeadGroups: model.settings.collapsedSidebarGroups,
             autoHidesIdleHeads: autoHidesIdleHeads,
-            parentsShowingHeads: parentsShowingHeads
+            parentsShowingHeads: parentsShowingHeads,
+            autoPinMode: model.settings.sidebarAutoPinMode,
+            autoPinWindowMinutes: model.settings.sidebarAutoPinWindowMinutes,
+            autoPinned: resolvedAutoPinnedIDs
         )
         return itemCache.items(for: key) {
             activity
-                ? activityItems(helpers: helpers, runningEntries: resolvedRunningEntries)
-                : projectItems(helpers: helpers, runningEntries: resolvedRunningEntries)
+                ? activityItems(helpers: helpers, runningEntries: resolvedRunningEntries, autoPinnedIDs: resolvedAutoPinnedIDs)
+                : projectItems(helpers: helpers, runningEntries: resolvedRunningEntries, autoPinnedIDs: resolvedAutoPinnedIDs)
         }
     }
 
-    private func runningSectionItems(entries: [SidebarRunningProminence.Entry]) -> [SidebarItem] {
+    private func runningSectionItems(entries: [SidebarRunningProminence.Entry], autoPinnedIDs: Set<UUID> = []) -> [SidebarItem] {
         guard !entries.isEmpty else { return [] }
         let collapsed = model.settings.runningSectionCollapsed
         var items: [SidebarItem] = [
@@ -790,6 +817,7 @@ struct SidebarView: View {
         let compact = model.settings.activityThreadStyle == .icon
         for entry in entries {
             let project = model.project(entry.thread.projectID)
+            let isAutoPinned = SidebarAutoPin.isRowAutoPinned(entry.thread, autoPinnedIDs: autoPinnedIDs)
             items.append(SidebarItem(
                 id: SidebarRunningProminence.itemID(for: entry.thread.id),
                 kind: .runningThread(
@@ -798,7 +826,8 @@ struct SidebarView: View {
                     projectIcon: project?.icon,
                     isNested: entry.isNestedUnderParent,
                     runningChildCount: entry.runningChildCount
-                )
+                ),
+                isAutoPinned: isAutoPinned
             ))
         }
         return items
@@ -976,8 +1005,12 @@ struct SidebarView: View {
 
     // MARK: Project layout
 
-    private func projectItems(helpers: [UUID: [ChatThread]], runningEntries: [SidebarRunningProminence.Entry] = []) -> [SidebarItem] {
-        var items: [SidebarItem] = runningSectionItems(entries: runningEntries)
+    private func projectItems(
+        helpers: [UUID: [ChatThread]],
+        runningEntries: [SidebarRunningProminence.Entry] = [],
+        autoPinnedIDs: Set<UUID> = []
+    ) -> [SidebarItem] {
+        var items: [SidebarItem] = runningSectionItems(entries: runningEntries, autoPinnedIDs: autoPinnedIDs)
         if !items.isEmpty && (!model.orderedSidebarGroups.isEmpty || !model.projects.isEmpty) {
             items.append(SidebarItem(id: "gap-after-running", kind: .gap(Chrome.groupGap)))
         }
@@ -986,9 +1019,9 @@ struct SidebarView: View {
         let allGroupByID = Dictionary(uniqueKeysWithValues: allStandalone.map { ($0.id, SidebarForkLayout.effectiveGroupID(of: $0, validGroupIDs: validGroupIDs)) })
         let allVisibleSources = Set(allStandalone.filter { !$0.isSettled }.map(\.id))
             .union(model.visibleThreadModeHeadIDs(in: allStandalone))
-        let allForksBySource = SidebarForkLayout.forksBySource(in: allStandalone, visibleSources: allVisibleSources, groupByID: allGroupByID)
+        let allForksBySource = SidebarForkLayout.forksBySource(in: allStandalone, visibleSources: allVisibleSources, groupByID: allGroupByID, extraUnnestedIDs: autoPinnedIDs)
         let hadRunning = !items.isEmpty
-        let userGroupItems = userGroupSectionItems(helpers: helpers, forksBySource: allForksBySource, validGroupIDs: validGroupIDs, startsAfterItems: hadRunning)
+        let userGroupItems = userGroupSectionItems(helpers: helpers, forksBySource: allForksBySource, validGroupIDs: validGroupIDs, autoPinnedIDs: autoPinnedIDs, startsAfterItems: hadRunning)
         items.append(contentsOf: userGroupItems)
         if !userGroupItems.isEmpty && !model.projects.isEmpty {
             items.append(SidebarItem(id: "gap-after-user-groups", kind: .gap(Chrome.groupGap)))
@@ -1001,8 +1034,8 @@ struct SidebarView: View {
             let visibleSources = Set(shown.filter { !$0.isSettled }.map(\.id))
                 .union(model.visibleThreadModeHeadIDs(in: shown))
             let groupByID = Dictionary(uniqueKeysWithValues: shown.map { ($0.id, UUID?.none) })
-            let forksBySource = SidebarForkLayout.forksBySource(in: shown, visibleSources: visibleSources, groupByID: groupByID)
-            let projectThreads = model.threads(in: project, excludingGrouped: true)
+            let forksBySource = SidebarForkLayout.forksBySource(in: shown, visibleSources: visibleSources, groupByID: groupByID, extraUnnestedIDs: autoPinnedIDs)
+            let projectThreads = model.threads(in: project, excludingGrouped: true, extraAutoPinnedIDs: autoPinnedIDs)
             // The count a folded project shows: its threads and everything under them.
             let count = projectThreads.reduce(0) { total, thread in
                 total + 1 + (helpers[thread.id]?.count ?? 0)
@@ -1011,13 +1044,13 @@ struct SidebarView: View {
             guard project.isExpanded else { continue }
             // The settled threads close the project's list (see `threads(in:)`), a small
             // step below the ones still open, under a header that folds them away.
-            // Pinned threads lead each project's open list; settled ones never do.
+            // Manual pins lead each project's open list, followed by transient auto-pins; settled ones never do.
             let collapsed = model.settings.settledCollapsed
             var hasOpen = false
             var reachedSettled = false
-            var openThreads = projectThreads.filter { !$0.isSettled }
-            openThreads = openThreads.filter(\.isPinned) + openThreads.filter { !$0.isPinned }
-            let openPeers = openThreads.map(\.id)
+            let openThreads = SidebarAutoPin.orderedOpenThreads(projectThreads.filter { !$0.isSettled }, autoPinnedIDs: autoPinnedIDs)
+            let autoPinnedPeers = openThreads.filter { SidebarAutoPin.isRowAutoPinned($0, autoPinnedIDs: autoPinnedIDs) }.map(\.id)
+            let nonAutoPinnedPeers = openThreads.filter { !SidebarAutoPin.isRowAutoPinned($0, autoPinnedIDs: autoPinnedIDs) }.map(\.id)
             let orderedThreads = openThreads + projectThreads.filter(\.isSettled)
             for thread in orderedThreads {
                 if thread.isSettled, !reachedSettled {
@@ -1036,9 +1069,12 @@ struct SidebarView: View {
                 let ownForks = forksBySource[thread.id] ?? []
                 let hasHelpers = !thread.isSettled && !own.isEmpty
                 let hasForks = !thread.isSettled && !ownForks.isEmpty
+                let isAutoPinned = SidebarAutoPin.isRowAutoPinned(thread, autoPinnedIDs: autoPinnedIDs)
+                let rowPeers: [UUID]? = thread.isSettled ? nil : (isAutoPinned ? autoPinnedPeers : nonAutoPinnedPeers)
                 items.append(SidebarItem(
                     id: SidebarItem.id(for: thread),
-                    kind: .thread(thread, projectName: nil, projectIcon: nil, peers: thread.isSettled ? nil : openPeers, movesInActivity: false, hasHelpers: hasHelpers, hasForks: hasForks)
+                    kind: .thread(thread, projectName: nil, projectIcon: nil, peers: rowPeers, movesInActivity: false, hasHelpers: hasHelpers, hasForks: hasForks),
+                    isAutoPinned: isAutoPinned
                 ))
                 items.append(contentsOf: helperItems(under: thread, helpers: own, forksBySource: forksBySource, hasFollowingForks: hasForks))
                 items.append(contentsOf: forkItems(under: thread, forksBySource: forksBySource, rootParentID: thread.id, visited: [thread.id]))
@@ -1052,25 +1088,32 @@ struct SidebarView: View {
         forksBySource: [UUID: [ChatThread]],
         validGroupIDs: Set<UUID>,
         excludedIDs: Set<UUID> = [],
+        autoPinnedIDs: Set<UUID> = [],
         startsAfterItems: Bool = false
     ) -> [SidebarItem] {
         var items: [SidebarItem] = []
         let compact = model.settings.activityThreadStyle == .icon
         for group in model.orderedSidebarGroups {
-            let members = model.threads(inSidebarGroup: group.id).filter { !excludedIDs.contains($0.id) }
+            let members = SidebarAutoPin.orderedOpenThreads(
+                model.threads(inSidebarGroup: group.id, extraAutoPinnedIDs: autoPinnedIDs).filter { !excludedIDs.contains($0.id) },
+                autoPinnedIDs: autoPinnedIDs
+            )
             let totalCount = members.count + members.reduce(0) { $0 + (helpers[$1.id]?.count ?? 0) + (forksBySource[$1.id]?.count ?? 0) }
             items.append(SidebarItem(
                 id: "user-group-\(group.id)",
                 kind: .userGroup(group, count: totalCount, isFirst: !startsAfterItems && items.isEmpty)
             ))
             guard !group.collapsed else { continue }
-            let peers = members.map(\.id)
+            let autoPinnedPeers = members.filter { SidebarAutoPin.isRowAutoPinned($0, autoPinnedIDs: autoPinnedIDs) }.map(\.id)
+            let nonAutoPinnedPeers = members.filter { !SidebarAutoPin.isRowAutoPinned($0, autoPinnedIDs: autoPinnedIDs) }.map(\.id)
             for member in members {
                 let own = helpers[member.id] ?? []
                 let ownForks = forksBySource[member.id] ?? []
                 let hasHelpers = !own.isEmpty
                 let hasForks = !ownForks.isEmpty
                 let project = model.project(member.projectID)
+                let isAutoPinned = SidebarAutoPin.isRowAutoPinned(member, autoPinnedIDs: autoPinnedIDs)
+                let peers = isAutoPinned ? autoPinnedPeers : nonAutoPinnedPeers
                 items.append(SidebarItem(
                     id: SidebarItem.id(for: member),
                     kind: .thread(
@@ -1081,7 +1124,8 @@ struct SidebarView: View {
                         movesInActivity: false,
                         hasHelpers: hasHelpers,
                         hasForks: hasForks
-                    )
+                    ),
+                    isAutoPinned: isAutoPinned
                 ))
                 items.append(contentsOf: helperItems(under: member, helpers: own, forksBySource: forksBySource, hasFollowingForks: hasForks))
                 items.append(contentsOf: forkItems(under: member, forksBySource: forksBySource, rootParentID: member.id, visited: [member.id]))
@@ -1102,7 +1146,11 @@ struct SidebarView: View {
 
     // MARK: Activity layout
 
-    private func activityItems(helpers: [UUID: [ChatThread]], runningEntries: [SidebarRunningProminence.Entry] = []) -> [SidebarItem] {
+    private func activityItems(
+        helpers: [UUID: [ChatThread]],
+        runningEntries: [SidebarRunningProminence.Entry] = [],
+        autoPinnedIDs: Set<UUID> = []
+    ) -> [SidebarItem] {
         let shown = model.threads.filter { !$0.isArchived && !$0.isInPanel }
         let validGroupIDs = Set(model.sidebarGroups.map(\.id))
         // A helper whose parent is here sits under it (see helperItems); one whose parent is
@@ -1115,38 +1163,46 @@ struct SidebarView: View {
         let forksBySource = SidebarForkLayout.forksBySource(
             in: standaloneCandidates.filter { !needsAttention($0) },
             visibleSources: visibleSources,
-            groupByID: groupByID
+            groupByID: groupByID,
+            extraUnnestedIDs: autoPinnedIDs
         )
         let active = standaloneCandidates.filter {
-            needsAttention($0) || !SidebarForkLayout.isNested($0, visibleSources: visibleSources, groupByID: groupByID)
+            needsAttention($0) || !SidebarForkLayout.isNested($0, visibleSources: visibleSources, groupByID: groupByID, extraUnnestedIDs: autoPinnedIDs)
         }
         // A settled thread stays among the settled whatever it is up to.
         let attention = Self.placed(active.filter { needsAttention($0) && !$0.isSettled })
         let attentionIDs = Set(attention.map(\.id))
         let rest = active.filter { !needsAttention($0) || $0.isSettled }
-        var items: [SidebarItem] = runningSectionItems(entries: runningEntries)
+        var items: [SidebarItem] = runningSectionItems(entries: runningEntries, autoPinnedIDs: autoPinnedIDs)
         if !attention.isEmpty {
             items.append(SidebarItem(id: "attention", kind: .header("Needs attention", isFirst: items.isEmpty)))
-            items.append(contentsOf: activityThreadItems(attention, helpers: helpers, forksBySource: forksBySource))
+            items.append(contentsOf: activityThreadItems(attention, helpers: helpers, forksBySource: forksBySource, autoPinnedIDs: autoPinnedIDs))
         }
         items.append(contentsOf: userGroupSectionItems(
             helpers: helpers,
             forksBySource: forksBySource,
             validGroupIDs: validGroupIDs,
             excludedIDs: attentionIDs,
+            autoPinnedIDs: autoPinnedIDs,
             startsAfterItems: !items.isEmpty
         ))
-        // Open ungrouped pinned threads sit above the day groups, in the activity sort's order.
+        // Open ungrouped manual-pinned and transiently auto-pinned threads sit above day groups.
         let openUngrouped = rest.filter { !$0.isSettled && ($0.groupID.map { !validGroupIDs.contains($0) } ?? true) }
-        let pinned = Self.placed(openUngrouped.filter(\.isPinned))
-        if !pinned.isEmpty {
+        let manualPinned = Self.placed(openUngrouped.filter(\.isPinned))
+        let autoPinned = Self.placed(openUngrouped.filter { SidebarAutoPin.isRowAutoPinned($0, autoPinnedIDs: autoPinnedIDs) })
+        if !manualPinned.isEmpty || !autoPinned.isEmpty {
             items.append(SidebarItem(id: "day-Pinned", kind: .header("Pinned", isFirst: items.isEmpty)))
-            items.append(contentsOf: activityThreadItems(pinned, helpers: helpers, forksBySource: forksBySource))
+            if !manualPinned.isEmpty {
+                items.append(contentsOf: activityThreadItems(manualPinned, helpers: helpers, forksBySource: forksBySource, autoPinnedIDs: autoPinnedIDs))
+            }
+            if !autoPinned.isEmpty {
+                items.append(contentsOf: activityThreadItems(autoPinned, helpers: helpers, forksBySource: forksBySource, autoPinnedIDs: autoPinnedIDs))
+            }
         }
-        for group in Self.activityGroups(openUngrouped.filter { !$0.isPinned }) {
+        for group in Self.activityGroups(openUngrouped.filter { !$0.isPinned && !autoPinnedIDs.contains($0.id) }) {
             // Without an attention or user-group section the day header is the first row, so it takes the tighter top padding.
             items.append(SidebarItem(id: "day-\(group.title)", kind: .header(group.title, isFirst: items.isEmpty)))
-            items.append(contentsOf: activityThreadItems(group.threads, helpers: helpers, forksBySource: forksBySource))
+            items.append(contentsOf: activityThreadItems(group.threads, helpers: helpers, forksBySource: forksBySource, autoPinnedIDs: autoPinnedIDs))
         }
         // The settled threads sit under everything, whatever day they were last active,
         // latest settled first, under a header that folds them away. They keep their
@@ -1173,7 +1229,8 @@ struct SidebarView: View {
     private func activityThreadItems(
         _ threads: [ChatThread],
         helpers: [UUID: [ChatThread]],
-        forksBySource: [UUID: [ChatThread]] = [:]
+        forksBySource: [UUID: [ChatThread]] = [:],
+        autoPinnedIDs: Set<UUID> = []
     ) -> [SidebarItem] {
         let peers = threads.map(\.id)
         return threads.flatMap { thread in
@@ -1183,9 +1240,11 @@ struct SidebarView: View {
             let hasForks = !thread.isSettled && !ownForks.isEmpty
             let project = model.project(thread.projectID)
             let compact = model.settings.activityThreadStyle == .icon
+            let isAutoPinned = SidebarAutoPin.isRowAutoPinned(thread, autoPinnedIDs: autoPinnedIDs)
             return [SidebarItem(
                 id: thread.id.uuidString,
-                kind: .thread(thread, projectName: compact ? nil : (project?.name ?? ""), projectIcon: activityMark(project, compact: compact), peers: peers, movesInActivity: true, hasHelpers: hasHelpers, hasForks: hasForks)
+                kind: .thread(thread, projectName: compact ? nil : (project?.name ?? ""), projectIcon: activityMark(project, compact: compact), peers: peers, movesInActivity: true, hasHelpers: hasHelpers, hasForks: hasForks),
+                isAutoPinned: isAutoPinned
             )] + helperItems(under: thread, helpers: own, forksBySource: forksBySource, hasFollowingForks: hasForks)
                 + forkItems(under: thread, forksBySource: forksBySource, rootParentID: thread.id, visited: [thread.id])
         }
@@ -1271,6 +1330,7 @@ struct SidebarView: View {
     @ViewBuilder
     private func searchList(helpers: [UUID: [ChatThread]]) -> some View {
         let results = searchResults(helpers: helpers)
+        let autoPinnedIDs = currentAutoPinnedIDs()
         if results.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text("No results")
@@ -1293,12 +1353,14 @@ struct SidebarView: View {
                     .overlay { focusRingOverlay(itemID: projectItemID) }
                 // Keyed like the main list, so a thread settled from here changes rows too.
                 ForEach(result.threads, id: \.sidebarItemID) { thread in
+                    let hasForks = !thread.isSettled && !model.forks(of: thread.id, extraUnnestedIDs: autoPinnedIDs).isEmpty
                     threadRow(
                         thread,
                         projectName: nil,
                         projectIcon: nil,
                         hasHelpers: !thread.isSettled && !(helpers[thread.id] ?? []).isEmpty,
-                        hasForks: !thread.isSettled && !model.forks(of: thread.id).isEmpty
+                        hasForks: hasForks,
+                        isAutoPinned: SidebarAutoPin.isRowAutoPinned(thread, autoPinnedIDs: autoPinnedIDs)
                     )
                     .id(thread.sidebarItemID)
                     .overlay { focusRingOverlay(itemID: thread.sidebarItemID) }
@@ -1347,9 +1409,9 @@ struct SidebarView: View {
     /// layout, within its group in the activity layout. The list's one gesture drives it
     /// (see `body`), ahead of the row's own click, so a drag never selects the thread on
     /// release; a plain click still does. The row only lifts and follows here.
-    private func reorderableRow(_ thread: ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]?, movesInActivity: Bool, hasHelpers: Bool, hasForks: Bool) -> some View {
+    private func reorderableRow(_ thread: ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]?, movesInActivity: Bool, hasHelpers: Bool, hasForks: Bool, isAutoPinned: Bool = false) -> some View {
         let isDragged = drag.id == thread.id
-        return threadRow(thread, projectName: projectName, projectIcon: projectIcon, peers: peers, movesInActivity: movesInActivity, hasHelpers: hasHelpers, hasForks: hasForks, isDragged: isDragged)
+        return threadRow(thread, projectName: projectName, projectIcon: projectIcon, peers: peers, movesInActivity: movesInActivity, hasHelpers: hasHelpers, hasForks: hasForks, isAutoPinned: isAutoPinned, isDragged: isDragged)
             .offset(y: isDragged ? drag.visualOffset : 0)
             .zIndex(isDragged ? 1 : 0)
     }
@@ -1385,6 +1447,7 @@ struct SidebarView: View {
 
         guard let snapshot = dragPeers else { return }
         let (order, group) = (snapshot.order, snapshot.group)
+        let autoPinnedIDs = currentAutoPinnedIDs()
         let moved = drag.settle(order: order, heights: snapshot.heights, fallbackHeight: Chrome.rowHeight + 1) { neighbour, placeAfter in
             // The neighbour slides and the grabbed row's slot moves in the same animation
             // as its compensation, so it stays put under the pointer while the list flows
@@ -1393,7 +1456,7 @@ struct SidebarView: View {
                 if let group {
                     model.moveInActivity(id, to: neighbour, placeAfter: placeAfter, among: group)
                 } else {
-                    model.moveThread(id, to: neighbour, placeAfter: placeAfter)
+                    model.moveThread(id, to: neighbour, placeAfter: placeAfter, extraAutoPinnedIDs: autoPinnedIDs)
                 }
             }
         }
@@ -1436,12 +1499,13 @@ struct SidebarView: View {
     /// its activity group (returned as `group` too, for the move), or its project's
     /// top-level ungrouped threads.
     private func peers(of id: UUID) -> (order: [UUID], group: [UUID]?) {
+        let autoPinnedIDs = currentAutoPinnedIDs()
         if let thread = model.thread(id), let groupID = trackedUserGroupID(for: thread) {
-            return (model.threads(inSidebarGroup: groupID).map(\.id), nil)
+            return (model.threads(inSidebarGroup: groupID, extraAutoPinnedIDs: autoPinnedIDs).map(\.id), nil)
         }
         if model.settings.sidebarActivityView {
             let placements = threadPlacements
-            for item in listItems(placements: placements, helpers: helpersByParent(placements: placements)) {
+            for item in listItems(placements: placements, helpers: helpersByParent(placements: placements), autoPinnedIDs: autoPinnedIDs) {
                 if case .thread(let thread, _, _, let peers, _, _, _) = item.kind, thread.id == id, let peers {
                     return (peers, peers)
                 }
@@ -1449,7 +1513,7 @@ struct SidebarView: View {
             return ([], nil)
         }
         guard let thread = model.thread(id), let project = model.project(thread.projectID) else { return ([], nil) }
-        return (model.threads(in: project, excludingGrouped: true).filter { !$0.isSettled }.map(\.id), nil)
+        return (model.threads(in: project, excludingGrouped: true, extraAutoPinnedIDs: autoPinnedIDs).filter { !$0.isSettled }.map(\.id), nil)
     }
 
     /// Each peer's slot: its row, the helper/fork rows or folded line under it, and the list's
@@ -1462,7 +1526,7 @@ struct SidebarView: View {
         let visibleSources = Set(shown.filter { !$0.isSettled }.map(\.id))
             .union(model.visibleThreadModeHeadIDs(in: shown))
         let groupByID = Dictionary(uniqueKeysWithValues: shown.map { ($0.id, SidebarForkLayout.effectiveGroupID(of: $0, validGroupIDs: validGroupIDs)) })
-        let forksBySource = SidebarForkLayout.forksBySource(in: shown, visibleSources: visibleSources, groupByID: groupByID)
+        let forksBySource = SidebarForkLayout.forksBySource(in: shown, visibleSources: visibleSources, groupByID: groupByID, extraUnnestedIDs: currentAutoPinnedIDs())
 
         func forkSubtreeHeight(under source: ChatThread, visited: Set<UUID>) -> CGFloat {
             guard !source.isSettled else { return 0 }
@@ -1536,7 +1600,7 @@ struct SidebarView: View {
         }
     }
 
-    private func threadRow(_ thread: ChatThread, itemID: String? = nil, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]? = nil, movesInActivity: Bool = false, hasHelpers: Bool, hasForks: Bool = false, isDragged: Bool = false) -> some View {
+    private func threadRow(_ thread: ChatThread, itemID: String? = nil, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]? = nil, movesInActivity: Bool = false, hasHelpers: Bool, hasForks: Bool = false, isAutoPinned: Bool = false, isDragged: Bool = false) -> some View {
         let resolvedItemID = itemID ?? thread.sidebarItemID
         // A thread with helpers or forks under it gets the fold button; a settled one shows none.
         // `.equatable()` skips the parent's re-evaluation for rows whose value inputs did
@@ -1548,6 +1612,7 @@ struct SidebarView: View {
             peers: peers,
             movesInActivity: movesInActivity,
             menuRequests: menuRequests,
+            isAutoPinned: isAutoPinned,
             isDragged: isDragged,
             // The popover is another window: no glide can cross into the main one from it.
             listFrame: inPopover ? nil : listFrame,
@@ -1578,7 +1643,7 @@ struct SidebarView: View {
         isCreatingGroup || isAddingProject || renaming != nil || renamingGroup != nil || pendingDeletion != nil || pendingArchive != nil
     }
 
-    private func searchFocusableRows(helpers: [UUID: [ChatThread]]) -> [SidebarFocusableRow] {
+    private func searchFocusableRows(helpers: [UUID: [ChatThread]], autoPinnedIDs: Set<UUID> = []) -> [SidebarFocusableRow] {
         searchResults(helpers: helpers).flatMap { result in
             [SidebarFocusableRow.project(id: result.project.id, itemID: "search-project-\(result.project.id)", isExpanded: true, togglesExpansion: false)]
                 + result.threads.map { thread in
@@ -1710,7 +1775,7 @@ struct SidebarView: View {
         }
     }
 
-    private func focusableRows(from items: [SidebarItem]) -> [SidebarFocusableRow] {
+    private func focusableRows(from items: [SidebarItem], autoPinnedIDs: Set<UUID> = []) -> [SidebarFocusableRow] {
         SidebarKeyboardNavigation.focusableRows(
             from: items,
             isSettledCollapsed: model.settings.settledCollapsed,
@@ -1718,7 +1783,7 @@ struct SidebarView: View {
                 model.settings.isSidebarGroupCollapsed(parent: parentID, provider: provider)
             },
             threadLookup: { model.thread($0) },
-            forksLookup: { model.forks(of: $0) }
+            forksLookup: { model.forks(of: $0, extraUnnestedIDs: autoPinnedIDs) }
         )
     }
 }
@@ -1781,6 +1846,7 @@ struct SidebarAnimationTrigger: Equatable {
     private let hydraAutoHidesIdleHeads: Bool
     private let runningIDs: Set<UUID>
     private let runningCollapsed: Bool
+    private let autoPinnedIDs: Set<UUID>
 
     init(
         threads: [ChatThread],
@@ -1791,7 +1857,8 @@ struct SidebarAnimationTrigger: Equatable {
         sidebarActivityView: Bool = false,
         hydraAutoHidesIdleHeads: Bool = false,
         runningIDs: Set<UUID> = [],
-        runningCollapsed: Bool = false
+        runningCollapsed: Bool = false,
+        autoPinnedIDs: Set<UUID> = []
     ) {
         entries = threads.map {
             ThreadEntry(
@@ -1819,6 +1886,7 @@ struct SidebarAnimationTrigger: Equatable {
         self.hydraAutoHidesIdleHeads = hydraAutoHidesIdleHeads
         self.runningIDs = runningIDs
         self.runningCollapsed = runningCollapsed
+        self.autoPinnedIDs = autoPinnedIDs
     }
 }
 
@@ -2014,8 +2082,14 @@ enum SidebarForkLayout {
         return gid
     }
 
-    static func isNested(_ thread: ChatThread, visibleSources: Set<UUID>, groupByID: [UUID: UUID?]? = nil) -> Bool {
+    static func isNested(
+        _ thread: ChatThread,
+        visibleSources: Set<UUID>,
+        groupByID: [UUID: UUID?]? = nil,
+        extraUnnestedIDs: Set<UUID> = []
+    ) -> Bool {
         guard thread.isStandaloneListCandidate, !thread.isSettled, !thread.isPinned,
+              !extraUnnestedIDs.contains(thread.id),
               let sourceID = thread.forkedFromThreadID, visibleSources.contains(sourceID) else { return false }
         if let groupByID {
             let sourceGroup = groupByID[sourceID] ?? nil
@@ -2028,10 +2102,11 @@ enum SidebarForkLayout {
     static func forksBySource(
         in threads: [ChatThread],
         visibleSources: Set<UUID>,
-        groupByID: [UUID: UUID?]? = nil
+        groupByID: [UUID: UUID?]? = nil,
+        extraUnnestedIDs: Set<UUID> = []
     ) -> [UUID: [ChatThread]] {
         var grouped: [UUID: [ChatThread]] = [:]
-        for thread in threads where isNested(thread, visibleSources: visibleSources, groupByID: groupByID) {
+        for thread in threads where isNested(thread, visibleSources: visibleSources, groupByID: groupByID, extraUnnestedIDs: extraUnnestedIDs) {
             guard let sourceID = thread.forkedFromThreadID else { continue }
             grouped[sourceID, default: []].append(thread)
         }
@@ -2133,6 +2208,13 @@ struct SidebarItem: Identifiable {
 
     let id: String
     let kind: Kind
+    let isAutoPinned: Bool
+
+    init(id: String, kind: Kind, isAutoPinned: Bool = false) {
+        self.id = id
+        self.kind = kind
+        self.isAutoPinned = isAutoPinned
+    }
 
     static func id(for thread: ChatThread) -> String {
         thread.sidebarItemID
@@ -3195,6 +3277,7 @@ private struct SidebarThreadRow: View, Equatable {
     /// Held strongly: the box is the list's, not the row's, so holding it pins no row
     /// state, and a weak one could go nil under a menu still on screen.
     let menuRequests: SidebarMenuRequests
+    var isAutoPinned = false
     /// Lifted and following the pointer in a reorder.
     var isDragged = false
     /// The list's frame in the window, for the glide; nil where no glide can show.
@@ -3236,6 +3319,9 @@ private struct SidebarThreadRow: View, Equatable {
         let isRunning = runtime?.isRunning == true || mergeStage != nil || runtime?.hasWorkingHelpers == true || !(runtime?.backgroundTasks.isEmpty ?? true)
         let childrenCollapsed = (!hasHelpers || thread.foldsHelpers) && (!hasForks || thread.foldsForks)
         let moveTargets = peers.map { SidebarAccessibility.moveTargets(for: thread.id, among: $0) } ?? (up: nil, down: nil)
+        let showAutoPin = isAutoPinned && !thread.isPinned && !isSettled
+        let badgeShowsAutoPin = !isDetailed && projectIcon == nil && !needsInput && !isRunning
+        let showsInlineAutoPin = showAutoPin && !badgeShowsAutoPin
         let shape = RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
         Button {
             model.selectedThreadID = thread.id
@@ -3246,19 +3332,29 @@ private struct SidebarThreadRow: View, Equatable {
                 projectIcon: projectIcon,
                 isSelected: isSelected,
                 trailingClearance: Self.trailingClearance(isSettled: isSettled, isDetailed: isDetailed, showsActions: showsActions || isSettling, showsFold: showsFold),
-                mergeStage: mergeStage
+                mergeStage: mergeStage,
+                showsInlineAutoPin: showsInlineAutoPin
             ) {
-                ThreadBadge(thread: thread)
+                ThreadBadge(thread: thread, isAutoPinned: showAutoPin)
             }
             .background {
                 // Only the fill animates with selection; the row's place is never animated from here.
+                let baseFill: Color = if thread.isPinned && !isSelected {
+                    Chrome.danger.opacity(0.10)
+                } else if showAutoPin && !isSelected {
+                    Chrome.accent.opacity(0.08)
+                } else {
+                    Chrome.overlay(Self.fill(isSelected: isSelected, isHovering: isHovering))
+                }
                 shape
-                    .fill(thread.isPinned && !isSelected ? Chrome.danger.opacity(0.10) : Chrome.overlay(Self.fill(isSelected: isSelected, isHovering: isHovering)))
+                    .fill(baseFill)
                     .animation(SidebarMotion.hover(reduceMotion: reduceMotion), value: isSelected)
             }
             .overlay {
                 if thread.isPinned && isSelected {
                     shape.fill(Chrome.danger.opacity(0.06))
+                } else if showAutoPin && isSelected {
+                    shape.fill(Chrome.accent.opacity(0.05))
                 }
             }
             .contentShape(shape)
@@ -3378,6 +3474,7 @@ private struct SidebarThreadRow: View, Equatable {
         .accessibilityLabel(Text(SidebarAccessibility.threadLabel(thread: thread, projectName: projectName)))
         .accessibilityValue(Text(SidebarAccessibility.threadValue(
             thread: thread,
+            isAutoPinned: showAutoPin,
             needsInput: needsInput,
             isRunning: isRunning,
             mergeStage: mergeStage,
@@ -3437,7 +3534,19 @@ private struct SidebarThreadRow: View, Equatable {
             if movesInActivity, let peers {
                 _ = model.moveInActivity(thread.id, to: targetID, placeAfter: placeAfter, among: peers)
             } else {
-                _ = model.moveThread(thread.id, to: targetID, placeAfter: placeAfter)
+                let mode = model.settings.sidebarAutoPinMode
+                let now = mode == .runningOrRecent ? MinuteClock.shared.now : .distantPast
+                let autoPinnedIDs = SidebarAutoPin.autoPinnedIDs(
+                    threads: model.threads,
+                    isRuntimeRunning: {
+                        guard let runtime = model.existingRuntime(for: $0) else { return false }
+                        return runtime.isRunning || runtime.isHydraMerging || runtime.hasWorkingHelpers || !runtime.backgroundTasks.isEmpty
+                    },
+                    mode: mode,
+                    windowMinutes: model.settings.sidebarAutoPinWindowMinutes,
+                    now: now
+                )
+                _ = model.moveThread(thread.id, to: targetID, placeAfter: placeAfter, extraAutoPinnedIDs: autoPinnedIDs)
             }
         }
     }
@@ -3461,6 +3570,7 @@ private struct SidebarThreadRow: View, Equatable {
                 && lhs.projectName == rhs.projectName
                 && lhs.peers == rhs.peers
                 && lhs.movesInActivity == rhs.movesInActivity
+                && lhs.isAutoPinned == rhs.isAutoPinned
                 && lhs.isDragged == rhs.isDragged
                 && lhs.hasHelpers == rhs.hasHelpers
                 && lhs.hasForks == rhs.hasForks
@@ -3534,7 +3644,7 @@ private struct SidebarThreadRow: View, Equatable {
             height: arrivalHeight
         )
         let animator = RowGlideAnimator.shared
-        let badge = ThreadGhostBadge(thread: thread, runtime: model.existingRuntime(for: thread.id))
+        let badge = ThreadGhostBadge(thread: thread, runtime: model.existingRuntime(for: thread.id), isAutoPinned: isAutoPinned && !thread.isPinned)
         // The faces leave the same room at the trailing end as the rows they stand in for: the
         // departing row is hovered, with its buttons out; the arriving one shows its status.
         let departureClearance = Self.trailingClearance(isSettled: thread.isSettled, isDetailed: projectName != nil, showsActions: true)
@@ -3574,7 +3684,7 @@ private struct SidebarThreadRow: View, Equatable {
             // translucent fill — so the row hands over to it without a visible change.
             let fill = Chrome.overlay(isSelected ? 0.12 : 0.06)
             let shape = RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
-            let badge = ThreadGhostBadge(thread: thread, runtime: model.existingRuntime(for: thread.id))
+            let badge = ThreadGhostBadge(thread: thread, runtime: model.existingRuntime(for: thread.id), isAutoPinned: isAutoPinned && !thread.isPinned)
             GenieAnimator.shared.launch(frame: windowFrame.frame, colorScheme: colorScheme) {
                 ThreadRowFace(thread: thread, projectName: projectName, projectIcon: projectIcon, isSelected: isSelected, trailingClearance: 52) { badge }
                     .background { shape.fill(fill) }
@@ -3597,6 +3707,7 @@ private struct ThreadRowFace<Badge: View>: View {
     let trailingClearance: CGFloat
     /// What the team's merge is doing, shown in the project line's place while it runs.
     var mergeStage: String? = nil
+    var showsInlineAutoPin: Bool = false
     /// The badge at the front of an open row in the project layout.
     @ViewBuilder let badge: Badge
 
@@ -3626,13 +3737,21 @@ private struct ThreadRowFace<Badge: View>: View {
                             .foregroundStyle(Chrome.primaryText.opacity(Self.titleOpacity(isSettled: isSettled, isSelected: isSelected)))
                             .lineLimit(1)
                             .truncationMode(.tail)
+                        if showsInlineAutoPin {
+                            SidebarAutoPinBadge()
+                        }
                     }
                 } else {
-                    Text(verbatim: thread.title)
-                        .font(.system(size: isSettled ? 12 : 13, weight: !isSettled && (isSelected || thread.hasUnread) ? .medium : .regular))
-                        .foregroundStyle(Chrome.primaryText.opacity(Self.titleOpacity(isSettled: isSettled, isSelected: isSelected)))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    HStack(spacing: 4) {
+                        Text(verbatim: thread.title)
+                            .font(.system(size: isSettled ? 12 : 13, weight: !isSettled && (isSelected || thread.hasUnread) ? .medium : .regular))
+                            .foregroundStyle(Chrome.primaryText.opacity(Self.titleOpacity(isSettled: isSettled, isSelected: isSelected)))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if showsInlineAutoPin {
+                            SidebarAutoPinBadge()
+                        }
+                    }
                 }
                 if let projectName, !isSettled, projectIcon == nil {
                     HStack(spacing: 4) {
@@ -3662,17 +3781,29 @@ private struct ThreadRowFace<Badge: View>: View {
     }
 }
 
+private struct SidebarAutoPinBadge: View {
+    var body: some View {
+        Image(systemName: "pin")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(Chrome.accent.opacity(0.9))
+            .help("Auto-pinned")
+            .accessibilityHidden(true)
+    }
+}
+
 /// The badge as a ghost carries it: the same marks as ThreadBadge, from a snapshot of the
 /// runtime, with the spinner held still because a ghost is an image and cannot animate.
 private struct ThreadGhostBadge: View {
     let thread: ChatThread
     let needsInput: Bool
     let isRunning: Bool
+    let isAutoPinned: Bool
 
-    init(thread: ChatThread, runtime: ThreadRuntime?) {
+    init(thread: ChatThread, runtime: ThreadRuntime?, isAutoPinned: Bool = false) {
         self.thread = thread
         needsInput = !(runtime?.approvals.isEmpty ?? true) || !(runtime?.questions.isEmpty ?? true)
         isRunning = runtime?.isRunning == true || runtime?.isHydraMerging == true || runtime?.hasWorkingHelpers == true || !(runtime?.backgroundTasks.isEmpty ?? true)
+        self.isAutoPinned = isAutoPinned
     }
 
     var body: some View {
@@ -3685,6 +3816,9 @@ private struct ThreadGhostBadge: View {
             } else if thread.isPinned {
                 SidebarSymbol("pin.fill", scale: 0.9)
                     .foregroundStyle(Chrome.danger.opacity(0.85))
+            } else if isAutoPinned {
+                SidebarSymbol("pin", scale: 0.9)
+                    .foregroundStyle(Chrome.accent.opacity(0.9))
             } else {
                 ProviderIcon(provider: thread.provider, size: 14)
             }
@@ -3728,6 +3862,7 @@ private struct SettleCheck: View {
 private struct ThreadBadge: View {
     @Environment(AppModel.self) private var model
     let thread: ChatThread
+    var isAutoPinned: Bool = false
 
     var body: some View {
         let runtime = model.existingRuntime(for: thread.id)
@@ -3745,6 +3880,11 @@ private struct ThreadBadge: View {
             } else if thread.isPinned {
                 SidebarSymbol("pin.fill", scale: 0.9)
                     .foregroundStyle(Chrome.danger.opacity(0.85))
+                    .help("Pinned")
+            } else if isAutoPinned {
+                SidebarSymbol("pin", scale: 0.9)
+                    .foregroundStyle(Chrome.accent.opacity(0.9))
+                    .help("Auto-pinned")
             } else {
                 ProviderIcon(provider: thread.provider, size: 14)
             }
@@ -4271,6 +4411,7 @@ private struct RunningThreadRow: View {
     let projectIcon: ProjectIcon?
     let isNested: Bool
     let runningChildCount: Int
+    var isAutoPinned: Bool = false
     let menuRequests: SidebarMenuRequests
     let onRename: () -> Void
     let onDelete: () -> Void
@@ -4323,11 +4464,16 @@ private struct RunningThreadRow: View {
                         .frame(width: Chrome.iconSize)
                 }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: thread.title)
-                        .font(.system(size: isNested ? 12 : 12.5, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(Chrome.primaryText.opacity(isSelected ? 1 : 0.92))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    HStack(spacing: 4) {
+                        Text(verbatim: thread.title)
+                            .font(.system(size: isNested ? 12 : 12.5, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(Chrome.primaryText.opacity(isSelected ? 1 : 0.92))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if isAutoPinned && !thread.isPinned {
+                            SidebarAutoPinBadge()
+                        }
+                    }
                     Text(verbatim: statusDetail)
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(Chrome.secondaryText.opacity(0.85))
@@ -4387,7 +4533,12 @@ private struct RunningThreadRow: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(SidebarAccessibility.runningRowLabel(thread: thread, projectName: projectName)))
-        .accessibilityValue(Text(SidebarAccessibility.runningRowValue(workingWord: workingWord, runningChildCount: runningChildCount)))
+        .accessibilityValue(Text(SidebarAccessibility.runningRowValue(
+            workingWord: workingWord,
+            runningChildCount: runningChildCount,
+            isPinned: thread.isPinned,
+            isAutoPinned: isAutoPinned && !thread.isPinned
+        )))
         .accessibilityAddTraits(SidebarAccessibility.rowTraits(isSelected: isSelected))
         .accessibilityAction { model.selectedThreadID = thread.id }
         .accessibilityActions {
@@ -4809,6 +4960,43 @@ final class SidebarItemCache {
         /// The sidebar's head-card option, and the parents that still draw a card under it.
         var autoHidesIdleHeads: Bool
         var parentsShowingHeads: Set<UUID>
+        var autoPinMode: SidebarAutoPinMode
+        var autoPinWindowMinutes: Int
+        var autoPinned: Set<UUID>
+
+        init(
+            placements: [ThreadPlacement],
+            projects: [Project],
+            sidebarGroups: [SidebarGroup],
+            attention: Set<UUID>,
+            running: Set<UUID>,
+            runningCollapsed: Bool,
+            activityView: Bool,
+            activityThreadStyle: ActivityThreadStyle,
+            settledCollapsed: Bool,
+            collapsedHeadGroups: Set<String>,
+            autoHidesIdleHeads: Bool,
+            parentsShowingHeads: Set<UUID>,
+            autoPinMode: SidebarAutoPinMode = .off,
+            autoPinWindowMinutes: Int = AppSettings.defaultSidebarAutoPinWindowMinutes,
+            autoPinned: Set<UUID> = []
+        ) {
+            self.placements = placements
+            self.projects = projects
+            self.sidebarGroups = sidebarGroups
+            self.attention = attention
+            self.running = running
+            self.runningCollapsed = runningCollapsed
+            self.activityView = activityView
+            self.activityThreadStyle = activityThreadStyle
+            self.settledCollapsed = settledCollapsed
+            self.collapsedHeadGroups = collapsedHeadGroups
+            self.autoHidesIdleHeads = autoHidesIdleHeads
+            self.parentsShowingHeads = parentsShowingHeads
+            self.autoPinMode = autoPinMode
+            self.autoPinWindowMinutes = autoPinWindowMinutes
+            self.autoPinned = autoPinned
+        }
     }
 
     struct SearchKey: Equatable {
@@ -4932,12 +5120,31 @@ enum SidebarAccessibility {
         thread.isHelper ? helperLabel(thread: thread) : threadLabel(thread: thread, projectName: projectName)
     }
 
-    static func runningRowValue(workingWord: String, runningChildCount: Int) -> String {
+    static func runningRowValue(
+        workingWord: String,
+        runningChildCount: Int,
+        isPinned: Bool = false,
+        isAutoPinned: Bool = false
+    ) -> String {
+        var parts: [String] = []
+        if isPinned {
+            parts.append("Pinned")
+        } else if isAutoPinned {
+            parts.append("Auto-pinned")
+        }
         if runningChildCount > 0 {
             let noun = runningChildCount == 1 ? "head" : "heads"
-            return "Working, \(workingWord), \(runningChildCount) \(noun)"
+            parts.append("Working, \(workingWord), \(runningChildCount) \(noun)")
+        } else {
+            parts.append("Working, \(workingWord)")
         }
-        return "Working, \(workingWord)"
+        return parts.joined(separator: ", ")
+    }
+
+    static func pinHelpText(isPinned: Bool, isAutoPinned: Bool) -> String? {
+        if isPinned { return "Pinned" }
+        if isAutoPinned { return "Auto-pinned" }
+        return nil
     }
 
     static func headGroupLabel(providerName: String, count: Int) -> String {
@@ -4971,6 +5178,7 @@ enum SidebarAccessibility {
 
     static func threadValue(
         thread: ChatThread,
+        isAutoPinned: Bool = false,
         needsInput: Bool,
         isRunning: Bool,
         mergeStage: String?,
@@ -4979,7 +5187,11 @@ enum SidebarAccessibility {
     ) -> String {
         if thread.isSettled { return "Settled" }
         var parts: [String] = []
-        if thread.isPinned { parts.append("Pinned") }
+        if thread.isPinned {
+            parts.append("Pinned")
+        } else if isAutoPinned {
+            parts.append("Auto-pinned")
+        }
         if needsInput {
             parts.append("Needs attention")
         } else if let mergeStage {
@@ -5001,6 +5213,7 @@ enum SidebarAccessibility {
 
     static func forkValue(
         thread: ChatThread,
+        isAutoPinned: Bool = false,
         needsInput: Bool,
         isRunning: Bool,
         mergeStage: String?,
@@ -5008,7 +5221,11 @@ enum SidebarAccessibility {
     ) -> String {
         if thread.isSettled { return "Settled" }
         var parts: [String] = []
-        if thread.isPinned { parts.append("Pinned") }
+        if thread.isPinned {
+            parts.append("Pinned")
+        } else if isAutoPinned {
+            parts.append("Auto-pinned")
+        }
         if needsInput {
             parts.append("Needs attention")
         } else if let mergeStage {
@@ -5560,5 +5777,64 @@ enum SidebarRunningProminence {
             return mirroredItemID
         }
         return canonicalItemID
+    }
+}
+
+/// Pure, non-mutating transient auto-pinning rules for active and recently updated sidebar threads.
+enum SidebarAutoPin {
+    static func isRecentlyUpdated(updatedAt: Date, windowMinutes: Int, now: Date) -> Bool {
+        let clampedMinutes = AppSettings.clampSidebarAutoPinWindow(windowMinutes)
+        return now.timeIntervalSince(updatedAt) <= TimeInterval(clampedMinutes * 60)
+    }
+
+    static func autoPinnedIDs(
+        threads: [ChatThread],
+        isRuntimeRunning: (UUID) -> Bool,
+        mode: SidebarAutoPinMode,
+        windowMinutes: Int,
+        now: Date
+    ) -> Set<UUID> {
+        guard mode != .off else { return [] }
+        let clampedMinutes = AppSettings.clampSidebarAutoPinWindow(windowMinutes)
+        var parentsWithRunningChild: Set<UUID> = []
+        for thread in threads where !thread.isArchived {
+            guard let parentID = thread.parentThreadID else { continue }
+            if thread.hydra?.status == .running || isRuntimeRunning(thread.id) {
+                parentsWithRunningChild.insert(parentID)
+            }
+        }
+        var result: Set<UUID> = []
+        for thread in threads where thread.isStandaloneListCandidate && !thread.isSettled {
+            let running = isRuntimeRunning(thread.id) || parentsWithRunningChild.contains(thread.id)
+            if running {
+                result.insert(thread.id)
+                continue
+            }
+            if mode == .runningOrRecent,
+               now.timeIntervalSince(thread.updatedAt) <= TimeInterval(clampedMinutes * 60) {
+                result.insert(thread.id)
+            }
+        }
+        return result
+    }
+
+    static func isRowAutoPinned(_ thread: ChatThread, autoPinnedIDs: Set<UUID>) -> Bool {
+        !thread.isPinned && !thread.isSettled && autoPinnedIDs.contains(thread.id)
+    }
+
+    static func orderedOpenThreads(_ openThreads: [ChatThread], autoPinnedIDs: Set<UUID>) -> [ChatThread] {
+        guard !autoPinnedIDs.isEmpty else {
+            return openThreads.filter(\.isPinned) + openThreads.filter { !$0.isPinned }
+        }
+        let manual = openThreads.filter(\.isPinned)
+        let auto = openThreads.filter { !$0.isPinned && autoPinnedIDs.contains($0.id) }
+        let normal = openThreads.filter { !$0.isPinned && !autoPinnedIDs.contains($0.id) }
+        return manual + auto + normal
+    }
+
+    static func pinSymbolName(isPinned: Bool, isAutoPinned: Bool) -> String? {
+        if isPinned { return "pin.fill" }
+        if isAutoPinned { return "pin" }
+        return nil
     }
 }

@@ -1032,7 +1032,11 @@ final class AppModel {
     /// settled first. A helper whose parent is among them sits under that parent instead
     /// (see `helpers(of:)`); an ordinary helper whose parent is gone or archived stands
     /// on its own. Hydra heads only appear under their lead, even across projects.
-    func threads(in project: Project, excludingGrouped: Bool = false) -> [ChatThread] {
+    func threads(
+        in project: Project,
+        excludingGrouped: Bool = false,
+        extraAutoPinnedIDs: Set<UUID> = []
+    ) -> [ChatThread] {
         let validGroupIDs = Set(sidebarGroups.map(\.id))
         let shown = (threadIndex.projects[project.id] ?? []).map { threads[$0] }
             .filter { thread in
@@ -1050,13 +1054,16 @@ final class AppModel {
         return shown
             .filter { thread in
                 if let parent = thread.parentThreadID, shownIDs.contains(parent) { return false }
-                if isNestedFork(thread, visibleSources: visibleForkSources, groupByID: groupByID) { return false }
+                if isNestedFork(thread, visibleSources: visibleForkSources, groupByID: groupByID, extraUnnestedIDs: extraAutoPinnedIDs) { return false }
                 return true
             }
             .sorted { lhs, rhs in
                 if lhs.isSettled != rhs.isSettled { return rhs.isSettled }
                 if lhs.isSettled { return Self.settledFirst(lhs, rhs) }
                 if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                let lhsAuto = extraAutoPinnedIDs.contains(lhs.id)
+                let rhsAuto = extraAutoPinnedIDs.contains(rhs.id)
+                if lhsAuto != rhsAuto { return lhsAuto }
                 switch (lhs.sortOrder, rhs.sortOrder) {
                 case let (left?, right?) where left != right: return left < right
                 // Threads created after a reorder have no place yet and stay on top.
@@ -1068,16 +1075,19 @@ final class AppModel {
     }
 
     /// Open standalone threads assigned to user-defined sidebar group `groupID`, ordered for display.
-    func threads(inSidebarGroup groupID: UUID) -> [ChatThread] {
+    func threads(inSidebarGroup groupID: UUID, extraAutoPinnedIDs: Set<UUID> = []) -> [ChatThread] {
         guard sidebarGroup(groupID) != nil else { return [] }
         let shown = threads.filter { $0.isStandaloneListCandidate && !$0.isSettled && $0.groupID == groupID }
         let shownIDs = Set(shown.map(\.id))
         let visibleSources = shownIDs.union(visibleThreadModeHeadIDs(in: shown))
         let groupByID = Dictionary(uniqueKeysWithValues: shown.map { ($0.id, UUID?.some(groupID)) })
         return shown
-            .filter { !isNestedFork($0, visibleSources: visibleSources, groupByID: groupByID) }
+            .filter { !isNestedFork($0, visibleSources: visibleSources, groupByID: groupByID, extraUnnestedIDs: extraAutoPinnedIDs) }
             .sorted { lhs, rhs in
                 if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                let lhsAuto = extraAutoPinnedIDs.contains(lhs.id)
+                let rhsAuto = extraAutoPinnedIDs.contains(rhs.id)
+                if lhsAuto != rhsAuto { return lhsAuto }
                 switch (lhs.sortOrder, rhs.sortOrder) {
                 case let (left?, right?) where left != right: return left < right
                 case (nil, .some): return true
@@ -1093,7 +1103,7 @@ final class AppModel {
     }
 
     /// Standalone open, unpinned threads forked directly from `sourceID`, matching the source's group.
-    func forks(of sourceID: UUID) -> [ChatThread] {
+    func forks(of sourceID: UUID, extraUnnestedIDs: Set<UUID> = []) -> [ChatThread] {
         let validGroupIDs = Set(sidebarGroups.map(\.id))
         let sourceGroup: UUID? = thread(sourceID).flatMap { src in
             if let parentID = src.parentThreadID, let parent = thread(parentID) {
@@ -1104,6 +1114,7 @@ final class AppModel {
         return threads
             .filter {
                 $0.isStandaloneListCandidate && !$0.isSettled && !$0.isPinned
+                    && !extraUnnestedIDs.contains($0.id)
                     && $0.forkedFromThreadID == sourceID
                     && effectiveGroupID(of: $0, validGroupIDs: validGroupIDs) == sourceGroup
             }
@@ -1118,8 +1129,9 @@ final class AppModel {
     }
 
     /// Whether `thread` renders nested beneath one of `visibleSources` rather than top-level.
-    func isNestedFork(_ thread: ChatThread, visibleSources: Set<UUID>, groupByID: [UUID: UUID?]? = nil) -> Bool {
+    func isNestedFork(_ thread: ChatThread, visibleSources: Set<UUID>, groupByID: [UUID: UUID?]? = nil, extraUnnestedIDs: Set<UUID> = []) -> Bool {
         guard thread.isStandaloneListCandidate, !thread.isSettled, !thread.isPinned,
+              !extraUnnestedIDs.contains(thread.id),
               let sourceID = thread.forkedFromThreadID, visibleSources.contains(sourceID) else { return false }
         if let groupByID {
             let validGroupIDs = Set(sidebarGroups.map(\.id))
@@ -1145,7 +1157,7 @@ final class AppModel {
     /// Places a thread directly above or below another in its project. Returns whether the
     /// order changed, for a live drag that swaps one neighbour at a time.
     @discardableResult
-    func moveThread(_ id: UUID, to targetID: UUID, placeAfter: Bool) -> Bool {
+    func moveThread(_ id: UUID, to targetID: UUID, placeAfter: Bool, extraAutoPinnedIDs: Set<UUID> = []) -> Bool {
         guard id != targetID, let moving = thread(id), let target = thread(targetID),
               !moving.isSettled, !target.isSettled else { return false }
         let validGroupIDs = Set(sidebarGroups.map(\.id))
@@ -1153,11 +1165,11 @@ final class AppModel {
         let targetGroup = effectiveGroupID(of: target, validGroupIDs: validGroupIDs)
         let before: [UUID]
         if let targetGroup, movingGroup == targetGroup {
-            before = threads(inSidebarGroup: targetGroup).map(\.id)
+            before = threads(inSidebarGroup: targetGroup, extraAutoPinnedIDs: extraAutoPinnedIDs).map(\.id)
         } else {
             guard movingGroup == nil, targetGroup == nil,
                   moving.projectID == target.projectID, let project = project(moving.projectID) else { return false }
-            before = threads(in: project, excludingGrouped: true).filter { !$0.isSettled }.map(\.id)
+            before = threads(in: project, excludingGrouped: true, extraAutoPinnedIDs: extraAutoPinnedIDs).filter { !$0.isSettled }.map(\.id)
         }
         var order = before
         order.removeAll { $0 == id }

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Reads preferences from UserDefaults through the CaptureRun suite when active.
- * [OUTPUT]: Provides observable preferences, recent project chat selections, bounded sidebar provider-group folds, and project-scoped Hydra verification approvals.
+ * [OUTPUT]: Provides observable preferences, recent project chat selections, bounded sidebar provider-group folds, Running section collapse state, sidebar auto-pin mode/window settings, and project-scoped Hydra verification approvals.
  * [POS]: Stores app-wide preferences for settings views and runtime consumers.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -44,6 +44,31 @@ enum ThreadFinishAction: String, CaseIterable, Identifiable {
         switch self {
         case .settle: "A settled thread drops to the bottom of the sidebar, small and grey, until you reopen it"
         case .archive: "An archived thread leaves the sidebar for the Archive page"
+        }
+    }
+}
+
+/// When active or recently updated chats temporarily float to the pinned region without mutating manual pins.
+enum SidebarAutoPinMode: String, CaseIterable, Identifiable {
+    case off
+    case running
+    case runningOrRecent
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: "Off"
+        case .running: "Running"
+        case .runningOrRecent: "Running or recent"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .off: "Only threads you manually pin sit at the top."
+        case .running: "Threads that are running or have active heads stay temporarily pinned at the top while they work."
+        case .runningOrRecent: "Running threads and chats updated within the recent window stay temporarily pinned without changing manual pins."
         }
     }
 }
@@ -196,6 +221,8 @@ final class AppSettings {
         static let hydraReviewHeads = "hydraReviewHeads"
         static let hydraAutoClearFinished = "hydraAutoClearFinished"
         static let hydraAutoHidesIdleHeads = "hydraAutoHidesIdleHeads"
+        static let sidebarAutoPinMode = "sidebarAutoPinMode"
+        static let sidebarAutoPinWindowMinutes = "sidebarAutoPinWindowMinutes"
         static let hydraArchivesCodexHeads = "hydraArchivesCodexHeads"
         static let hydraShowsHeadDetails = "hydraShowsHeadDetails"
         static let hydraAutoPopsHeads = "hydraAutoPopsHeads"
@@ -847,6 +874,28 @@ final class AppSettings {
         didSet { defaults.set(hydraAutoHidesIdleHeads, forKey: Key.hydraAutoHidesIdleHeads) }
     }
 
+    nonisolated static let sidebarAutoPinWindowRange = 1...240
+    nonisolated static let defaultSidebarAutoPinWindowMinutes = 15
+
+    nonisolated static func clampSidebarAutoPinWindow(_ minutes: Int?) -> Int {
+        guard let minutes else { return defaultSidebarAutoPinWindowMinutes }
+        return min(max(minutes, sidebarAutoPinWindowRange.lowerBound), sidebarAutoPinWindowRange.upperBound)
+    }
+
+    /// Transient auto-pinning mode for running or recently updated sidebar threads.
+    var sidebarAutoPinMode: SidebarAutoPinMode {
+        didSet { defaults.set(sidebarAutoPinMode.rawValue, forKey: Key.sidebarAutoPinMode) }
+    }
+
+    /// Minutes after a thread's last update that keep it temporarily pinned when `.runningOrRecent` is selected.
+    var sidebarAutoPinWindowMinutes: Int {
+        didSet {
+            let clamped = Self.clampSidebarAutoPinWindow(sidebarAutoPinWindowMinutes)
+            if sidebarAutoPinWindowMinutes != clamped { sidebarAutoPinWindowMinutes = clamped }
+            defaults.set(clamped, forKey: Key.sidebarAutoPinWindowMinutes)
+        }
+    }
+
     /// Provider-side history, independent of Ensembyte's sidebar. Never sweeps old heads.
     var hydraArchivesCodexHeads: Bool {
         didSet { defaults.set(hydraArchivesCodexHeads, forKey: Key.hydraArchivesCodexHeads) }
@@ -1057,6 +1106,10 @@ final class AppSettings {
         hydraReviewHeads = defaults.object(forKey: Key.hydraReviewHeads) as? Bool ?? false
         hydraAutoClearFinished = defaults.object(forKey: Key.hydraAutoClearFinished) as? Bool ?? false
         hydraAutoHidesIdleHeads = defaults.object(forKey: Key.hydraAutoHidesIdleHeads) as? Bool ?? false
+        sidebarAutoPinMode = defaults.string(forKey: Key.sidebarAutoPinMode).flatMap(SidebarAutoPinMode.init(rawValue:)) ?? .off
+        sidebarAutoPinWindowMinutes = Self.clampSidebarAutoPinWindow(
+            defaults.object(forKey: Key.sidebarAutoPinWindowMinutes) as? Int
+        )
         hydraArchivesCodexHeads = defaults.object(forKey: Key.hydraArchivesCodexHeads) as? Bool ?? false
         hydraShowsHeadDetails = defaults.object(forKey: Key.hydraShowsHeadDetails) as? Bool ?? false
         hydraAutoPopsHeads = defaults.object(forKey: Key.hydraAutoPopsHeads) as? Bool ?? false
