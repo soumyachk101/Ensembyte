@@ -70,6 +70,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ProviderWorkloadFixture.swift drives synthetic Codex children through the production adapter and reads resource counters for the owned children.
 - PersistenceRecoveryTests.swift covers legacy library decoding and failed atomic writes in temporary storage.
 - ReorderLayoutTests.swift tests index changes during reordering.
+- SidebarAccessibilityTests.swift checks sidebar VoiceOver labels/values/traits, accessibility action metadata and peer move targets, Up/Down/Left/Right/Return keyboard navigation, group creation shortcut wiring, and 2,500-row traversal scaling.
 - SidebarAnimationsTests.swift checks sidebar animation policy (`SidebarMotion`), Reduce Motion instant/opacity fallbacks, drag layout-loop lockout, synchronized chevron angles, structural animation triggers, and 2,500-thread scaling.
 - SidebarForkTests.swift checks lenient fork decoding, thread and Hydra head forking with continuation and persistence across relaunch, source deletion promotion without cascading deletes, fold persistence, context menu actions, and 2,500-item layout nesting.
 - SidebarHeadGroupingTests.swift checks Hydra heads group by provider, connector end flags after a fold, bounded collapse persistence, and repeated grouping of large head lists.

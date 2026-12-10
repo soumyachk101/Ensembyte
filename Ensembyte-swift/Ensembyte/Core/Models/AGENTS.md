@@ -25,7 +25,7 @@
 - ProviderAccount.swift defines provider accounts and opaque principal identity.
 - ProviderSettings.swift defines the settings interface shared by provider clients.
 - Requests.swift defines tool approvals and interactive questions.
-- Shortcuts.swift defines key chords and application shortcut configuration.
+- Shortcuts.swift defines key chords and application shortcut configuration (including sidebar group creation).
 - SoundCue.swift defines semantic lifecycle sound cue categories (`SoundCueKind`) and `EventSoundSettingsCopy` for General settings.
 - TestReport.swift parses test reports for the thread timeline.
 - ThreadContinuation.swift defines the context carried into a continuation.

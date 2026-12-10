@@ -161,6 +161,7 @@ final class AppModel {
 
     var isCommandPalettePresented = false
     var isHydraMissionControlPresented = false
+    var createSidebarGroupRequest = false
     var alert: AppAlert?
     /// The notice floating over the window, if any (see `showToast`).
     var toast: AppToast?
@@ -816,6 +817,14 @@ final class AppModel {
     /// One user-defined sidebar group, observed on its own.
     func sidebarGroup(_ id: UUID) -> SidebarGroup? {
         sidebarGroupCells[id]?.value ?? nil
+    }
+
+    func requestCreateSidebarGroup(isSettingsPresented: Bool = SettingsNavigation.shared.isPresented) {
+        guard !isSettingsPresented else { return }
+        if !settings.sidebarOnlyFloats {
+            sidebar.show()
+        }
+        createSidebarGroupRequest = true
     }
 
     /// User-defined groups ordered stably by `order`, then name.

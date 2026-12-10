@@ -67,6 +67,8 @@ struct SidebarView: View {
     /// Settles `isListScrolling` back to false 150 ms after the last scroll movement, so
     /// wheel ticks (which report no scroll phase) re-arm the freeze instead of flickering it.
     @State private var scrollSettle: Task<Void, Never>?
+    @FocusState private var isListFocused: Bool
+    @State private var focusedItemID: String?
 
     private var query: String {
         search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -96,6 +98,7 @@ struct SidebarView: View {
                     onSubmit: {
                         if let first = searchResults(helpers: helpers).first?.threads.first {
                             model.selectedThreadID = first.id
+                            if inPopover { dismiss?() }
                         }
                     },
                     onMove: { moveSearchSelection(by: $0, helpers: helpers) }
@@ -108,14 +111,18 @@ struct SidebarView: View {
             .padding(.horizontal, Chrome.listInset)
             .padding(.top, inPopover ? 12 : 14)
 
+            let builtItems = query.isEmpty ? listItems(placements: placements, helpers: helpers) : []
+            let focusRows = query.isEmpty ? focusableRows(from: builtItems) : searchFocusableRows(helpers: helpers)
+
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
                     LazyVStack(alignment: .leading, spacing: 1) {
                         if query.isEmpty {
                             // One list for both layouts: a thread keeps its row when the layout changes, so the
                             // row grows or shrinks and slides to its new place instead of being replaced.
-                            ForEach(listItems(placements: placements, helpers: helpers)) { item in
+                            ForEach(builtItems) { item in
                                 itemView(item)
+                                    .overlay { focusRingOverlay(itemID: item.id) }
                                     .transition(rowTransition(item))
                             }
                         } else {
@@ -152,6 +159,24 @@ struct SidebarView: View {
                             .onEnded { _ in dragEnded() },
                         isEnabled: query.isEmpty
                     )
+                }
+                .focusable()
+                .focusEffectDisabled()
+                .focused($isListFocused)
+                .onKeyPress(.upArrow) { handleArrowMove(delta: -1, rows: focusRows, proxy: proxy) }
+                .onKeyPress(.downArrow) { handleArrowMove(delta: 1, rows: focusRows, proxy: proxy) }
+                .onKeyPress(.leftArrow) { handleHorizontalKey(.left, rows: focusRows, proxy: proxy) }
+                .onKeyPress(.rightArrow) { handleHorizontalKey(.right, rows: focusRows, proxy: proxy) }
+                .onKeyPress(.return) { handleReturnKey(rows: focusRows) }
+                .onChange(of: isListFocused) { _, focused in
+                    if focused, focusedItemID == nil || !focusRows.contains(where: { $0.itemID == focusedItemID }) {
+                        focusedItemID = focusRows.first(where: { $0.threadID == model.selectedThreadID })?.itemID ?? focusRows.first?.itemID
+                    }
+                }
+                .onChange(of: model.selectedThreadID) { _, selected in
+                    if let selected, let row = focusRows.first(where: { $0.threadID == selected }) {
+                        focusedItemID = row.itemID
+                    }
                 }
                 .scrollIndicators(.never)
                 .onGeometryChange(for: CGRect.self, of: Self.windowFrame) { listFrame.note($0) }
@@ -202,6 +227,7 @@ struct SidebarView: View {
                 }) {
                     SidebarIconBadge { SidebarSymbol("folder.badge.plus") }
                 }
+                .help("New group" + ShortcutStore.hint(for: .newSidebarGroup))
                 .popover(isPresented: $isCreatingGroup, arrowEdge: .bottom) {
                     NameEntryPopover(
                         header: "New group",
@@ -275,6 +301,33 @@ struct SidebarView: View {
             model.archiveRequest = nil
             pendingArchiveID = request.threadID
         }
+        .onAppear {
+            if inPopover {
+                isListFocused = true
+                if let selected = model.selectedThreadID, let thread = model.thread(selected) {
+                    focusedItemID = SidebarItem.id(for: thread)
+                }
+            }
+            consumeCreateGroupRequestIfVisible()
+        }
+        .onChange(of: model.createSidebarGroupRequest) { _, requested in
+            guard requested else { return }
+            consumeCreateGroupRequestIfVisible()
+        }
+    }
+
+    private var handlesGroupCreationRequest: Bool {
+        guard !SettingsNavigation.shared.isPresented else { return false }
+        let floating = model.settings.sidebarFloats && (model.settings.sidebarOnlyFloats || !model.sidebar.isVisible)
+        return inPopover == floating
+    }
+
+    private func consumeCreateGroupRequestIfVisible() {
+        guard model.createSidebarGroupRequest, handlesGroupCreationRequest else { return }
+        model.createSidebarGroupRequest = false
+        newGroupForThreadID = nil
+        groupNameText = ""
+        isCreatingGroup = true
     }
 
     /// The delete question, asked in a popover on the row itself rather than a sheet over
@@ -390,7 +443,7 @@ struct SidebarView: View {
     /// gaps ride the list's own motion: under Reduce Motion every row uses opacity-only.
     private func rowTransition(_ item: SidebarItem) -> AnyTransition {
         let settledOrStructural: Bool = switch item.kind {
-        case .thread(let thread, _, _, _, _, _):
+        case .thread(let thread, _, _, _, _, _, _):
             thread.isSettled
         case .settledHeader(_, _), .userGroup(_, _, _), .gap(_):
             true
@@ -455,9 +508,9 @@ struct SidebarView: View {
                 }
                 .onDisappear { groupFrames.forgetMember(itemID: item.id) }
                 .modifier(RidesWithDraggedParent(parentID: parent, drag: drag))
-        case .thread(let thread, let projectName, let projectIcon, let peers, let hasHelpers, let hasForks):
+        case .thread(let thread, let projectName, let projectIcon, let peers, let movesInActivity, let hasHelpers, let hasForks):
             let groupID = thread.isSettled ? nil : trackedUserGroupID(for: thread)
-            reorderableRow(thread, projectName: projectName, projectIcon: projectIcon, peers: peers, hasHelpers: hasHelpers, hasForks: hasForks)
+            reorderableRow(thread, projectName: projectName, projectIcon: projectIcon, peers: peers, movesInActivity: movesInActivity, hasHelpers: hasHelpers, hasForks: hasForks)
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(Self.listSpace)) }) { frame in
                     rowHeights.note(item.id, frame.height)
                     // A settled row keeps its place among the settled; there is nothing to reorder.
@@ -849,6 +902,7 @@ struct SidebarView: View {
             var reachedSettled = false
             var openThreads = projectThreads.filter { !$0.isSettled }
             openThreads = openThreads.filter(\.isPinned) + openThreads.filter { !$0.isPinned }
+            let openPeers = openThreads.map(\.id)
             let orderedThreads = openThreads + projectThreads.filter(\.isSettled)
             for thread in orderedThreads {
                 if thread.isSettled, !reachedSettled {
@@ -869,7 +923,7 @@ struct SidebarView: View {
                 let hasForks = !thread.isSettled && !ownForks.isEmpty
                 items.append(SidebarItem(
                     id: SidebarItem.id(for: thread),
-                    kind: .thread(thread, projectName: nil, projectIcon: nil, peers: nil, hasHelpers: hasHelpers, hasForks: hasForks)
+                    kind: .thread(thread, projectName: nil, projectIcon: nil, peers: thread.isSettled ? nil : openPeers, movesInActivity: false, hasHelpers: hasHelpers, hasForks: hasForks)
                 ))
                 items.append(contentsOf: helperItems(under: thread, helpers: own, forksBySource: forksBySource, hasFollowingForks: hasForks))
                 items.append(contentsOf: forkItems(under: thread, forksBySource: forksBySource, rootParentID: thread.id, visited: [thread.id]))
@@ -909,6 +963,7 @@ struct SidebarView: View {
                         projectName: compact ? nil : project?.name,
                         projectIcon: project?.icon,
                         peers: peers,
+                        movesInActivity: false,
                         hasHelpers: hasHelpers,
                         hasForks: hasForks
                     )
@@ -990,7 +1045,7 @@ struct SidebarView: View {
                     let compact = model.settings.activityThreadStyle == .icon
                     items.append(SidebarItem(
                         id: SidebarItem.id(for: thread),
-                        kind: .thread(thread, projectName: compact ? nil : (project?.name ?? ""), projectIcon: activityMark(project, compact: compact), peers: nil, hasHelpers: false, hasForks: false)
+                        kind: .thread(thread, projectName: compact ? nil : (project?.name ?? ""), projectIcon: activityMark(project, compact: compact), peers: nil, movesInActivity: false, hasHelpers: false, hasForks: false)
                     ))
                 }
             }
@@ -1015,7 +1070,7 @@ struct SidebarView: View {
             let compact = model.settings.activityThreadStyle == .icon
             return [SidebarItem(
                 id: thread.id.uuidString,
-                kind: .thread(thread, projectName: compact ? nil : (project?.name ?? ""), projectIcon: activityMark(project, compact: compact), peers: peers, hasHelpers: hasHelpers, hasForks: hasForks)
+                kind: .thread(thread, projectName: compact ? nil : (project?.name ?? ""), projectIcon: activityMark(project, compact: compact), peers: peers, movesInActivity: true, hasHelpers: hasHelpers, hasForks: hasForks)
             )] + helperItems(under: thread, helpers: own, forksBySource: forksBySource, hasFollowingForks: hasForks)
                 + forkItems(under: thread, forksBySource: forksBySource, rootParentID: thread.id, visited: [thread.id])
         }
@@ -1090,6 +1145,15 @@ struct SidebarView: View {
     // MARK: Search
 
     @ViewBuilder
+    private func focusRingOverlay(itemID: String) -> some View {
+        if isListFocused && focusedItemID == itemID {
+            RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
+                .stroke(Chrome.accent.opacity(0.85), lineWidth: 1.5)
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
     private func searchList(helpers: [UUID: [ChatThread]]) -> some View {
         let results = searchResults(helpers: helpers)
         if results.isEmpty {
@@ -1108,7 +1172,10 @@ struct SidebarView: View {
                 if index > 0 {
                     Color.clear.frame(height: Chrome.groupGap)
                 }
+                let projectItemID = "search-project-\(result.project.id)"
                 ProjectRow(snapshot: result.project, count: result.count, togglesExpansion: false)
+                    .id(projectItemID)
+                    .overlay { focusRingOverlay(itemID: projectItemID) }
                 // Keyed like the main list, so a thread settled from here changes rows too.
                 ForEach(result.threads, id: \.sidebarItemID) { thread in
                     threadRow(
@@ -1118,6 +1185,8 @@ struct SidebarView: View {
                         hasHelpers: !thread.isSettled && !(helpers[thread.id] ?? []).isEmpty,
                         hasForks: !thread.isSettled && !model.forks(of: thread.id).isEmpty
                     )
+                    .id(thread.sidebarItemID)
+                    .overlay { focusRingOverlay(itemID: thread.sidebarItemID) }
                 }
             }
         }
@@ -1163,9 +1232,9 @@ struct SidebarView: View {
     /// layout, within its group in the activity layout. The list's one gesture drives it
     /// (see `body`), ahead of the row's own click, so a drag never selects the thread on
     /// release; a plain click still does. The row only lifts and follows here.
-    private func reorderableRow(_ thread: ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]?, hasHelpers: Bool, hasForks: Bool) -> some View {
+    private func reorderableRow(_ thread: ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]?, movesInActivity: Bool, hasHelpers: Bool, hasForks: Bool) -> some View {
         let isDragged = drag.id == thread.id
-        return threadRow(thread, projectName: projectName, projectIcon: projectIcon, hasHelpers: hasHelpers, hasForks: hasForks, isDragged: isDragged)
+        return threadRow(thread, projectName: projectName, projectIcon: projectIcon, peers: peers, movesInActivity: movesInActivity, hasHelpers: hasHelpers, hasForks: hasForks, isDragged: isDragged)
             .offset(y: isDragged ? drag.visualOffset : 0)
             .zIndex(isDragged ? 1 : 0)
     }
@@ -1258,7 +1327,7 @@ struct SidebarView: View {
         if model.settings.sidebarActivityView {
             let placements = threadPlacements
             for item in listItems(placements: placements, helpers: helpersByParent(placements: placements)) {
-                if case .thread(let thread, _, _, let peers, _, _) = item.kind, thread.id == id, let peers {
+                if case .thread(let thread, _, _, let peers, _, _, _) = item.kind, thread.id == id, let peers {
                     return (peers, peers)
                 }
             }
@@ -1352,7 +1421,7 @@ struct SidebarView: View {
         }
     }
 
-    private func threadRow(_ thread: ChatThread, projectName: String?, projectIcon: ProjectIcon?, hasHelpers: Bool, hasForks: Bool = false, isDragged: Bool = false) -> some View {
+    private func threadRow(_ thread: ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]? = nil, movesInActivity: Bool = false, hasHelpers: Bool, hasForks: Bool = false, isDragged: Bool = false) -> some View {
         // A thread with helpers or forks under it gets the fold button; a settled one shows none.
         // `.equatable()` skips the parent's re-evaluation for rows whose value inputs did
         // not change; the row still observes the model's per-thread cells inside its body.
@@ -1360,6 +1429,8 @@ struct SidebarView: View {
             snapshot: thread,
             projectName: projectName,
             projectIcon: projectIcon,
+            peers: peers,
+            movesInActivity: movesInActivity,
             menuRequests: menuRequests,
             isDragged: isDragged,
             // The popover is another window: no glide can cross into the main one from it.
@@ -1383,6 +1454,151 @@ struct SidebarView: View {
                 }
             }
         ).equatable())))
+    }
+
+    // MARK: Keyboard navigation
+
+    private var hasActiveModalPopover: Bool {
+        isCreatingGroup || isAddingProject || renaming != nil || renamingGroup != nil || pendingDeletionID != nil || pendingArchiveID != nil
+    }
+
+    private func searchFocusableRows(helpers: [UUID: [ChatThread]]) -> [SidebarFocusableRow] {
+        searchResults(helpers: helpers).flatMap { result in
+            [SidebarFocusableRow.project(id: result.project.id, itemID: "search-project-\(result.project.id)", isExpanded: true, togglesExpansion: false)]
+                + result.threads.map { thread in
+                    SidebarFocusableRow.thread(
+                        id: thread.id,
+                        itemID: thread.sidebarItemID,
+                        parentItemID: "search-project-\(result.project.id)",
+                        isCollapsible: false,
+                        isCollapsed: false
+                    )
+                }
+        }
+    }
+
+    private func handleArrowMove(delta: Int, rows: [SidebarFocusableRow], proxy: ScrollViewProxy) -> KeyPress.Result {
+        guard isListFocused, !hasActiveModalPopover,
+              let next = SidebarKeyboardNavigation.moveFocus(
+                  in: rows,
+                  currentItemID: focusedItemID,
+                  selectedThreadID: model.selectedThreadID,
+                  delta: delta
+              ) else {
+            return .ignored
+        }
+        focusedItemID = next
+        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+            proxy.scrollTo(next, anchor: .center)
+        }
+        return .handled
+    }
+
+    private func handleHorizontalKey(
+        _ direction: SidebarKeyboardNavigation.HorizontalDirection,
+        rows: [SidebarFocusableRow],
+        proxy: ScrollViewProxy
+    ) -> KeyPress.Result {
+        guard isListFocused, !hasActiveModalPopover, query.isEmpty else { return .ignored }
+        let targetID = focusedItemID ?? rows.first(where: { $0.threadID == model.selectedThreadID })?.itemID
+        guard let index = rows.firstIndex(where: { $0.itemID == targetID }) else { return .ignored }
+        let row = rows[index]
+        let action = SidebarKeyboardNavigation.horizontalAction(for: row, direction: direction)
+        switch action {
+        case .none:
+            return .ignored
+        case .focusParent(let parentItemID):
+            focusedItemID = parentItemID
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { proxy.scrollTo(parentItemID, anchor: .center) }
+            return .handled
+        case .focusFirstChild:
+            guard let nextID = SidebarKeyboardNavigation.firstChildItemID(in: rows, fromIndex: index) else { return .ignored }
+            focusedItemID = nextID
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { proxy.scrollTo(nextID, anchor: .center) }
+            return .handled
+        default:
+            executeHorizontalAction(action)
+            return .handled
+        }
+    }
+
+    private func handleReturnKey(rows: [SidebarFocusableRow]) -> KeyPress.Result {
+        guard isListFocused, !hasActiveModalPopover else { return .ignored }
+        let targetID = focusedItemID ?? rows.first(where: { $0.threadID == model.selectedThreadID })?.itemID
+        guard let row = rows.first(where: { $0.itemID == targetID }) else { return .ignored }
+        switch SidebarKeyboardNavigation.activateAction(for: row) {
+        case .openThread(let threadID):
+            model.selectedThreadID = threadID
+            if inPopover { dismiss?() }
+            return .handled
+        case .toggleProject(let id):
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.updateProject(id) { $0.isExpanded.toggle() } }
+            return .handled
+        case .toggleUserGroup(let id):
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.toggleSidebarGroupCollapsed(id) }
+            return .handled
+        case .toggleSettled:
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.settings.settledCollapsed.toggle() }
+            return .handled
+        case .toggleHeadGroup(let parentID, let provider):
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.settings.toggleSidebarGroupCollapsed(parent: parentID, provider: provider) }
+            return .handled
+        case .expandHelpers(let parentID):
+            fold(parentID)
+            return .handled
+        case .expandForks(let sourceID):
+            foldForks(sourceID)
+            return .handled
+        case .none:
+            return .ignored
+        }
+    }
+
+    private func executeHorizontalAction(_ action: SidebarKeyboardNavigation.HorizontalAction) {
+        switch action {
+        case .toggleProject(let id):
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.updateProject(id) { $0.isExpanded.toggle() } }
+        case .toggleUserGroup(let id):
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.toggleSidebarGroupCollapsed(id) }
+        case .toggleSettled:
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.settings.settledCollapsed.toggle() }
+        case .toggleHeadGroup(let parentID, let provider):
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.settings.toggleSidebarGroupCollapsed(parent: parentID, provider: provider) }
+        case .expandHelpersAndForks(let id):
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                model.updateThread(id) {
+                    $0.foldsHelpers = false
+                    $0.foldsForks = false
+                }
+            }
+        case .collapseHelpersAndForks(let id):
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                model.updateThread(id) {
+                    $0.foldsHelpers = true
+                    $0.foldsForks = true
+                }
+            }
+        case .expandForks(let id):
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.updateThread(id) { $0.foldsForks = false } }
+        case .collapseForks(let id):
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.updateThread(id) { $0.foldsForks = true } }
+        case .expandHelpers(let id):
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.updateThread(id) { $0.foldsHelpers = false } }
+        case .focusParent, .focusFirstChild, .none:
+            break
+        }
+    }
+
+    private func focusableRows(from items: [SidebarItem]) -> [SidebarFocusableRow] {
+        SidebarKeyboardNavigation.focusableRows(
+            from: items,
+            isSettledCollapsed: model.settings.settledCollapsed,
+            isGroupCollapsed: { parentID, provider in
+                model.settings.isSidebarGroupCollapsed(parent: parentID, provider: provider)
+            },
+            threadLookup: { model.thread($0) },
+            forksLookup: { model.forks(of: $0) }
+        )
     }
 }
 
@@ -1756,7 +1972,7 @@ enum SidebarHeadGrouping {
 /// One entry of the sidebar list. Thread entries use the thread's id in both layouts, and a
 /// settled thread's row is an entry of its own: the open row leaves and the settled one
 /// arrives as the list makes room for it; a reopen's ghost glides between the two.
-private struct SidebarItem: Identifiable {
+struct SidebarItem: Identifiable {
     enum Kind {
         case gap(CGFloat)
         /// A project, with what a folded one shows: its threads and their helpers.
@@ -1773,7 +1989,7 @@ private struct SidebarItem: Identifiable {
         case headGroup(parent: UUID, provider: ProviderKind, count: Int, endsConnector: Bool)
         /// A thread, with its project's name in the activity layout, the threads it can be
         /// reordered among, and whether it has helpers or forks to fold away.
-        case thread(ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]?, hasHelpers: Bool, hasForks: Bool)
+        case thread(ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]?, movesInActivity: Bool, hasHelpers: Bool, hasForks: Bool)
         /// A helper under its parent thread; the last one ends the connector.
         case helper(ChatThread, isLast: Bool)
         /// The parent's Hydra heads as glyph cards.
@@ -1873,6 +2089,27 @@ private struct ProjectRow: View {
             }
         )
         .opacity(isActive ? 1 : 0.55)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(SidebarAccessibility.projectLabel(name: project.name, count: count, isActive: isActive)))
+        .accessibilityValue(Text(SidebarAccessibility.projectValue(togglesExpansion: togglesExpansion, isExpanded: project.isExpanded)))
+        .accessibilityAddTraits(SidebarAccessibility.headerTraits(interactive: togglesExpansion))
+        .accessibilityAction {
+            guard togglesExpansion else { return }
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                model.updateProject(project.id) { $0.isExpanded.toggle() }
+            }
+        }
+        .accessibilityActions {
+            if togglesExpansion {
+                Button(SidebarAccessibility.foldActionTitle(collapsed: !project.isExpanded)) {
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                        model.updateProject(project.id) { $0.isExpanded.toggle() }
+                    }
+                }
+            }
+            Button("New thread") { model.newThread(in: project) }
+            Button("New thread in worktree") { model.newThread(in: project, workspace: .worktree) }
+        }
         // Snapshots only: the menu builder must not capture the row, so the AppKit menu it
         // builds cannot pin the row's state storage (and its responder with it) after dismiss.
         .contextMenu { [project, model] in
@@ -2116,10 +2353,17 @@ private struct SidebarHelperRow: View, Equatable {
         // A helper goes out of sight the moment its parent's ghost takes off, so it never
         // lingers under the rows closing up.
         let isHidden = RowGlideAnimator.shared.isHiding(thread.parentThreadID ?? thread.id)
+        let runtime = model.existingRuntime(for: thread.id)
+        let needsInput = !(runtime?.approvals.isEmpty ?? true) || !(runtime?.questions.isEmpty ?? true)
+        let helperIsRunning = thread.hydra?.status == .running
+            || runtime?.isRunning == true
+            || runtime?.isHydraMerging == true
+            || !(runtime?.backgroundTasks.isEmpty ?? true)
         let shape = RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
         HStack(spacing: 0) {
             HelperConnector(endsHere: isLast, action: onFold)
                 .frame(width: ThreadRowMetrics.connectorWidth, height: isThreadModeHead ? ThreadRowMetrics.headRowHeight : ThreadRowMetrics.helperHeight)
+                .accessibilityHidden(true)
             Button {
                 model.selectedThreadID = thread.id
             } label: {
@@ -2158,7 +2402,26 @@ private struct SidebarHelperRow: View, Equatable {
                     requests: requestsSnapshot
                 ))
             }
-            .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : .isButton)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(SidebarAccessibility.helperLabel(thread: thread)))
+            .accessibilityValue(Text(SidebarAccessibility.helperValue(
+                hydraStatus: thread.hydra?.status,
+                needsInput: needsInput,
+                isRunning: helperIsRunning,
+                hasUnread: thread.hasUnread
+            )))
+            .accessibilityAddTraits(SidebarAccessibility.rowTraits(isSelected: isSelected))
+            .accessibilityAction { model.selectedThreadID = thread.id }
+            .accessibilityActions {
+                Button("Rename") { onRename() }
+                Button("Delete") { onDelete() }
+                Button("Fork") {
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { _ = model.fork(thread.id) }
+                }
+                Button("Archive") {
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.archive(thread.id) }
+                }
+            }
         }
         .opacity(isHidden ? 0 : 1)
     }
@@ -2443,8 +2706,16 @@ private struct HeadCardsRow: View {
                                         requests: requestsSnapshot
                                     ))
                                 }
-                                .accessibilityLabel(Text("\(info.persona.name), \(info.task)"))
-                                .accessibilityAddTraits(.isButton)
+                                .accessibilityLabel(Text(SidebarAccessibility.headCardLabel(personaName: info.persona.name, task: info.task)))
+                                .accessibilityValue(Text(SidebarAccessibility.headCardValue(status: info.status)))
+                                .accessibilityAddTraits(SidebarAccessibility.rowTraits(isSelected: model.isSelected(head.id)))
+                                .accessibilityActions {
+                                    Button("Fork") {
+                                        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { _ = model.fork(head.id) }
+                                    }
+                                    Button("Rename") { menuRequests.rename = head }
+                                    Button("Delete") { menuRequests.delete = head }
+                                }
                             }
                         }
                     }
@@ -2464,6 +2735,8 @@ private struct HeadCardsRow: View {
                     }
                     .buttonStyle(.plain)
                     .help(showsAllHeads ? "Show fewer heads" : "Show all \(heads.count) heads")
+                    .accessibilityLabel(Text(showsAllHeads ? "Show fewer heads" : "Show all \(heads.count) heads"))
+                    .accessibilityAddTraits(.isButton)
                 }
             }
             .padding(ThreadRowMetrics.headCardPadding)
@@ -2559,7 +2832,12 @@ private struct HelperStubRow: View {
             withAnimation(SidebarMotion.hover(reduceMotion: reduceMotion)) { isHovering = hovering }
         }
         .help(count == 1 ? "Show the \(noun)" : "Show \(count) \(noun)s")
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(count == 1 ? "1 folded \(noun)" : "\(count) folded \(noun)s"))
+        .accessibilityValue(Text(working ? "Collapsed, working" : "Collapsed"))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { action() }
+        .accessibilityAction(named: Text("Expand")) { action() }
         .opacity(isHidden ? 0 : 1)
     }
 }
@@ -2600,6 +2878,10 @@ private struct SidebarForkRow: View, Equatable {
         let showsActions = isHovering || isMenuPresented
         let showsFold = showsActions && onToggleSubforks != nil
         let isHidden = RowGlideAnimator.shared.isHiding(rootParentID)
+        let runtime = model.existingRuntime(for: thread.id)
+        let needsInput = !(runtime?.approvals.isEmpty ?? true) || !(runtime?.questions.isEmpty ?? true)
+        let mergeStage = SidebarThreadRow.mergeStage(of: runtime)
+        let isRunning = runtime?.isRunning == true || mergeStage != nil || runtime?.hasWorkingHelpers == true || !(runtime?.backgroundTasks.isEmpty ?? true)
         let shape = RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
         HStack(spacing: 0) {
             if depth > 0 {
@@ -2607,6 +2889,7 @@ private struct SidebarForkRow: View, Equatable {
             }
             HelperConnector(endsHere: isLast, helpText: "Hide forks", action: onFoldSource)
                 .frame(width: ThreadRowMetrics.connectorWidth, height: ThreadRowMetrics.helperHeight)
+                .accessibilityHidden(true)
             Button {
                 model.selectedThreadID = thread.id
             } label: {
@@ -2671,7 +2954,59 @@ private struct SidebarForkRow: View, Equatable {
                     requests: requestsSnapshot
                 ))
             }
-            .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : .isButton)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(SidebarAccessibility.forkLabel(thread: thread)))
+            .accessibilityValue(Text(SidebarAccessibility.forkValue(
+                thread: thread,
+                needsInput: needsInput,
+                isRunning: isRunning,
+                mergeStage: mergeStage,
+                hasSubforks: onToggleSubforks != nil
+            )))
+            .accessibilityAddTraits(SidebarAccessibility.rowTraits(isSelected: isSelected))
+            .accessibilityAction { model.selectedThreadID = thread.id }
+            .accessibilityActions {
+                if let onToggleSubforks {
+                    Button(SidebarAccessibility.foldActionTitle(collapsed: thread.foldsForks)) { onToggleSubforks() }
+                }
+                Button("Rename") { onRename() }
+                Button("Delete") { onDelete() }
+                Button("Fork") {
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { _ = model.fork(thread.id) }
+                }
+                if !thread.isHelper, !thread.isSettled {
+                    Button(thread.isPinned ? "Unpin" : "Pin") {
+                        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                            model.updateThread(thread.id) { $0.isPinned.toggle() }
+                        }
+                    }
+                    ForEach(SidebarAccessibility.moveToGroupTargets(for: thread, groups: model.orderedSidebarGroups), id: \.group.id) { target in
+                        Button(target.actionTitle) {
+                            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                                _ = model.moveThread(thread.id, toSidebarGroup: target.group.id)
+                            }
+                        }
+                    }
+                    Button("Move to group: New group") { menuRequests.newGroupForThreadID = thread.id }
+                    if thread.groupID != nil {
+                        Button("Remove from group") {
+                            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                                _ = model.moveThread(thread.id, toSidebarGroup: nil)
+                            }
+                        }
+                    }
+                }
+                if !thread.isHelper {
+                    Button(thread.isSettled ? "Reopen" : "Settle") {
+                        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                            if thread.isSettled { model.reopen(thread.id) } else { model.settle(thread.id) }
+                        }
+                    }
+                }
+                Button("Archive") {
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.archive(thread.id) }
+                }
+            }
         }
         .opacity(isHidden ? 0 : 1)
     }
@@ -2757,6 +3092,8 @@ private struct SidebarThreadRow: View, Equatable {
     /// holds the slot in front of the title; in the project-name style it leads the title
     /// once a mark has been picked, and the project line below drops.
     let projectIcon: ProjectIcon?
+    let peers: [UUID]?
+    let movesInActivity: Bool
     /// Carries rename/delete intents out of the AppKit menu without retaining row state.
     /// Held strongly: the box is the list's, not the row's, so holding it pins no row
     /// state, and a weak one could go nil under a menu still on screen.
@@ -2796,7 +3133,12 @@ private struct SidebarThreadRow: View, Equatable {
         // again just as the ghost lands on it.
         let isHidden = RowGlideAnimator.shared.isHiding(thread.id)
         // Read here, in the body, so the row follows the merge as it moves from stage to stage.
-        let mergeStage = Self.mergeStage(of: model.existingRuntime(for: thread.id))
+        let runtime = model.existingRuntime(for: thread.id)
+        let needsInput = !(runtime?.approvals.isEmpty ?? true) || !(runtime?.questions.isEmpty ?? true)
+        let mergeStage = Self.mergeStage(of: runtime)
+        let isRunning = runtime?.isRunning == true || mergeStage != nil || runtime?.hasWorkingHelpers == true || !(runtime?.backgroundTasks.isEmpty ?? true)
+        let childrenCollapsed = (!hasHelpers || thread.foldsHelpers) && (!hasForks || thread.foldsForks)
+        let moveTargets = peers.map { SidebarAccessibility.moveTargets(for: thread.id, among: $0) } ?? (up: nil, down: nil)
         let shape = RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
         Button {
             model.selectedThreadID = thread.id
@@ -2934,8 +3276,72 @@ private struct SidebarThreadRow: View, Equatable {
             model.finishRequest = nil
             if request.reopens { reopen() } else { settle() }
         }
-        .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : .isButton)
-        .accessibilityValue(Text(isSettled ? "Settled" : ""))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(SidebarAccessibility.threadLabel(thread: thread, projectName: projectName)))
+        .accessibilityValue(Text(SidebarAccessibility.threadValue(
+            thread: thread,
+            needsInput: needsInput,
+            isRunning: isRunning,
+            mergeStage: mergeStage,
+            hasChildren: hasHelpers || hasForks,
+            childrenCollapsed: childrenCollapsed
+        )))
+        .accessibilityAddTraits(SidebarAccessibility.rowTraits(isSelected: isSelected))
+        .accessibilityAction { model.selectedThreadID = thread.id }
+        .accessibilityActions {
+            if let onToggleFold {
+                Button(SidebarAccessibility.foldActionTitle(collapsed: childrenCollapsed)) { onToggleFold() }
+            }
+            Button("Rename") { onRename() }
+            Button("Delete") { onDelete() }
+            Button("Fork") {
+                withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { _ = model.fork(thread.id) }
+            }
+            if !thread.isHelper, !thread.isSettled {
+                Button(thread.isPinned ? "Unpin" : "Pin") {
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                        model.updateThread(thread.id) { $0.isPinned.toggle() }
+                    }
+                }
+                ForEach(SidebarAccessibility.moveToGroupTargets(for: thread, groups: model.orderedSidebarGroups), id: \.group.id) { target in
+                    Button(target.actionTitle) {
+                        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                            _ = model.moveThread(thread.id, toSidebarGroup: target.group.id)
+                        }
+                    }
+                }
+                Button("Move to group: New group") { menuRequests.newGroupForThreadID = thread.id }
+                if thread.groupID != nil {
+                    Button("Remove from group") {
+                        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                            _ = model.moveThread(thread.id, toSidebarGroup: nil)
+                        }
+                    }
+                }
+                if let upTarget = moveTargets.up {
+                    Button("Move up") { performAccessibilityMove(to: upTarget, placeAfter: false) }
+                }
+                if let downTarget = moveTargets.down {
+                    Button("Move down") { performAccessibilityMove(to: downTarget, placeAfter: true) }
+                }
+            }
+            if !thread.isHelper {
+                Button(isSettled ? "Reopen" : "Settle") {
+                    if isSettled { reopen() } else { settle() }
+                }
+            }
+            Button("Archive") { archiveWithGenie() }
+        }
+    }
+
+    private func performAccessibilityMove(to targetID: UUID, placeAfter: Bool) {
+        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+            if movesInActivity, let peers {
+                _ = model.moveInActivity(thread.id, to: targetID, placeAfter: placeAfter, among: peers)
+            } else {
+                _ = model.moveThread(thread.id, to: targetID, placeAfter: placeAfter)
+            }
+        }
     }
 
     private static func fill(isSelected: Bool, isHovering: Bool) -> Double {
@@ -2955,6 +3361,8 @@ private struct SidebarThreadRow: View, Equatable {
                 && lhs.snapshot.isSettled == rhs.snapshot.isSettled
                 && lhs.snapshot.groupID == rhs.snapshot.groupID
                 && lhs.projectName == rhs.projectName
+                && lhs.peers == rhs.peers
+                && lhs.movesInActivity == rhs.movesInActivity
                 && lhs.isDragged == rhs.isDragged
                 && lhs.hasHelpers == rhs.hasHelpers
                 && lhs.hasForks == rhs.hasForks
@@ -3480,6 +3888,7 @@ private struct ActivityViewToggle: View {
         .help((isOn ? "Turn off activity view" : "Turn on activity view") + chord)
         .accessibilityLabel(Text("Activity view"))
         .accessibilityValue(Text(isOn ? "On" : "Off"))
+        .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -3495,6 +3904,7 @@ private struct ActivityHeader: View {
             .padding(.top, isFirst ? 2 : 14)
             .padding(.bottom, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityAddTraits(.isHeader)
     }
 }
 
@@ -3556,9 +3966,20 @@ private struct HeadGroupHeader: View {
             withAnimation(SidebarMotion.hover(reduceMotion: reduceMotion)) { isHovering = hovering }
         }
         .help(collapsed ? "Show \(provider.displayName) \(noun)" : "Hide \(provider.displayName) \(noun)")
-        .accessibilityLabel(Text("\(provider.displayName), \(count) \(noun)"))
-        .accessibilityValue(Text(collapsed ? "Collapsed" : "Expanded"))
-        .accessibilityAddTraits(.isButton)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(SidebarAccessibility.headGroupLabel(providerName: provider.displayName, count: count)))
+        .accessibilityValue(Text(SidebarAccessibility.collapseValue(collapsed: collapsed)))
+        .accessibilityAddTraits(SidebarAccessibility.headerTraits(interactive: true))
+        .accessibilityAction {
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                model.settings.toggleSidebarGroupCollapsed(parent: parentID, provider: provider)
+            }
+        }
+        .accessibilityAction(named: Text(SidebarAccessibility.foldActionTitle(collapsed: collapsed))) {
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                model.settings.toggleSidebarGroupCollapsed(parent: parentID, provider: provider)
+            }
+        }
         .frame(height: ThreadRowMetrics.headGroupHeight)
         .opacity(isHidden ? 0 : 1)
     }
@@ -3648,9 +4069,28 @@ private struct UserGroupHeader: View {
             withAnimation(SidebarMotion.hover(reduceMotion: reduceMotion)) { isHovering = hovering }
         }
         .help(collapsed ? "Show \(current.name)" : "Hide \(current.name)")
-        .accessibilityLabel(Text("\(current.name), \(count) threads"))
-        .accessibilityValue(Text(collapsed ? "Collapsed" : "Expanded"))
-        .accessibilityAddTraits(.isButton)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(SidebarAccessibility.groupLabel(name: current.name, count: count)))
+        .accessibilityValue(Text(SidebarAccessibility.collapseValue(collapsed: collapsed)))
+        .accessibilityAddTraits(SidebarAccessibility.headerTraits(interactive: true))
+        .accessibilityAction {
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                model.toggleSidebarGroupCollapsed(current.id)
+            }
+        }
+        .accessibilityActions {
+            Button(SidebarAccessibility.foldActionTitle(collapsed: collapsed)) {
+                withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                    model.toggleSidebarGroupCollapsed(current.id)
+                }
+            }
+            Button("Rename") { menuRequests.renameGroup = current }
+            Button("Delete") {
+                withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                    model.deleteSidebarGroup(current.id)
+                }
+            }
+        }
         .contextMenu { [current, model, menuRequests] in
             RowActionMenuButtons(actions: Self.actions(group: current, model: model, requests: menuRequests))
         }
@@ -3701,9 +4141,20 @@ private struct SettledHeader: View {
         }
         .buttonStyle(.plain)
         .help(collapsed ? "Show settled threads" : "Hide settled threads")
-        .accessibilityLabel(Text("Settled, \(count) threads"))
-        .accessibilityValue(Text(collapsed ? "Collapsed" : "Expanded"))
-        .accessibilityAddTraits(.isButton)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(SidebarAccessibility.settledLabel(count: count)))
+        .accessibilityValue(Text(SidebarAccessibility.collapseValue(collapsed: collapsed)))
+        .accessibilityAddTraits(SidebarAccessibility.headerTraits(interactive: true))
+        .accessibilityAction {
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                model.settings.settledCollapsed.toggle()
+            }
+        }
+        .accessibilityAction(named: Text(SidebarAccessibility.foldActionTitle(collapsed: collapsed))) {
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                model.settings.settledCollapsed.toggle()
+            }
+        }
         .contextMenu {
             Button("Delete Settled and Archived Threads…", role: .destructive) {
                 if model.settings.confirmBeforeDeleting {
@@ -4113,5 +4564,463 @@ private struct RelativeTimeLabel: View {
             .font(.system(size: 11).monospacedDigit())
             .foregroundStyle(Chrome.secondaryText.opacity(0.8))
             .padding(.trailing, 4)
+    }
+}
+
+/// Pure VoiceOver label, value, trait, and action target rules for sidebar rows and headers.
+enum SidebarAccessibility {
+    static func projectLabel(name: String, count: Int, isActive: Bool) -> String {
+        let base = "\(name), \(count) \(count == 1 ? "thread" : "threads")"
+        return isActive ? base : "\(base), inactive"
+    }
+
+    static func projectValue(togglesExpansion: Bool, isExpanded: Bool) -> String {
+        togglesExpansion ? collapseValue(collapsed: !isExpanded) : ""
+    }
+
+    static func groupLabel(name: String, count: Int) -> String {
+        "\(name), \(count) \(count == 1 ? "thread" : "threads")"
+    }
+
+    static func settledLabel(count: Int) -> String {
+        "Settled, \(count) \(count == 1 ? "thread" : "threads")"
+    }
+
+    static func headGroupLabel(providerName: String, count: Int) -> String {
+        "\(providerName), \(count) \(count == 1 ? "head" : "heads")"
+    }
+
+    static func collapseValue(collapsed: Bool) -> String {
+        collapsed ? "Collapsed" : "Expanded"
+    }
+
+    static func foldActionTitle(collapsed: Bool) -> String {
+        collapsed ? "Expand" : "Collapse"
+    }
+
+    static func headerTraits(interactive: Bool) -> AccessibilityTraits {
+        interactive ? [.isHeader, .isButton] : .isHeader
+    }
+
+    static func rowTraits(isSelected: Bool) -> AccessibilityTraits {
+        isSelected ? [.isSelected, .isButton] : .isButton
+    }
+
+    static func threadLabel(thread: ChatThread, projectName: String?) -> String {
+        var parts = [thread.title]
+        if let projectName, !projectName.isEmpty {
+            parts.append(projectName)
+        }
+        parts.append(thread.provider.displayName)
+        return parts.joined(separator: ", ")
+    }
+
+    static func threadValue(
+        thread: ChatThread,
+        needsInput: Bool,
+        isRunning: Bool,
+        mergeStage: String?,
+        hasChildren: Bool,
+        childrenCollapsed: Bool
+    ) -> String {
+        if thread.isSettled { return "Settled" }
+        var parts: [String] = []
+        if thread.isPinned { parts.append("Pinned") }
+        if needsInput {
+            parts.append("Needs attention")
+        } else if let mergeStage {
+            parts.append(mergeStage)
+        } else if isRunning {
+            parts.append("Working")
+        } else if thread.hasUnread {
+            parts.append("Unread")
+        }
+        if hasChildren {
+            parts.append(collapseValue(collapsed: childrenCollapsed))
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    static func forkLabel(thread: ChatThread) -> String {
+        "\(thread.title), forked thread, \(thread.provider.displayName)"
+    }
+
+    static func forkValue(
+        thread: ChatThread,
+        needsInput: Bool,
+        isRunning: Bool,
+        mergeStage: String?,
+        hasSubforks: Bool
+    ) -> String {
+        if thread.isSettled { return "Settled" }
+        var parts: [String] = []
+        if thread.isPinned { parts.append("Pinned") }
+        if needsInput {
+            parts.append("Needs attention")
+        } else if let mergeStage {
+            parts.append(mergeStage)
+        } else if isRunning {
+            parts.append("Working")
+        } else if thread.hasUnread {
+            parts.append("Unread")
+        }
+        if hasSubforks {
+            parts.append(collapseValue(collapsed: thread.foldsForks))
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    static func helperLabel(thread: ChatThread) -> String {
+        if let hydra = thread.hydra {
+            return "\(hydra.persona.name), \(thread.title)"
+        }
+        return "\(thread.title), helper"
+    }
+
+    static func helperValue(
+        hydraStatus: HydraHeadInfo.Status?,
+        needsInput: Bool,
+        isRunning: Bool,
+        hasUnread: Bool
+    ) -> String {
+        if needsInput { return "Needs attention" }
+        if let hydraStatus {
+            return headCardValue(status: hydraStatus)
+        }
+        if isRunning { return "Working" }
+        return hasUnread ? "Unread" : ""
+    }
+
+    static func headCardLabel(personaName: String, task: String) -> String {
+        "\(personaName), \(task)"
+    }
+
+    static func headCardValue(status: HydraHeadInfo.Status) -> String {
+        switch status {
+        case .running: "Working"
+        case .completed: "Done"
+        case .failed: "Failed"
+        case .stopped: "Stopped"
+        }
+    }
+
+    static func moveTargets(for threadID: UUID, among peers: [UUID]) -> (up: UUID?, down: UUID?) {
+        guard let index = peers.firstIndex(of: threadID) else { return (nil, nil) }
+        let up = index > 0 ? peers[index - 1] : nil
+        let down = index + 1 < peers.count ? peers[index + 1] : nil
+        return (up, down)
+    }
+
+    static func moveToGroupTargets(for thread: ChatThread, groups: [SidebarGroup]) -> [(group: SidebarGroup, actionTitle: String)] {
+        groups.compactMap { group in
+            guard group.id != thread.groupID else { return nil }
+            return (group, "Move to group: \(group.name)")
+        }
+    }
+}
+
+/// Interactive visible sidebar rows visited by keyboard Up/Down/Left/Right/Return navigation.
+enum SidebarFocusableRow: Equatable {
+    case project(id: UUID, itemID: String, isExpanded: Bool, togglesExpansion: Bool)
+    case userGroup(id: UUID, itemID: String, isCollapsed: Bool)
+    case settledHeader(parentItemID: String? = nil, itemID: String, isCollapsed: Bool)
+    case headGroup(parentID: UUID, provider: ProviderKind, itemID: String, isCollapsed: Bool)
+    case thread(id: UUID, itemID: String, parentItemID: String?, isCollapsible: Bool, isCollapsed: Bool)
+    case helper(id: UUID, itemID: String, parentItemID: String?, isCollapsible: Bool, isCollapsed: Bool)
+    case fork(id: UUID, itemID: String, parentItemID: String?, isCollapsible: Bool, isCollapsed: Bool)
+    case helperStub(parentID: UUID, itemID: String)
+    case forkStub(sourceID: UUID, itemID: String)
+    case headCards(parentID: UUID, firstHeadID: UUID?, itemID: String)
+
+    var itemID: String {
+        switch self {
+        case .project(_, let itemID, _, _),
+             .userGroup(_, let itemID, _),
+             .settledHeader(_, let itemID, _),
+             .headGroup(_, _, let itemID, _),
+             .thread(_, let itemID, _, _, _),
+             .helper(_, let itemID, _, _, _),
+             .fork(_, let itemID, _, _, _),
+             .helperStub(_, let itemID),
+             .forkStub(_, let itemID),
+             .headCards(_, _, let itemID):
+            itemID
+        }
+    }
+
+    var parentItemID: String? {
+        switch self {
+        case .project, .userGroup:
+            nil
+        case .settledHeader(let parentItemID, _, _):
+            parentItemID
+        case .headGroup(let parentID, _, _, _):
+            parentID.uuidString
+        case .thread(_, _, let parentItemID, _, _),
+             .helper(_, _, let parentItemID, _, _),
+             .fork(_, _, let parentItemID, _, _):
+            parentItemID
+        case .helperStub(let parentID, _),
+             .headCards(let parentID, _, _):
+            parentID.uuidString
+        case .forkStub(let sourceID, _):
+            sourceID.uuidString
+        }
+    }
+
+    var threadID: UUID? {
+        switch self {
+        case .thread(let id, _, _, _, _),
+             .helper(let id, _, _, _, _),
+             .fork(let id, _, _, _, _):
+            id
+        case .headCards(_, let firstHeadID, _):
+            firstHeadID
+        default:
+            nil
+        }
+    }
+}
+
+/// Pure keyboard focus movement, collapse/expand, and Return activation rules for the sidebar.
+enum SidebarKeyboardNavigation {
+    enum HorizontalDirection {
+        case left
+        case right
+    }
+
+    enum HorizontalAction: Equatable {
+        case toggleProject(UUID)
+        case toggleUserGroup(UUID)
+        case toggleSettled
+        case toggleHeadGroup(parentID: UUID, provider: ProviderKind)
+        case expandHelpersAndForks(UUID)
+        case collapseHelpersAndForks(UUID)
+        case expandForks(UUID)
+        case collapseForks(UUID)
+        case expandHelpers(UUID)
+        case focusParent(String)
+        case focusFirstChild
+        case none
+    }
+
+    enum ActivateAction: Equatable {
+        case openThread(UUID)
+        case toggleProject(UUID)
+        case toggleUserGroup(UUID)
+        case toggleSettled
+        case toggleHeadGroup(parentID: UUID, provider: ProviderKind)
+        case expandHelpers(UUID)
+        case expandForks(UUID)
+        case none
+    }
+
+    static func moveFocus(
+        in rows: [SidebarFocusableRow],
+        currentItemID: String?,
+        selectedThreadID: UUID?,
+        delta: Int
+    ) -> String? {
+        guard !rows.isEmpty else { return nil }
+        let startIndex: Int? = if let currentItemID, let idx = rows.firstIndex(where: { $0.itemID == currentItemID }) {
+            idx
+        } else if let selectedThreadID, let idx = rows.firstIndex(where: { $0.threadID == selectedThreadID }) {
+            idx
+        } else {
+            nil
+        }
+        guard let startIndex else {
+            return (delta < 0 ? rows.last : rows.first)?.itemID
+        }
+        let next = min(max(startIndex + delta, 0), rows.count - 1)
+        return rows[next].itemID
+    }
+
+    static func firstChildItemID(in rows: [SidebarFocusableRow], fromIndex index: Int) -> String? {
+        guard rows.indices.contains(index), index + 1 < rows.count else { return nil }
+        let parentID = rows[index].itemID
+        return rows[index + 1].parentItemID == parentID ? rows[index + 1].itemID : nil
+    }
+
+    static func horizontalAction(for row: SidebarFocusableRow, direction: HorizontalDirection) -> HorizontalAction {
+        switch row {
+        case .project(let id, _, let isExpanded, let togglesExpansion):
+            guard togglesExpansion else { return .none }
+            switch direction {
+            case .left: return isExpanded ? .toggleProject(id) : .none
+            case .right: return isExpanded ? .focusFirstChild : .toggleProject(id)
+            }
+        case .userGroup(let id, _, let isCollapsed):
+            switch direction {
+            case .left: return isCollapsed ? .none : .toggleUserGroup(id)
+            case .right: return isCollapsed ? .toggleUserGroup(id) : .focusFirstChild
+            }
+        case .settledHeader(let parentItemID, _, let isCollapsed):
+            switch direction {
+            case .left: return isCollapsed ? (parentItemID.map(HorizontalAction.focusParent) ?? .none) : .toggleSettled
+            case .right: return isCollapsed ? .toggleSettled : .focusFirstChild
+            }
+        case .headGroup(let parentID, let provider, _, let isCollapsed):
+            switch direction {
+            case .left: return isCollapsed ? .focusParent(parentID.uuidString) : .toggleHeadGroup(parentID: parentID, provider: provider)
+            case .right: return isCollapsed ? .toggleHeadGroup(parentID: parentID, provider: provider) : .focusFirstChild
+            }
+        case .thread(let id, _, let parentItemID, let isCollapsible, let isCollapsed):
+            switch direction {
+            case .left:
+                if isCollapsible, !isCollapsed { return .collapseHelpersAndForks(id) }
+                return parentItemID.map(HorizontalAction.focusParent) ?? .none
+            case .right:
+                if isCollapsible, isCollapsed { return .expandHelpersAndForks(id) }
+                return isCollapsible ? .focusFirstChild : .none
+            }
+        case .helper(let id, _, let parentItemID, let isCollapsible, let isCollapsed):
+            switch direction {
+            case .left:
+                if isCollapsible, !isCollapsed { return .collapseForks(id) }
+                return parentItemID.map(HorizontalAction.focusParent) ?? .none
+            case .right:
+                if isCollapsible, isCollapsed { return .expandForks(id) }
+                return isCollapsible ? .focusFirstChild : .none
+            }
+        case .fork(let id, _, let parentItemID, let isCollapsible, let isCollapsed):
+            switch direction {
+            case .left:
+                if isCollapsible, !isCollapsed { return .collapseForks(id) }
+                return parentItemID.map(HorizontalAction.focusParent) ?? .none
+            case .right:
+                if isCollapsible, isCollapsed { return .expandForks(id) }
+                return isCollapsible ? .focusFirstChild : .none
+            }
+        case .helperStub(let parentID, _):
+            return direction == .right ? .expandHelpers(parentID) : .focusParent(parentID.uuidString)
+        case .forkStub(let sourceID, _):
+            return direction == .right ? .expandForks(sourceID) : .focusParent(sourceID.uuidString)
+        case .headCards(let parentID, _, _):
+            return direction == .left ? .focusParent(parentID.uuidString) : .none
+        }
+    }
+
+    static func activateAction(for row: SidebarFocusableRow) -> ActivateAction {
+        switch row {
+        case .thread(let id, _, _, _, _),
+             .helper(let id, _, _, _, _),
+             .fork(let id, _, _, _, _):
+            return .openThread(id)
+        case .headCards(_, let firstHeadID, _):
+            return firstHeadID.map(ActivateAction.openThread) ?? .none
+        case .project(let id, _, _, let togglesExpansion):
+            return togglesExpansion ? .toggleProject(id) : .none
+        case .userGroup(let id, _, _):
+            return .toggleUserGroup(id)
+        case .settledHeader:
+            return .toggleSettled
+        case .headGroup(let parentID, let provider, _, _):
+            return .toggleHeadGroup(parentID: parentID, provider: provider)
+        case .helperStub(let parentID, _):
+            return .expandHelpers(parentID)
+        case .forkStub(let sourceID, _):
+            return .expandForks(sourceID)
+        }
+    }
+
+    static func focusableRows(
+        from items: [SidebarItem],
+        isSettledCollapsed: Bool,
+        isGroupCollapsed: (UUID, ProviderKind) -> Bool,
+        threadLookup: (UUID) -> ChatThread?,
+        forksLookup: (UUID) -> [ChatThread]
+    ) -> [SidebarFocusableRow] {
+        var rows: [SidebarFocusableRow] = []
+        var sectionItemID: String?
+        var settledItemID: String?
+        var parentThreadItemID: String?
+        var headGroupItemID: String?
+        var currentHelperItemID: String?
+        var forkStack: [(depth: Int, itemID: String)] = []
+
+        for item in items {
+            switch item.kind {
+            case .gap, .header:
+                continue
+            case .userGroup(let group, _, _):
+                sectionItemID = item.id
+                settledItemID = nil
+                parentThreadItemID = nil
+                headGroupItemID = nil
+                currentHelperItemID = nil
+                forkStack = []
+                rows.append(.userGroup(id: group.id, itemID: item.id, isCollapsed: group.collapsed))
+            case .project(let project, _):
+                sectionItemID = item.id
+                settledItemID = nil
+                parentThreadItemID = nil
+                headGroupItemID = nil
+                currentHelperItemID = nil
+                forkStack = []
+                rows.append(.project(id: project.id, itemID: item.id, isExpanded: project.isExpanded, togglesExpansion: true))
+            case .settledHeader:
+                let parent = item.id.hasPrefix("settled-header-") ? sectionItemID : nil
+                settledItemID = item.id
+                parentThreadItemID = nil
+                headGroupItemID = nil
+                currentHelperItemID = nil
+                forkStack = []
+                rows.append(.settledHeader(parentItemID: parent, itemID: item.id, isCollapsed: isSettledCollapsed))
+            case .thread(let thread, _, _, _, _, let hasHelpers, let hasForks):
+                parentThreadItemID = item.id
+                headGroupItemID = nil
+                currentHelperItemID = nil
+                forkStack = []
+                let live = threadLookup(thread.id) ?? thread
+                let hasChildren = !live.isSettled && (hasHelpers || hasForks)
+                let collapsed = (!hasHelpers || live.foldsHelpers) && (!hasForks || live.foldsForks)
+                let enclosingParent = live.isSettled ? settledItemID : sectionItemID
+                rows.append(.thread(
+                    id: live.id,
+                    itemID: item.id,
+                    parentItemID: enclosingParent,
+                    isCollapsible: hasChildren,
+                    isCollapsed: collapsed
+                ))
+            case .headGroup(let parentID, let provider, _, _):
+                headGroupItemID = item.id
+                currentHelperItemID = nil
+                let collapsed = isGroupCollapsed(parentID, provider)
+                rows.append(.headGroup(parentID: parentID, provider: provider, itemID: item.id, isCollapsed: collapsed))
+            case .helper(let helper, _):
+                let live = threadLookup(helper.id) ?? helper
+                let parentID = (live.isHydraHead ? headGroupItemID : nil) ?? parentThreadItemID
+                let hasForks = !forksLookup(live.id).isEmpty
+                rows.append(.helper(
+                    id: live.id,
+                    itemID: item.id,
+                    parentItemID: parentID,
+                    isCollapsible: hasForks,
+                    isCollapsed: live.foldsForks
+                ))
+                currentHelperItemID = item.id
+                forkStack = []
+            case .helperStub(let parent, _, _):
+                rows.append(.helperStub(parentID: parent.id, itemID: item.id))
+            case .headCards(let parent, let heads, _):
+                rows.append(.headCards(parentID: parent.id, firstHeadID: heads.first?.id, itemID: item.id))
+            case .fork(let fork, _, let depth, _, let hasSubforks):
+                let live = threadLookup(fork.id) ?? fork
+                while let top = forkStack.last, top.depth >= depth { forkStack.removeLast() }
+                let parentID = forkStack.last?.itemID ?? (depth == 1 ? currentHelperItemID : nil) ?? parentThreadItemID
+                rows.append(.fork(
+                    id: live.id,
+                    itemID: item.id,
+                    parentItemID: parentID,
+                    isCollapsible: hasSubforks,
+                    isCollapsed: live.foldsForks
+                ))
+                forkStack.append((depth, item.id))
+            case .forkStub(let source, _, _, _, _):
+                rows.append(.forkStub(sourceID: source.id, itemID: item.id))
+            }
+        }
+        return rows
     }
 }

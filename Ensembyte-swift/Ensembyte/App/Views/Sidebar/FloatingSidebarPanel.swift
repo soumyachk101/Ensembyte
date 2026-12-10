@@ -9,6 +9,7 @@ import SwiftUI
 struct FloatingSidebarPanel: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The chat area it floats in.
     let area: CGSize
     let canClose: Bool
@@ -101,7 +102,7 @@ struct FloatingSidebarPanel: View {
             }
             .offset(x: origin.x, y: origin.y)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .animation(dragOrigin == nil ? Chrome.panelSlide : nil, value: origin)
+            .animation(dragOrigin == nil && !reduceMotion ? Chrome.panelSlide : nil, value: origin)
     }
 
     private func onDrag(rest: CGPoint, size: CGSize) -> (CGSize) -> Void {
