@@ -16,13 +16,13 @@ struct SidebarView: View {
     @State private var newGroupForThreadID: UUID?
     @State private var renamingGroup: SidebarGroup?
     @State private var groupNameText = ""
-    @State private var renaming: ChatThread?
+    @State private var renaming: RenamingThreadPopover?
     @State private var renameText = ""
-    /// The thread whose delete popover is open, by id: the popover's binding compares two
-    /// UUIDs and never reaches into a thread snapshot that may since have changed hands.
-    @State private var pendingDeletionID: UUID?
-    /// The thread whose archive question is open, by id, the same way.
-    @State private var pendingArchiveID: UUID?
+    /// The thread row whose delete popover is open, keyed by both thread id and item id so
+    /// mirrored running rows never present duplicate popovers.
+    @State private var pendingDeletion: PendingThreadPopover?
+    /// The thread row whose archive question is open, keyed by item id the same way.
+    @State private var pendingArchive: PendingThreadPopover?
     /// A delete the popover confirmed, carried out once the popover has closed (see
     /// `confirmDeletion` and `deletePopover`).
     @State private var confirmedDeletion: ConfirmedDeletion?
@@ -269,20 +269,32 @@ struct SidebarView: View {
         .background { if !inPopover { WindowDragArea() } }
         // Read only in the popover: the list itself has no reason to re-render on selection.
         .onChange(of: inPopover ? model.selectedThreadID : nil) { if inPopover { dismiss?() } }
-        .onChange(of: menuRequests.rename) { _, thread in
-            guard let thread else { return }
+        .onChange(of: menuRequests.rename) { _, request in
+            guard let request else { return }
             menuRequests.rename = nil
-            renameText = thread.title
-            renaming = thread
+            let itemID = SidebarRunningProminence.resolvePopoverItemID(
+                threadID: request.thread.id,
+                explicitItemID: request.itemID,
+                focusedItemID: focusedItemID,
+                visibleItemIDs: currentVisibleItemIDs()
+            )
+            renameText = request.thread.title
+            renaming = RenamingThreadPopover(thread: request.thread, itemID: itemID)
         }
-        .onChange(of: menuRequests.delete) { _, thread in
-            guard let thread else { return }
+        .onChange(of: menuRequests.delete) { _, request in
+            guard let request else { return }
             menuRequests.delete = nil
             if model.settings.confirmBeforeDeleting {
-                pendingDeletionID = thread.id
+                let itemID = SidebarRunningProminence.resolvePopoverItemID(
+                    threadID: request.thread.id,
+                    explicitItemID: request.itemID,
+                    focusedItemID: focusedItemID,
+                    visibleItemIDs: currentVisibleItemIDs()
+                )
+                pendingDeletion = PendingThreadPopover(threadID: request.thread.id, itemID: itemID)
             } else {
                 withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
-                    model.delete(thread.id)
+                    model.delete(request.thread.id)
                 }
             }
         }
@@ -299,11 +311,17 @@ struct SidebarView: View {
             groupNameText = group.name
             renamingGroup = group
         }
-        // The shortcut's question lands on the thread's own row.
+        // The shortcut's question lands on the thread's resolved visible row.
         .onChange(of: model.archiveRequest) { _, request in
             guard let request, model.thread(request.threadID) != nil else { return }
             model.archiveRequest = nil
-            pendingArchiveID = request.threadID
+            let itemID = SidebarRunningProminence.resolvePopoverItemID(
+                threadID: request.threadID,
+                explicitItemID: nil,
+                focusedItemID: focusedItemID,
+                visibleItemIDs: currentVisibleItemIDs()
+            )
+            pendingArchive = PendingThreadPopover(threadID: request.threadID, itemID: itemID)
         }
         .onAppear {
             if inPopover {
@@ -344,17 +362,26 @@ struct SidebarView: View {
     /// popover hangs on, and in the Threads popover the whole list with it (the delete
     /// selects a neighbour, which dismisses the list); the popover's dismissal then read
     /// this binding on a view already torn down and crashed in the getter.
-    private func deletePopover<Row: View>(for thread: ChatThread, on row: Row) -> some View {
-        let threadID = thread.id
+    private func currentVisibleItemIDs() -> [String] {
+        let placements = threadPlacements
+        let helpers = helpersByParent(placements: placements)
+        if query.isEmpty {
+            return listItems(placements: placements, helpers: helpers).map(\.id)
+        }
+        return searchResults(helpers: helpers).flatMap(\.threads).map(\.sidebarItemID)
+    }
+
+    private func deletePopover<Row: View>(for thread: ChatThread, itemID: String, on row: Row) -> some View {
+        let target = PendingThreadPopover(threadID: thread.id, itemID: itemID)
         return row.popover(
             isPresented: Binding(
-                get: { pendingDeletionID == threadID },
-                set: { if !$0, pendingDeletionID == threadID { pendingDeletionID = nil } }
+                get: { pendingDeletion == target },
+                set: { if !$0, pendingDeletion == target { pendingDeletion = nil } }
             ),
             arrowEdge: .trailing
         ) {
-            DeleteThreadPopover(thread: model.thread(threadID) ?? thread) { removeWorktree in
-                confirmDeletion(of: threadID, removeWorktree: removeWorktree)
+            DeleteThreadPopover(thread: model.thread(target.threadID) ?? thread) { removeWorktree in
+                confirmDeletion(of: target.threadID, removeWorktree: removeWorktree)
             }
             .onAppear { isDeletePopoverShown = true }
             .onDisappear {
@@ -366,12 +393,12 @@ struct SidebarView: View {
 
     /// The rename field, asked in a popover on the row itself like the delete question.
     /// Clicking away keeps the thread's title.
-    private func renamePopover<Row: View>(for thread: ChatThread, on row: Row) -> some View {
+    private func renamePopover<Row: View>(for thread: ChatThread, itemID: String, on row: Row) -> some View {
         let threadID = thread.id
         return row.popover(
             isPresented: Binding(
-                get: { renaming?.id == threadID },
-                set: { if !$0 { renaming = nil } }
+                get: { renaming?.thread.id == threadID && renaming?.itemID == itemID },
+                set: { if !$0, renaming?.itemID == itemID { renaming = nil } }
             ),
             arrowEdge: .bottom
         ) {
@@ -386,31 +413,31 @@ struct SidebarView: View {
     /// instead confirms nothing.
     private func confirmDeletion(of id: UUID, removeWorktree: Bool) {
         confirmedDeletion = ConfirmedDeletion(threadID: id, removeWorktree: removeWorktree)
-        pendingDeletionID = nil
-        pendingArchiveID = nil
+        pendingDeletion = nil
+        pendingArchive = nil
         if !isDeletePopoverShown { carryOutConfirmedDeletion() }
     }
 
     /// The shortcut's question on a row: archive, which Return answers, or delete. The
     /// delete goes the delete popover's way (see `confirmDeletion`), so the row the
     /// question hangs on is gone only once the popover is.
-    private func archivePopover<Row: View>(for thread: ChatThread, on row: Row) -> some View {
-        let threadID = thread.id
+    private func archivePopover<Row: View>(for thread: ChatThread, itemID: String, on row: Row) -> some View {
+        let target = PendingThreadPopover(threadID: thread.id, itemID: itemID)
         return row.popover(
             isPresented: Binding(
-                get: { pendingArchiveID == threadID },
-                set: { if !$0, pendingArchiveID == threadID { pendingArchiveID = nil } }
+                get: { pendingArchive == target },
+                set: { if !$0, pendingArchive == target { pendingArchive = nil } }
             ),
             arrowEdge: .trailing
         ) {
             ArchiveThreadPopover(
-                thread: model.thread(threadID) ?? thread,
+                thread: model.thread(target.threadID) ?? thread,
                 onArchive: {
-                    pendingArchiveID = nil
-                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.archive(threadID) }
+                    pendingArchive = nil
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.archive(target.threadID) }
                 },
-                onDelete: { confirmDeletion(of: threadID, removeWorktree: false) },
-                onDismiss: { pendingArchiveID = nil }
+                onDelete: { confirmDeletion(of: target.threadID, removeWorktree: false) },
+                onDismiss: { pendingArchive = nil }
             )
             .onAppear { isDeletePopoverShown = true }
             .onDisappear {
@@ -443,6 +470,16 @@ struct SidebarView: View {
         let removeWorktree: Bool
     }
 
+    private struct PendingThreadPopover: Equatable {
+        let threadID: UUID
+        let itemID: String
+    }
+
+    private struct RenamingThreadPopover: Equatable {
+        let thread: ChatThread
+        let itemID: String
+    }
+
     /// How a row enters and leaves the list. A settled thread's row, headers and
     /// gaps ride the list's own motion: under Reduce Motion every row uses opacity-only.
     private func rowTransition(_ item: SidebarItem) -> AnyTransition {
@@ -465,7 +502,7 @@ struct SidebarView: View {
         case .runningHeader(let count, let isCollapsed, let isFirst):
             RunningHeader(count: count, isCollapsed: isCollapsed, isFirst: isFirst)
         case .runningThread(let thread, let projectName, let projectIcon, let isNested, let runningChildCount):
-            archivePopover(for: thread, on: renamePopover(for: thread, on: deletePopover(for: thread, on: RunningThreadRow(
+            archivePopover(for: thread, itemID: item.id, on: renamePopover(for: thread, itemID: item.id, on: deletePopover(for: thread, itemID: item.id, on: RunningThreadRow(
                 snapshot: thread,
                 projectName: projectName,
                 projectIcon: projectIcon,
@@ -475,11 +512,11 @@ struct SidebarView: View {
                 onRename: {
                     let live = model.thread(thread.id) ?? thread
                     renameText = live.title
-                    renaming = live
+                    renaming = RenamingThreadPopover(thread: live, itemID: item.id)
                 },
                 onDelete: {
                     if model.settings.confirmBeforeDeleting {
-                        pendingDeletionID = thread.id
+                        pendingDeletion = PendingThreadPopover(threadID: thread.id, itemID: item.id)
                     } else {
                         withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
                             model.delete(thread.id)
@@ -553,7 +590,7 @@ struct SidebarView: View {
                 }
         case .helper(let thread, let isLast):
             let groupID = thread.parentThreadID.flatMap { trackedUserGroupID(forID: $0) }
-            archivePopover(for: thread, on: deletePopover(for: thread, on: SidebarHelperRow(
+            archivePopover(for: thread, itemID: item.id, on: renamePopover(for: thread, itemID: item.id, on: deletePopover(for: thread, itemID: item.id, on: SidebarHelperRow(
                 snapshot: thread,
                 isLast: isLast,
                 menuRequests: menuRequests,
@@ -562,18 +599,18 @@ struct SidebarView: View {
                     // The live record: the item's snapshot does not follow a title change.
                     let live = model.thread(thread.id) ?? thread
                     renameText = live.title
-                    renaming = live
+                    renaming = RenamingThreadPopover(thread: live, itemID: item.id)
                 },
                 onDelete: {
                     if model.settings.confirmBeforeDeleting {
-                        pendingDeletionID = thread.id
+                        pendingDeletion = PendingThreadPopover(threadID: thread.id, itemID: item.id)
                     } else {
                         withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
                             model.delete(thread.id)
                         }
                     }
                 }
-            ).equatable()))
+            ).equatable())))
             .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(Self.listSpace)) }) { frame in
                 rowHeights.note(item.id, frame.height)
                 groupFrames.noteMember(groupID: groupID, itemID: item.id, frame: frame)
@@ -600,7 +637,7 @@ struct SidebarView: View {
                 .modifier(RidesWithDraggedParent(parentID: parent.id, drag: drag))
         case .fork(let thread, let rootParentID, let depth, let isLast, let hasSubforks):
             let groupID = trackedUserGroupID(for: thread)
-            archivePopover(for: thread, on: renamePopover(for: thread, on: deletePopover(for: thread, on: SidebarForkRow(
+            archivePopover(for: thread, itemID: item.id, on: renamePopover(for: thread, itemID: item.id, on: deletePopover(for: thread, itemID: item.id, on: SidebarForkRow(
                 snapshot: thread,
                 depth: depth,
                 isLast: isLast,
@@ -612,11 +649,11 @@ struct SidebarView: View {
                 onRename: {
                     let live = model.thread(thread.id) ?? thread
                     renameText = live.title
-                    renaming = live
+                    renaming = RenamingThreadPopover(thread: live, itemID: item.id)
                 },
                 onDelete: {
                     if model.settings.confirmBeforeDeleting {
-                        pendingDeletionID = thread.id
+                        pendingDeletion = PendingThreadPopover(threadID: thread.id, itemID: item.id)
                     } else {
                         withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
                             model.delete(thread.id)
@@ -1499,11 +1536,12 @@ struct SidebarView: View {
         }
     }
 
-    private func threadRow(_ thread: ChatThread, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]? = nil, movesInActivity: Bool = false, hasHelpers: Bool, hasForks: Bool = false, isDragged: Bool = false) -> some View {
+    private func threadRow(_ thread: ChatThread, itemID: String? = nil, projectName: String?, projectIcon: ProjectIcon?, peers: [UUID]? = nil, movesInActivity: Bool = false, hasHelpers: Bool, hasForks: Bool = false, isDragged: Bool = false) -> some View {
+        let resolvedItemID = itemID ?? thread.sidebarItemID
         // A thread with helpers or forks under it gets the fold button; a settled one shows none.
         // `.equatable()` skips the parent's re-evaluation for rows whose value inputs did
         // not change; the row still observes the model's per-thread cells inside its body.
-        return archivePopover(for: thread, on: renamePopover(for: thread, on: deletePopover(for: thread, on: SidebarThreadRow(
+        return archivePopover(for: thread, itemID: resolvedItemID, on: renamePopover(for: thread, itemID: resolvedItemID, on: deletePopover(for: thread, itemID: resolvedItemID, on: SidebarThreadRow(
             snapshot: thread,
             projectName: projectName,
             projectIcon: projectIcon,
@@ -1520,11 +1558,11 @@ struct SidebarView: View {
                 // The live record: the item's snapshot does not follow a title change.
                 let live = model.thread(thread.id) ?? thread
                 renameText = live.title
-                renaming = live
+                renaming = RenamingThreadPopover(thread: live, itemID: resolvedItemID)
             },
             onDelete: {
                 if model.settings.confirmBeforeDeleting {
-                    pendingDeletionID = thread.id
+                    pendingDeletion = PendingThreadPopover(threadID: thread.id, itemID: resolvedItemID)
                 } else {
                     withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
                         model.delete(thread.id)
@@ -1537,7 +1575,7 @@ struct SidebarView: View {
     // MARK: Keyboard navigation
 
     private var hasActiveModalPopover: Bool {
-        isCreatingGroup || isAddingProject || renaming != nil || renamingGroup != nil || pendingDeletionID != nil || pendingArchiveID != nil
+        isCreatingGroup || isAddingProject || renaming != nil || renamingGroup != nil || pendingDeletion != nil || pendingArchive != nil
     }
 
     private func searchFocusableRows(helpers: [UUID: [ChatThread]]) -> [SidebarFocusableRow] {
@@ -2490,7 +2528,8 @@ private struct SidebarHelperRow: View, Equatable {
                     model: modelSnapshot,
                     thread: threadSnapshot,
                     settleFirst: settleFirstSnapshot,
-                    requests: requestsSnapshot
+                    requests: requestsSnapshot,
+                    itemID: threadSnapshot.sidebarItemID
                 ))
             }
             .accessibilityElement(children: .ignore)
@@ -2770,8 +2809,8 @@ private struct HeadCardsRow: View {
                                     Button("Fork") {
                                         withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { _ = model.fork(head.id) }
                                     }
-                                    Button("Rename") { menuRequests.rename = head }
-                                    Button("Delete") { menuRequests.delete = head }
+                                    Button("Rename") { menuRequests.rename = SidebarMenuRequests.ThreadTarget(thread: head) }
+                                    Button("Delete") { menuRequests.delete = SidebarMenuRequests.ThreadTarget(thread: head) }
                                 }
                             }
                         }
@@ -3008,7 +3047,8 @@ private struct SidebarForkRow: View, Equatable {
                     model: modelSnapshot,
                     thread: threadSnapshot,
                     settleFirst: settleFirstSnapshot,
-                    requests: requestsSnapshot
+                    requests: requestsSnapshot,
+                    itemID: threadSnapshot.sidebarItemID
                 ))
             }
             .accessibilityElement(children: .ignore)
@@ -3323,7 +3363,8 @@ private struct SidebarThreadRow: View, Equatable {
                 model: modelSnapshot,
                 thread: threadSnapshot,
                 settleFirst: settleFirstSnapshot,
-                requests: requestsSnapshot
+                requests: requestsSnapshot,
+                itemID: threadSnapshot.sidebarItemID
             ))
         }
         // A settle or reopen asked for from the menu, the shortcut or the palette lands here,
@@ -3728,8 +3769,18 @@ private struct ThreadBadge: View {
 /// cycle back to the menu. Owned by the list's @State, touched on the main thread only.
 @Observable
 final class SidebarMenuRequests {
-    var rename: ChatThread?
-    var delete: ChatThread?
+    struct ThreadTarget: Equatable {
+        let thread: ChatThread
+        let itemID: String?
+
+        init(thread: ChatThread, itemID: String? = nil) {
+            self.thread = thread
+            self.itemID = itemID
+        }
+    }
+
+    var rename: ThreadTarget?
+    var delete: ThreadTarget?
     var newGroupForThreadID: UUID?
     var renameGroup: SidebarGroup?
 }
@@ -3845,12 +3896,13 @@ enum ThreadActions {
         model: AppModel,
         thread: ChatThread,
         settleFirst: Bool,
-        requests: SidebarMenuRequests
+        requests: SidebarMenuRequests,
+        itemID: String? = nil
     ) -> [RowAction] {
         let threadID = thread.id
-        var items = [RowAction(title: "Rename", symbol: "pencil") { [weak model, requests, thread] in
+        var items = [RowAction(title: "Rename", symbol: "pencil") { [weak model, requests, thread, itemID] in
             guard model != nil else { return }
-            requests.rename = thread
+            requests.rename = SidebarMenuRequests.ThreadTarget(thread: thread, itemID: itemID)
         }]
         // A helper keeps its place under its parent, and a settled thread its place at the
         // bottom; pinning would pull either out of it.
@@ -3909,9 +3961,9 @@ enum ThreadActions {
             }
             items += settleFirst ? [settle, archive] : [archive, settle]
         }
-        items.append(RowAction(title: "Delete…", symbol: "trash", isDestructive: true) { [weak model, requests, thread] in
+        items.append(RowAction(title: "Delete…", symbol: "trash", isDestructive: true) { [weak model, requests, thread, itemID] in
             guard model != nil else { return }
-            requests.delete = thread
+            requests.delete = SidebarMenuRequests.ThreadTarget(thread: thread, itemID: itemID)
         })
         return items
     }
@@ -4322,7 +4374,8 @@ private struct RunningThreadRow: View {
                 model: model,
                 thread: thread,
                 settleFirst: settleFirstSnapshot,
-                requests: menuRequests
+                requests: menuRequests,
+                itemID: SidebarRunningProminence.itemID(for: thread.id)
             ))
         }
         .task(id: thread.id) {
@@ -4333,9 +4386,7 @@ private struct RunningThreadRow: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(thread.hydra != nil
-            ? SidebarAccessibility.helperLabel(thread: thread)
-            : SidebarAccessibility.threadLabel(thread: thread, projectName: projectName)))
+        .accessibilityLabel(Text(SidebarAccessibility.runningRowLabel(thread: thread, projectName: projectName)))
         .accessibilityValue(Text(SidebarAccessibility.runningRowValue(workingWord: workingWord, runningChildCount: runningChildCount)))
         .accessibilityAddTraits(SidebarAccessibility.rowTraits(isSelected: isSelected))
         .accessibilityAction { model.selectedThreadID = thread.id }
@@ -4875,6 +4926,10 @@ enum SidebarAccessibility {
 
     static func runningLabel(count: Int) -> String {
         "Running, \(count) \(count == 1 ? "thread" : "threads")"
+    }
+
+    static func runningRowLabel(thread: ChatThread, projectName: String?) -> String {
+        thread.isHelper ? helperLabel(thread: thread) : threadLabel(thread: thread, projectName: projectName)
     }
 
     static func runningRowValue(workingWord: String, runningChildCount: Int) -> String {
@@ -5480,5 +5535,30 @@ enum SidebarRunningProminence {
 
     static func runningSet(from entries: [Entry]) -> Set<UUID> {
         Set(entries.map(\.thread.id))
+    }
+
+    static func resolvePopoverItemID(
+        threadID: UUID,
+        explicitItemID: String?,
+        focusedItemID: String?,
+        visibleItemIDs: [String]
+    ) -> String {
+        let canonicalItemID = threadID.uuidString
+        if let explicitItemID {
+            return explicitItemID
+        }
+        let mirroredItemID = itemID(for: threadID)
+        if let focusedItemID,
+           (focusedItemID == mirroredItemID || focusedItemID == canonicalItemID),
+           visibleItemIDs.contains(focusedItemID) {
+            return focusedItemID
+        }
+        if visibleItemIDs.contains(canonicalItemID) {
+            return canonicalItemID
+        }
+        if visibleItemIDs.contains(mirroredItemID) {
+            return mirroredItemID
+        }
+        return canonicalItemID
     }
 }

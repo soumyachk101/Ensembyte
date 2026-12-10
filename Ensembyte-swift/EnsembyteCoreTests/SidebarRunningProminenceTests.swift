@@ -253,4 +253,78 @@ final class SidebarRunningProminenceTests: XCTestCase {
         XCTAssertEqual(entries.count, 15)
         XCTAssertEqual(SidebarRunningProminence.runningSet(from: entries).count, 15)
     }
+
+    func testMirroredPopoverResolutionScopesSingleRowAndPlainHelperGetsHelperAccessibilityLabel() {
+        let projectID = UUID()
+        let parent = ChatThread(projectID: projectID, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+
+        var plainHelper = ChatThread(projectID: projectID, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        plainHelper.title = "Inspect build"
+        plainHelper.parentThreadID = parent.id
+
+        var hydraHelper = ChatThread(projectID: projectID, provider: .claude, model: nil, effort: nil, runtimeMode: .supervised)
+        hydraHelper.title = "Write tests"
+        hydraHelper.parentThreadID = parent.id
+        hydraHelper.hydra = HydraHeadInfo(index: 0, task: "Write tests", kind: .ensembyte, origin: .delegated)
+
+        var standalone = ChatThread(projectID: projectID, provider: .codex, model: nil, effort: nil, runtimeMode: .supervised)
+        standalone.title = "Main thread"
+
+        XCTAssertEqual(
+            SidebarAccessibility.runningRowLabel(thread: plainHelper, projectName: "App"),
+            "Inspect build, helper"
+        )
+        XCTAssertEqual(
+            SidebarAccessibility.runningRowLabel(thread: hydraHelper, projectName: "App"),
+            SidebarAccessibility.helperLabel(thread: hydraHelper)
+        )
+        XCTAssertEqual(
+            SidebarAccessibility.runningRowLabel(thread: standalone, projectName: "App"),
+            "Main thread, App, Codex"
+        )
+
+        let id = standalone.id
+        let runningID = SidebarRunningProminence.itemID(for: id)
+        let canonicalID = id.uuidString
+
+        // Explicit source row always wins so only that single popover host opens
+        XCTAssertEqual(
+            SidebarRunningProminence.resolvePopoverItemID(
+                threadID: id,
+                explicitItemID: runningID,
+                focusedItemID: canonicalID,
+                visibleItemIDs: [runningID, canonicalID]
+            ),
+            runningID
+        )
+        XCTAssertEqual(
+            SidebarRunningProminence.resolvePopoverItemID(
+                threadID: id,
+                explicitItemID: canonicalID,
+                focusedItemID: runningID,
+                visibleItemIDs: [runningID, canonicalID]
+            ),
+            canonicalID
+        )
+
+        // Unscoped requests prefer focused visible item, then visible canonical row, then visible running mirror
+        XCTAssertEqual(
+            SidebarRunningProminence.resolvePopoverItemID(
+                threadID: id,
+                explicitItemID: nil,
+                focusedItemID: runningID,
+                visibleItemIDs: [runningID, canonicalID]
+            ),
+            runningID
+        )
+        XCTAssertEqual(
+            SidebarRunningProminence.resolvePopoverItemID(
+                threadID: id,
+                explicitItemID: nil,
+                focusedItemID: nil,
+                visibleItemIDs: [runningID]
+            ),
+            runningID
+        )
+    }
 }
