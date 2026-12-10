@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The umbrella version tracks cross-project work. Each subproject (Ensembyte-swift,
 Ensembyte-rust) keeps its own changelog for platform-specific changes.
 
+## [1.1.29] - 2026-12-10
+
+Ensembyte 1.1.29 delivers the six-part sidebar overhaul—nested thread/head forking, user-defined collapsible groups with drag-and-drop, Reduce Motion-aware animations, full VoiceOver and keyboard navigation, a prominent live **Running** section, and opt-in transient auto-pinning—alongside the Liquid Glass Hydra orphan checkpoint recovery banner and popover (`PRs #159, #160, #163, #164, #165, #166, #167`).
+
+### macOS Updates (`Ensembyte-swift/`)
+- **Nested Thread & Hydra Head Forking (`Library.swift`, `ThreadRuntime.swift`, `AppModel.swift`, `SidebarView.swift`)**: Adds `ChatThread.forkedFromThreadID` with lenient decoding, `AppModel.fork(_:)` context copying, foldable connector nesting, top-level promotion on source deletion, and context menu entry points (`PR #159`).
+- **User-Defined Sidebar Groups (`Library.swift`, `LibraryStore.swift`, `Popovers.swift`, `AppModel.swift`, `SidebarView.swift`)**: Adds persistent `SidebarGroup` and `ChatThread.groupID`, group CRUD/reordering, submenu move actions, list-wide drag-to-group/ungrouping, and preserved built-in provider grouping (`PR #160`).
+- **Sidebar Animations, Accessibility & Running Prominence (`SidebarView.swift`, `AppCommands.swift`, `Shortcuts.swift`, `AppModel.swift`)**: Coordinates project motion primitives and Reduce Motion transitions (`PR #163`), adds complete VoiceOver labels/traits/actions and arrow/Return/`Opt+Cmd+N` keyboard navigation (`PR #165`), and surfaces running heads in a live top **Running** section with `.task(id:)` working-word ticker cleanup and item-scoped popovers (`PR #166`).
+- **Opt-In Auto-Pinning & Liquid Glass Hydra Recovery UI (`AppSettings.swift`, `HydraSettingsPage.swift`, `HydraRecoveryBanner.swift`, `HydraGoalRecoveryView.swift`, `RootView.swift`)**: Adds **Off / Running / Running or recent** transient auto-pinning without mutating manual pins (`PR #167`) and upgrades orphaned Hydra checkpoint recovery into an inset `.floatingGlass` bar, collapsible capsule badge, and premeasured review popover (`PR #164`).
+
 ## [1.1.28] - 2026-12-09
 
 Ensembyte 1.1.28 streamlines Settings → General sound preferences into clean automatic **Event sound effects** and **Sound when settling** toggles, refines Hydra auto-publication and remote-bound direct existing-PR merge rules with forge-default merge methods, and verifies both subsystems under Step 4 adversarial hardening and Step 5 2,500-task concurrency load suites (`SoundCue`, `AppSettings`, `SettingsView`, `Hydra`, `MergeRequestLink`, `ThreadRuntime`).
