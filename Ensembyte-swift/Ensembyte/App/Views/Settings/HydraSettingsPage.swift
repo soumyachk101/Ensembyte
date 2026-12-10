@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Reads and binds Hydra preferences through AppModel and AppSettings.
- * [OUTPUT]: Provides dependency graph capacity and project verification controls.
+ * [OUTPUT]: Provides Hydra head, sidebar auto-pin mode and recent window, dependency graph capacity, and project verification controls.
  * [POS]: Presents Hydra preferences in the app settings with shared Chrome components.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -10,6 +10,7 @@ import SwiftUI
 /// to them, what happens when the team is done, and which model leads which, per provider.
 struct HydraSettingsPage: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         @Bindable var settings = model.settings
@@ -99,6 +100,42 @@ struct HydraSettingsPage: View {
                     toggleRow("Clear finished heads", detail: "A finished head moves from the panel to the sidebar.", isOn: $settings.hydraAutoClearFinished)
                     ChromeRowDivider()
                     toggleRow("Auto-hide heads in the sidebar", detail: "A chat's heads show in the sidebar while one of them runs; the whole card leaves once every head of that chat has finished, and comes back on its own when one starts again.", isOn: $settings.hydraAutoHidesIdleHeads)
+                    ChromeRowDivider()
+                    ChromeRow(
+                        title: "Auto-pin active threads in the sidebar",
+                        detail: settings.sidebarAutoPinMode.detail
+                    ) {
+                        ChromeSegmentedPicker(
+                            options: SidebarAutoPinMode.allCases.map { ($0, $0.title) },
+                            selection: Binding(
+                                get: { settings.sidebarAutoPinMode },
+                                set: { next in
+                                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
+                                        settings.sidebarAutoPinMode = next
+                                    }
+                                }
+                            )
+                        )
+                    }
+                    if settings.sidebarAutoPinMode == .runningOrRecent {
+                        ChromeRowDivider()
+                        ChromeRow(
+                            title: "Recent activity window",
+                            detail: "Keep recently updated chats auto-pinned for \(settings.sidebarAutoPinWindowMinutes) minutes after their last update."
+                        ) {
+                            Stepper(
+                                value: $settings.sidebarAutoPinWindowMinutes,
+                                in: AppSettings.sidebarAutoPinWindowRange
+                            ) {
+                                Text("\(settings.sidebarAutoPinWindowMinutes) min")
+                                    .monospacedDigit()
+                            }
+                            .controlSize(.small)
+                            .fixedSize()
+                            .accessibilityLabel(Text("Recent activity window"))
+                            .accessibilityValue(Text("\(settings.sidebarAutoPinWindowMinutes) minutes"))
+                        }
+                    }
                     ChromeRowDivider()
                     ChromeRow(title: "Head panel", detail: "The head's progress bar, or each of its steps as it goes.") {
                         ChromeVisualPicker(options: [(false, "Progress"), (true, "Every step")], selection: $settings.hydraShowsHeadDetails) { showsSteps in
