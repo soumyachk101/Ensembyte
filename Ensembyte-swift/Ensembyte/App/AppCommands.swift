@@ -82,7 +82,9 @@ struct AppCommands: Commands {
             }
             .keyboardShortcut(shortcuts.keyboardShortcut(for: .openHydraMissionControl))
             Button("Toggle activity view") {
-                withAnimation(Chrome.panelSlide) { model.settings.sidebarActivityView.toggle() }
+                withAnimation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : Chrome.panelSlide) {
+                    model.settings.sidebarActivityView.toggle()
+                }
             }
             .keyboardShortcut(shortcuts.keyboardShortcut(for: .toggleActivityView))
             Divider()

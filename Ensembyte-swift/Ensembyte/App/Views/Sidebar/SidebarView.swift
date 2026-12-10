@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Shown from the chat's Threads button while the sidebar is hidden: the same list in a
     /// popover, without the window buttons' clearance or the window-dragging background, and
     /// picking a thread closes it.
@@ -122,12 +123,18 @@ struct SidebarView: View {
                         }
                     }
                     .allowsHitTesting(!isListScrolling)
-                    // Adding or deleting a thread opens and closes its space with the same motion as every other row.
-                    .animation(Chrome.panelSlide, value: model.threads.count)
-                    .animation(Chrome.panelSlide, value: model.projects.map(\.isExpanded))
-                    .animation(Chrome.panelSlide, value: model.sidebarGroups)
-                    .animation(Chrome.panelSlide, value: model.settings.settledCollapsed)
-                    .animation(Chrome.panelSlide, value: model.settings.collapsedSidebarGroups)
+                    .animation(
+                        SidebarMotion.slide(reduceMotion: reduceMotion, isDragging: drag.id != nil),
+                        value: SidebarAnimationTrigger(
+                            threads: model.threads,
+                            projectExpanded: model.projects.map(\.isExpanded),
+                            groups: model.sidebarGroups,
+                            settledCollapsed: model.settings.settledCollapsed,
+                            collapsedHeadGroups: model.settings.collapsedSidebarGroups,
+                            sidebarActivityView: model.settings.sidebarActivityView,
+                            hydraAutoHidesIdleHeads: model.settings.hydraAutoHidesIdleHeads
+                        )
+                    )
                     .padding(.horizontal, Chrome.listInset)
                     .padding(.top, 12)
                     .padding(.bottom, 8)
@@ -165,7 +172,7 @@ struct SidebarView: View {
                     guard let reveal else { return }
                     model.sidebarRevealThreadID = nil
                     guard let thread = model.thread(reveal) else { return }
-                    withAnimation(Chrome.panelSlide) {
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
                         proxy.scrollTo(SidebarItem.id(for: thread), anchor: .center)
                     }
                 }
@@ -202,7 +209,9 @@ struct SidebarView: View {
                         actionTitle: "Create",
                         initialText: groupNameText,
                         onSubmit: { name in
-                            _ = model.createSidebarGroup(named: name, assigningThread: newGroupForThreadID)
+                            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                                _ = model.createSidebarGroup(named: name, assigningThread: newGroupForThreadID)
+                            }
                             newGroupForThreadID = nil
                             isCreatingGroup = false
                         },
@@ -242,7 +251,9 @@ struct SidebarView: View {
             if model.settings.confirmBeforeDeleting {
                 pendingDeletionID = thread.id
             } else {
-                model.delete(thread.id)
+                withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                    model.delete(thread.id)
+                }
             }
         }
         .onChange(of: menuRequests.newGroupForThreadID) { _, threadID in
@@ -339,7 +350,7 @@ struct SidebarView: View {
                 thread: model.thread(threadID) ?? thread,
                 onArchive: {
                     pendingArchiveID = nil
-                    withAnimation(Chrome.panelSlide) { model.archive(threadID) }
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.archive(threadID) }
                 },
                 onDelete: { confirmDeletion(of: threadID, removeWorktree: false) },
                 onDismiss: { pendingArchiveID = nil }
@@ -362,8 +373,11 @@ struct SidebarView: View {
         guard let confirmed = confirmedDeletion else { return }
         confirmedDeletion = nil
         let model = model
+        let slide = SidebarMotion.slide(reduceMotion: reduceMotion)
         Task { @MainActor in
-            model.delete(confirmed.threadID, removeWorktree: confirmed.removeWorktree)
+            withAnimation(slide) {
+                model.delete(confirmed.threadID, removeWorktree: confirmed.removeWorktree)
+            }
         }
     }
 
@@ -372,19 +386,18 @@ struct SidebarView: View {
         let removeWorktree: Bool
     }
 
-    /// How a row enters and leaves the list. A settled thread's row, the Settled header and
-    /// the gaps ride the list's own motion: they change in the same pass the space opens and
-    /// the count updates, so none of them waits out the handover delay that covers a reopen's
-    /// ghost. Every other row keeps that delay.
+    /// How a row enters and leaves the list. A settled thread's row, headers and
+    /// gaps ride the list's own motion: under Reduce Motion every row uses opacity-only.
     private func rowTransition(_ item: SidebarItem) -> AnyTransition {
-        switch item.kind {
+        let settledOrStructural: Bool = switch item.kind {
         case .thread(let thread, _, _, _, _, _):
-            return thread.isSettled ? .opacity : .sidebarRow
+            thread.isSettled
         case .settledHeader(_, _), .userGroup(_, _, _), .gap(_):
-            return .opacity
+            true
         default:
-            return .sidebarRow
+            false
         }
+        return SidebarMotion.transition(settledOrStructural: settledOrStructural, reduceMotion: reduceMotion)
     }
 
     @ViewBuilder
@@ -418,8 +431,10 @@ struct SidebarView: View {
                     placeholder: "Group name",
                     actionTitle: "Rename",
                     initialText: groupNameText,
-                    onSubmit: {
-                        model.renameSidebarGroup(group.id, to: $0)
+                    onSubmit: { name in
+                        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                            model.renameSidebarGroup(group.id, to: name)
+                        }
                         renamingGroup = nil
                     },
                     onCancel: { renamingGroup = nil }
@@ -471,7 +486,9 @@ struct SidebarView: View {
                     if model.settings.confirmBeforeDeleting {
                         pendingDeletionID = thread.id
                     } else {
-                        model.delete(thread.id)
+                        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                            model.delete(thread.id)
+                        }
                     }
                 }
             ).equatable()))
@@ -519,7 +536,9 @@ struct SidebarView: View {
                     if model.settings.confirmBeforeDeleting {
                         pendingDeletionID = thread.id
                     } else {
-                        model.delete(thread.id)
+                        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                            model.delete(thread.id)
+                        }
                     }
                 }
             ).equatable())))
@@ -746,16 +765,16 @@ struct SidebarView: View {
 
     private func fold(_ parentID: UUID?) {
         guard let parentID else { return }
-        withAnimation(Chrome.panelSlide) { model.toggleHelpersFold(parentID) }
+        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.toggleHelpersFold(parentID) }
     }
 
     private func foldForks(_ sourceID: UUID?) {
         guard let sourceID else { return }
-        withAnimation(Chrome.panelSlide) { model.toggleForksFold(sourceID) }
+        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.toggleForksFold(sourceID) }
     }
 
     private func foldChildren(of threadID: UUID, hasHelpers: Bool, hasForks: Bool) {
-        withAnimation(Chrome.panelSlide) {
+        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
             if hasHelpers && hasForks {
                 let live = model.thread(threadID)
                 let shouldFold = !(live?.foldsHelpers ?? false) || !(live?.foldsForks ?? false)
@@ -1153,9 +1172,6 @@ struct SidebarView: View {
 
     // MARK: Reorder
 
-    /// Neighbours sliding out of the grabbed row's way.
-    private static let slide = Animation.spring(response: 0.28, dampingFraction: 0.82)
-
     /// The pointer has moved `translation` since the grab. The grabbed row follows it
     /// exactly and `RowDrag` swaps it past every neighbour whose centre it has crossed.
     private func dragChanged(_ id: UUID, translation: CGFloat) {
@@ -1189,7 +1205,7 @@ struct SidebarView: View {
             // The neighbour slides and the grabbed row's slot moves in the same animation
             // as its compensation, so it stays put under the pointer while the list flows
             // around it.
-            withAnimation(Self.slide) {
+            withAnimation(SidebarMotion.dragSlide(reduceMotion: reduceMotion)) {
                 if let group {
                     model.moveInActivity(id, to: neighbour, placeAfter: placeAfter, among: group)
                 } else {
@@ -1213,21 +1229,22 @@ struct SidebarView: View {
         pendingGroupDrop = .unchanged
         dragStartY = nil
         dropTargetGroupID = nil
+        let slide = SidebarMotion.slide(reduceMotion: reduceMotion)
         switch dropAction {
         case .moveInto(let targetGroupID):
-            withAnimation(Chrome.panelSlide) {
+            withAnimation(slide) {
                 _ = model.moveThread(draggedID, toSidebarGroup: targetGroupID)
                 drag = RowDrag()
             }
         case .removeFromGroup:
-            withAnimation(Chrome.panelSlide) {
+            withAnimation(slide) {
                 _ = model.moveThread(draggedID, toSidebarGroup: nil)
                 drag = RowDrag()
             }
         case .unchanged:
             // The offset animates from wherever the pointer let go to the row's slot, so the
             // row settles instead of snapping.
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.8)) { drag = RowDrag() }
+            withAnimation(SidebarMotion.dragRelease(reduceMotion: reduceMotion)) { drag = RowDrag() }
         }
     }
 
@@ -1360,10 +1377,105 @@ struct SidebarView: View {
                 if model.settings.confirmBeforeDeleting {
                     pendingDeletionID = thread.id
                 } else {
-                    model.delete(thread.id)
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
+                        model.delete(thread.id)
+                    }
                 }
             }
         ).equatable())))
+    }
+}
+
+/// Shared motion policy for the sidebar using project primitives while respecting Reduce Motion
+/// and suppressing structural list animations during active row drags.
+enum SidebarMotion {
+    static func slide(reduceMotion: Bool, isDragging: Bool = false) -> Animation? {
+        guard !reduceMotion, !isDragging else { return nil }
+        return Chrome.panelSlide
+    }
+
+    static func hover(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : Chrome.hover
+    }
+
+    static func dragSlide(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)
+    }
+
+    static func dragRelease(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.8)
+    }
+
+    static func transition(settledOrStructural: Bool, reduceMotion: Bool) -> AnyTransition {
+        if reduceMotion || settledOrStructural { return .opacity }
+        return .sidebarRow
+    }
+
+    static func chevronAngle(collapsed: Bool) -> Angle {
+        .degrees(collapsed ? 0 : 90)
+    }
+}
+
+/// Structural token driving the sidebar list's single coordinated layout animation.
+struct SidebarAnimationTrigger: Equatable {
+    private struct ThreadEntry: Equatable {
+        let id: UUID
+        let projectID: UUID
+        let parentThreadID: UUID?
+        let forkedFromThreadID: UUID?
+        let groupID: UUID?
+        let isArchived: Bool
+        let isInPanel: Bool
+        let isSettled: Bool
+        let isPinned: Bool
+        let sortOrder: Double?
+        let activityOrder: Double?
+        let foldsHelpers: Bool
+        let foldsForks: Bool
+        let hydraThreadMode: Bool
+    }
+
+    private let entries: [ThreadEntry]
+    private let projectExpanded: [Bool]
+    private let groups: [SidebarGroup]
+    private let settledCollapsed: Bool
+    private let collapsedHeadGroups: Set<String>
+    private let sidebarActivityView: Bool
+    private let hydraAutoHidesIdleHeads: Bool
+
+    init(
+        threads: [ChatThread],
+        projectExpanded: [Bool],
+        groups: [SidebarGroup],
+        settledCollapsed: Bool,
+        collapsedHeadGroups: Set<String>,
+        sidebarActivityView: Bool = false,
+        hydraAutoHidesIdleHeads: Bool = false
+    ) {
+        entries = threads.map {
+            ThreadEntry(
+                id: $0.id,
+                projectID: $0.projectID,
+                parentThreadID: $0.parentThreadID,
+                forkedFromThreadID: $0.forkedFromThreadID,
+                groupID: $0.groupID,
+                isArchived: $0.isArchived,
+                isInPanel: $0.isInPanel,
+                isSettled: $0.isSettled,
+                isPinned: $0.isPinned,
+                sortOrder: $0.sortOrder,
+                activityOrder: $0.activityOrder,
+                foldsHelpers: $0.foldsHelpers,
+                foldsForks: $0.foldsForks,
+                hydraThreadMode: $0.hydraThreadMode
+            )
+        }
+        self.projectExpanded = projectExpanded
+        self.groups = groups
+        self.settledCollapsed = settledCollapsed
+        self.collapsedHeadGroups = collapsedHeadGroups
+        self.sidebarActivityView = sidebarActivityView
+        self.hydraAutoHidesIdleHeads = hydraAutoHidesIdleHeads
     }
 }
 
@@ -1704,6 +1816,7 @@ private extension AnyTransition {
 
 private struct ProjectRow: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The project as the list last built it; `project` below is the live record.
     let snapshot: Project
     /// The row reads its own project through the model's per-project cell, so a change to
@@ -1726,7 +1839,7 @@ private struct ProjectRow: View {
             accessoryWidth: 40,
             action: {
                 guard togglesExpansion else { return }
-                withAnimation(Chrome.panelSlide) {
+                withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
                     model.updateProject(project.id) { $0.isExpanded.toggle() }
                 }
             },
@@ -1950,6 +2063,7 @@ private enum ThreadRowMetrics {
 /// helpers away; the folded line (HelperStubRow) unfolds them.
 private struct SidebarHelperRow: View, Equatable {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The helper as the list last built it; `thread` below is the live record.
     let snapshot: ChatThread
     /// The row reads its own thread through the model's per-thread cell, so a change to it
@@ -2027,7 +2141,7 @@ private struct SidebarHelperRow: View, Equatable {
                 .padding(.trailing, 6)
             }
             .onHover { hovering in
-                withAnimation(Chrome.hover) { isHovering = hovering }
+                withAnimation(SidebarMotion.hover(reduceMotion: reduceMotion)) { isHovering = hovering }
                 if hovering { model.warmDocuments([thread.id]) }
             }
             // Snapshots only: the menu builder must not capture the row, so the AppKit menu
@@ -2074,7 +2188,7 @@ private struct SidebarHelperRow: View, Equatable {
         .background {
             shape
                 .fill(isSelected ? Chrome.overlay(0.12) : (isHovering ? Chrome.overlay(0.06) : Color.clear))
-                .animation(Chrome.hover, value: isSelected)
+                .animation(SidebarMotion.hover(reduceMotion: reduceMotion), value: isSelected)
         }
         .contentShape(shape)
     }
@@ -2104,7 +2218,7 @@ private struct SidebarHelperRow: View, Equatable {
         .background {
             shape
                 .fill(isSelected ? Chrome.overlay(0.12) : (isHovering ? Chrome.overlay(0.06) : Color.clear))
-                .animation(Chrome.hover, value: isSelected)
+                .animation(SidebarMotion.hover(reduceMotion: reduceMotion), value: isSelected)
         }
         .contentShape(shape)
     }
@@ -2128,6 +2242,7 @@ private struct SidebarHelperRow: View, Equatable {
 /// per-row timeline.
 private struct ThreadModeHeadRow: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let head: ChatThread
     let hydra: HydraHeadInfo?
     let isRunning: Bool
@@ -2196,7 +2311,7 @@ private struct ThreadModeHeadRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .id(statusText)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -2216,7 +2331,7 @@ private struct ThreadModeHeadRow: View {
         .onChange(of: isRunning) { _, newValue in
             if newValue { startWordLoop() } else { stopWordLoop() }
         }
-        .animation(Chrome.hover, value: isFinished)
+        .animation(SidebarMotion.hover(reduceMotion: reduceMotion), value: isFinished)
     }
 
     /// Reads the start time off the head's hydra state and walks the word
@@ -2250,6 +2365,7 @@ private struct ThreadModeHeadRow: View {
 
 private struct HeadCardsRow: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let parentSnapshot: ChatThread
     let headSnapshots: [ChatThread]
     var endsConnector: Bool = true
@@ -2307,10 +2423,10 @@ private struct HeadCardsRow: View {
                                         }
                                 }
                                 .buttonStyle(.plain)
-                                .scaleEffect(hoveredID == head.id ? 1.18 : 1)
-                                .animation(Chrome.hover, value: hoveredID == head.id)
+                                .scaleEffect(hoveredID == head.id && !reduceMotion ? 1.18 : 1)
+                                .animation(SidebarMotion.hover(reduceMotion: reduceMotion), value: hoveredID == head.id)
                                 .onHover { hovering in
-                                    withAnimation(Chrome.hover) { hoveredID = hovering ? head.id : (hoveredID == head.id ? nil : hoveredID) }
+                                    withAnimation(SidebarMotion.hover(reduceMotion: reduceMotion)) { hoveredID = hovering ? head.id : (hoveredID == head.id ? nil : hoveredID) }
                                     if hovering { model.warmDocuments([head.id]) }
                                 }
                                 .help("\(info.persona.name) · \(info.task)")
@@ -2338,7 +2454,7 @@ private struct HeadCardsRow: View {
                 }
                 if capped {
                     Button {
-                        withAnimation(.snappy(duration: 0.18)) { showsAllHeads.toggle() }
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) { showsAllHeads.toggle() }
                     } label: {
                         Image(systemName: showsAllHeads ? "chevron.up" : "chevron.down")
                             .font(.system(size: 9, weight: .semibold))
@@ -2357,13 +2473,13 @@ private struct HeadCardsRow: View {
                 RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous).fill(Chrome.overlay(0.04))
             }
             .clipShape(RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous))
-            .animation(.snappy(duration: 0.18), value: cardRows)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: cardRows)
         }
         .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width = $0 }
         // A helper goes out of sight the moment its parent's ghost takes off, so it never
         // lingers under the rows closing up.
         .opacity(RowGlideAnimator.shared.isHiding(parentSnapshot.id) ? 0 : 1)
-        .animation(Chrome.panelSlide, value: heads.map(\.id))
+        .animation(SidebarMotion.slide(reduceMotion: reduceMotion), value: heads.map(\.id))
     }
 
     /// The heads in rows of `size`, in the order given; the last row takes the rest.
@@ -2376,6 +2492,7 @@ private struct HeadCardsRow: View {
 /// their count, with a pulse when any of them is still working. Clicking it unfolds them.
 private struct HelperStubRow: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The parent as the list last built it; `parent` below is the live record.
     let parentSnapshot: ChatThread
     /// Handed in by the list, which groups every child once per pass; the body reads each
@@ -2439,7 +2556,7 @@ private struct HelperStubRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering in
-            withAnimation(Chrome.hover) { isHovering = hovering }
+            withAnimation(SidebarMotion.hover(reduceMotion: reduceMotion)) { isHovering = hovering }
         }
         .help(count == 1 ? "Show the \(noun)" : "Show \(count) \(noun)s")
         .accessibilityLabel(Text(count == 1 ? "1 folded \(noun)" : "\(count) folded \(noun)s"))
@@ -2450,6 +2567,7 @@ private struct HelperStubRow: View {
 /// Nested row for a forked thread shown directly under its source parent or Hydra head.
 private struct SidebarForkRow: View, Equatable {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let snapshot: ChatThread
     private var thread: ChatThread { model.thread(snapshot.id) ?? snapshot }
     let depth: Int
@@ -2511,7 +2629,7 @@ private struct SidebarForkRow: View, Equatable {
                 .background {
                     shape
                         .fill(isSelected ? Chrome.overlay(0.12) : (isHovering ? Chrome.overlay(0.06) : Color.clear))
-                        .animation(Chrome.hover, value: isSelected)
+                        .animation(SidebarMotion.hover(reduceMotion: reduceMotion), value: isSelected)
                 }
                 .contentShape(shape)
             }
@@ -2521,7 +2639,9 @@ private struct SidebarForkRow: View, Equatable {
                     if showsFold, let onToggleSubforks {
                         let folded = thread.foldsForks
                         Button(action: onToggleSubforks) {
-                            RowAccessoryIcon(folded ? "chevron.right" : "chevron.down")
+                            RowAccessoryIcon("chevron.right")
+                                .rotationEffect(SidebarMotion.chevronAngle(collapsed: folded))
+                                .animation(SidebarMotion.slide(reduceMotion: reduceMotion), value: folded)
                         }
                         .buttonStyle(.plain)
                         .help(folded ? "Show forks" : "Hide forks")
@@ -2536,7 +2656,7 @@ private struct SidebarForkRow: View, Equatable {
                 .padding(.trailing, 6)
             }
             .onHover { hovering in
-                withAnimation(Chrome.hover) { isHovering = hovering }
+                withAnimation(SidebarMotion.hover(reduceMotion: reduceMotion)) { isHovering = hovering }
                 if hovering { model.warmDocuments([thread.id]) }
             }
             .contextMenu { [thread, model, menuRequests] in
@@ -2574,6 +2694,7 @@ private struct RidesWithDraggedParent: ViewModifier {
 /// The dotted connector beside a helper or fork row: down from the row above, and a tick to
 /// the row. Where the children end it stops at the tick. The whole column folds them away.
 private struct HelperConnector: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let endsHere: Bool
     var helpText: String = "Hide helpers"
     let action: () -> Void
@@ -2590,7 +2711,7 @@ private struct HelperConnector: View {
         Button(action: action) {
             HelperConnectorShape(endsHere: endsHere)
                 .stroke(Self.color(hovering: isHovering), style: Self.style)
-                .animation(Chrome.hover, value: isHovering)
+                .animation(SidebarMotion.hover(reduceMotion: reduceMotion), value: isHovering)
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
@@ -2623,6 +2744,7 @@ private struct HelperConnectorShape: Shape {
 private struct SidebarThreadRow: View, Equatable {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The thread as the list last built it; `thread` below is the live record.
     let snapshot: ChatThread
     /// The row reads its own thread through the model's per-thread cell, so a change to it
@@ -2693,7 +2815,7 @@ private struct SidebarThreadRow: View, Equatable {
                 // Only the fill animates with selection; the row's place is never animated from here.
                 shape
                     .fill(thread.isPinned && !isSelected ? Chrome.danger.opacity(0.10) : Chrome.overlay(Self.fill(isSelected: isSelected, isHovering: isHovering)))
-                    .animation(Chrome.hover, value: isSelected)
+                    .animation(SidebarMotion.hover(reduceMotion: reduceMotion), value: isSelected)
             }
             .overlay {
                 if thread.isPinned && isSelected {
@@ -2748,7 +2870,9 @@ private struct SidebarThreadRow: View, Equatable {
             if showsFold, let onToggleFold {
                 let folded = (!hasHelpers || thread.foldsHelpers) && (!hasForks || thread.foldsForks)
                 Button(action: onToggleFold) {
-                    RowAccessoryIcon(folded ? "chevron.right" : "chevron.down")
+                    RowAccessoryIcon("chevron.right")
+                        .rotationEffect(SidebarMotion.chevronAngle(collapsed: folded))
+                        .animation(SidebarMotion.slide(reduceMotion: reduceMotion), value: folded)
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, ThreadRowMetrics.foldInset)
@@ -2757,7 +2881,7 @@ private struct SidebarThreadRow: View, Equatable {
             }
         }
         .onHover { hovering in
-            withAnimation(Chrome.hover) { isHovering = hovering }
+            withAnimation(SidebarMotion.hover(reduceMotion: reduceMotion)) { isHovering = hovering }
             // The pointer resting on a row usually means a click is coming: decode its history now.
             if hovering { model.warmDocuments([thread.id]) }
         }
@@ -2776,7 +2900,7 @@ private struct SidebarThreadRow: View, Equatable {
         // Hiding is instant, since the ghost takes over the row's frame in the same pass;
         // showing eases in over the 0.12 s handover window in which the ghost still covers
         // the row (see `RowGlideAnimator`).
-        .animation(isHidden ? nil : .easeOut(duration: 0.12), value: isHidden)
+        .animation(isHidden || reduceMotion ? nil : .easeOut(duration: 0.12), value: isHidden)
         // Lifted: a touch larger with a shadow, over an opaque fill so the rows sliding
         // underneath never show through. The queue's rows lift the same way.
         .background {
@@ -2786,8 +2910,8 @@ private struct SidebarThreadRow: View, Equatable {
                     .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
             }
         }
-        .scaleEffect(isDragged ? 1.02 : 1)
-        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: isDragged)
+        .scaleEffect(isDragged && !reduceMotion ? 1.02 : 1)
+        .animation(SidebarMotion.dragRelease(reduceMotion: reduceMotion), value: isDragged)
         // Snapshots only: the menu builder must not capture the row (its frames, its settle
         // handlers), so the AppKit menu it builds cannot pin row state after dismiss. Settle
         // and reopen go through finishRequest, which the row takes up with its glide below.
@@ -2862,14 +2986,18 @@ private struct SidebarThreadRow: View, Equatable {
     private func settle() {
         guard !isSettling, !thread.isSettled else { return }
         _ = model.playSoundCue(.settle)
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.45)) { isSettling = true }
-        withAnimation(Chrome.panelSlide) { model.settle(thread.id, sounds: false) }
+        withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.45)) { isSettling = true }
+        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.settle(thread.id, sounds: false) }
     }
 
     private func reopen() {
         guard thread.isSettled else { return }
         glide(.reopen)
-        model.reopenAnimated(thread.id)
+        if reduceMotion {
+            model.reopen(thread.id)
+        } else {
+            model.reopenAnimated(thread.id)
+        }
     }
 
     /// Sends the row's ghost on its way: from this row's frame, looking like this row, to
@@ -2879,7 +3007,7 @@ private struct SidebarThreadRow: View, Equatable {
     /// in place (see `settle`), so the settle branches below are kept for the flight's shape
     /// but no longer run.
     private func glide(_ direction: RowGlideAnimator.Glide.Direction) {
-        guard let listFrame else { return }
+        guard let listFrame, !reduceMotion else { return }
         let from = windowFrame.frame
         let bounds = listFrame.frame
         let isSelected = model.selectedThreadID == thread.id
@@ -2934,17 +3062,19 @@ private struct SidebarThreadRow: View, Equatable {
     // MARK: Archiving
 
     private func archiveWithGenie() {
-        let isSelected = model.selectedThreadID == thread.id
-        // The ghost mirrors the row's label — same text, badge, padding and
-        // translucent fill — so the row hands over to it without a visible change.
-        let fill = Chrome.overlay(isSelected ? 0.12 : 0.06)
-        let shape = RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
-        let badge = ThreadGhostBadge(thread: thread, runtime: model.existingRuntime(for: thread.id))
-        GenieAnimator.shared.launch(frame: windowFrame.frame, colorScheme: colorScheme) {
-            ThreadRowFace(thread: thread, projectName: projectName, projectIcon: projectIcon, isSelected: isSelected, trailingClearance: 52) { badge }
-                .background { shape.fill(fill) }
+        if !reduceMotion {
+            let isSelected = model.selectedThreadID == thread.id
+            // The ghost mirrors the row's label — same text, badge, padding and
+            // translucent fill — so the row hands over to it without a visible change.
+            let fill = Chrome.overlay(isSelected ? 0.12 : 0.06)
+            let shape = RoundedRectangle(cornerRadius: Chrome.rowCornerRadius, style: .continuous)
+            let badge = ThreadGhostBadge(thread: thread, runtime: model.existingRuntime(for: thread.id))
+            GenieAnimator.shared.launch(frame: windowFrame.frame, colorScheme: colorScheme) {
+                ThreadRowFace(thread: thread, projectName: projectName, projectIcon: projectIcon, isSelected: isSelected, trailingClearance: 52) { badge }
+                    .background { shape.fill(fill) }
+            }
         }
-        withAnimation(Chrome.panelSlide) { model.archive(thread.id) }
+        withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.archive(thread.id) }
     }
 }
 
@@ -3060,6 +3190,7 @@ private struct ThreadGhostBadge: View {
 /// thread; settled, it is the green mark at the front of the row, and clicking it reopens
 /// the thread. Hovering a settled one outlines it, the way a box about to be unticked would.
 private struct SettleCheck: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let isSettled: Bool
     /// Just clicked: filled green and popped, while the thread is about to settle.
     let isPopping: Bool
@@ -3074,14 +3205,14 @@ private struct SettleCheck: View {
             Image(systemName: filled ? "checkmark.circle.fill" : "checkmark.circle")
                 .font(Chrome.inlineIconFont)
                 .foregroundStyle(isDone || isHovering ? Chrome.success.opacity(isSettled && !isHovering ? 0.8 : 1) : Chrome.secondaryText)
-                .contentTransition(.symbolEffect(.replace))
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 .frame(width: 20, height: 20)
                 .contentShape(.rect)
-                .scaleEffect(isPopping ? 1.35 : 1)
+                .scaleEffect(isPopping && !reduceMotion ? 1.35 : 1)
         }
         .buttonStyle(.plain)
         .onHover { hovering in
-            withAnimation(Chrome.hover) { isHovering = hovering }
+            withAnimation(SidebarMotion.hover(reduceMotion: reduceMotion)) { isHovering = hovering }
         }
         .help(isSettled ? "Reopen thread" : "Settle thread")
         .accessibilityLabel(Text(isSettled ? "Reopen thread" : "Settle thread"))
@@ -3154,7 +3285,7 @@ enum ThreadActions {
                 isChecked: thread.groupID == group.id
             ) { [weak model] in
                 guard let model else { return }
-                withAnimation(Chrome.panelSlide) {
+                withAnimation(SidebarMotion.slide(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) {
                     _ = model.moveThread(threadID, toSidebarGroup: group.id)
                 }
             }
@@ -3172,7 +3303,7 @@ enum ThreadActions {
                 symbol: "tray.and.arrow.up"
             ) { [weak model] in
                 guard let model else { return }
-                withAnimation(Chrome.panelSlide) {
+                withAnimation(SidebarMotion.slide(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) {
                     _ = model.moveThread(threadID, toSidebarGroup: nil)
                 }
             })
@@ -3194,14 +3325,14 @@ enum ThreadActions {
         // bottom; pinning would pull either out of it.
         if !thread.isHelper, !thread.isSettled {
             items.append(RowAction(title: thread.isPinned ? "Unpin" : "Pin", symbol: thread.isPinned ? "pin.slash" : "pin") {
-                withAnimation(Chrome.panelSlide) {
+                withAnimation(SidebarMotion.slide(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) {
                     model.updateThread(thread.id) { $0.isPinned.toggle() }
                 }
             })
             items.append(moveToGroupAction(model: model, thread: thread, requests: requests))
         }
         items.append(RowAction(title: "Fork", symbol: "arrow.triangle.branch") {
-            withAnimation(Chrome.panelSlide) { _ = model.fork(thread.id) }
+            withAnimation(SidebarMotion.slide(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) { _ = model.fork(thread.id) }
         })
         // Forwarding starts a new thread that continues this one, at the same place in
         // the list rather than under the settle/archive group.
@@ -3215,7 +3346,7 @@ enum ThreadActions {
         // or on its own. A thread offers both, the one Settings chose first.
         let settleFirst = !thread.isHelper && model.settings.threadFinishAction == .settle
         let archive = RowAction(title: "Archive", symbol: "archivebox", startsGroup: !settleFirst) {
-            withAnimation(Chrome.panelSlide) { model.archive(thread.id) }
+            withAnimation(SidebarMotion.slide(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) { model.archive(thread.id) }
         }
         if thread.isHelper {
             items.append(archive)
@@ -3262,7 +3393,7 @@ enum ThreadActions {
             let isPinned = thread.isPinned
             items.append(RowAction(title: isPinned ? "Unpin" : "Pin", symbol: isPinned ? "pin.slash" : "pin") { [weak model, threadID] in
                 guard let model else { return }
-                withAnimation(Chrome.panelSlide) {
+                withAnimation(SidebarMotion.slide(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) {
                     model.updateThread(threadID) { $0.isPinned.toggle() }
                 }
             })
@@ -3270,7 +3401,7 @@ enum ThreadActions {
         }
         items.append(RowAction(title: "Fork", symbol: "arrow.triangle.branch") { [weak model, threadID] in
             guard let model else { return }
-            withAnimation(Chrome.panelSlide) { _ = model.fork(threadID) }
+            withAnimation(SidebarMotion.slide(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) { _ = model.fork(threadID) }
         })
         // Forwarding starts a new thread that continues this one, at the same place in
         // the list rather than under the settle/archive group.
@@ -3297,7 +3428,7 @@ enum ThreadActions {
         // or on its own. A thread offers both, the one Settings chose first.
         let archive = RowAction(title: "Archive", symbol: "archivebox", startsGroup: !settleFirst) { [weak model, threadID] in
             guard let model else { return }
-            withAnimation(Chrome.panelSlide) { model.archive(threadID) }
+            withAnimation(SidebarMotion.slide(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) { model.archive(threadID) }
         }
         if thread.isHelper {
             items.append(archive)
@@ -3323,13 +3454,14 @@ enum ThreadActions {
 
 /// The bell beside the search field that switches the sidebar between projects and activity.
 private struct ActivityViewToggle: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var isOn: Bool
     @State private var isHovering = false
 
     var body: some View {
         let chord = ShortcutStore.shared.chord(for: .toggleActivityView).map { " (\($0.description))" } ?? ""
         Button {
-            withAnimation(Chrome.panelSlide) { isOn.toggle() }
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { isOn.toggle() }
         } label: {
             Image(systemName: "bell")
                 .font(Chrome.iconFont)
@@ -3343,7 +3475,7 @@ private struct ActivityViewToggle: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering in
-            withAnimation(Chrome.hover) { isHovering = hovering }
+            withAnimation(SidebarMotion.hover(reduceMotion: reduceMotion)) { isHovering = hovering }
         }
         .help((isOn ? "Turn off activity view" : "Turn on activity view") + chord)
         .accessibilityLabel(Text("Activity view"))
@@ -3373,6 +3505,7 @@ private struct ActivityHeader: View {
 /// passing through the header and ending where `endsConnector` says.
 private struct HeadGroupHeader: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let parentID: UUID
     let provider: ProviderKind
     let count: Int
@@ -3387,7 +3520,7 @@ private struct HeadGroupHeader: View {
         // A group goes out of sight with its parent, the moment that parent's ghost takes off.
         let isHidden = RowGlideAnimator.shared.isHiding(parentID)
         Button {
-            withAnimation(Chrome.panelSlide) {
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
                 model.settings.toggleSidebarGroupCollapsed(parent: parentID, provider: provider)
             }
         } label: {
@@ -3398,8 +3531,8 @@ private struct HeadGroupHeader: View {
                 HStack(spacing: 5) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
-                        .rotationEffect(.degrees(collapsed ? 0 : 90))
-                        .animation(Chrome.panelSlide, value: collapsed)
+                        .rotationEffect(SidebarMotion.chevronAngle(collapsed: collapsed))
+                        .animation(SidebarMotion.slide(reduceMotion: reduceMotion), value: collapsed)
                     ProviderIcon(provider: provider, size: 12)
                     Text(verbatim: provider.displayName)
                         .font(.system(size: 12, weight: .semibold))
@@ -3420,7 +3553,7 @@ private struct HeadGroupHeader: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering in
-            withAnimation(Chrome.hover) { isHovering = hovering }
+            withAnimation(SidebarMotion.hover(reduceMotion: reduceMotion)) { isHovering = hovering }
         }
         .help(collapsed ? "Show \(provider.displayName) \(noun)" : "Hide \(provider.displayName) \(noun)")
         .accessibilityLabel(Text("\(provider.displayName), \(count) \(noun)"))
@@ -3434,6 +3567,7 @@ private struct HeadGroupHeader: View {
 /// Collapsible user-defined group header cloned from the sidebar section header style.
 private struct UserGroupHeader: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let snapshot: SidebarGroup
     let count: Int
     let isFirst: Bool
@@ -3454,7 +3588,7 @@ private struct UserGroupHeader: View {
             },
             RowAction(title: "Delete group", symbol: "trash", isDestructive: true, startsGroup: true) { [weak model] in
                 guard let model else { return }
-                withAnimation(Chrome.panelSlide) {
+                withAnimation(SidebarMotion.slide(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)) {
                     model.deleteSidebarGroup(groupID)
                 }
             }
@@ -3467,15 +3601,15 @@ private struct UserGroupHeader: View {
         let showsMenu = isHovering || isMenuPresented
         HStack(spacing: 4) {
             Button {
-                withAnimation(Chrome.panelSlide) {
+                withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
                     model.toggleSidebarGroupCollapsed(current.id)
                 }
             } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
-                        .rotationEffect(.degrees(collapsed ? 0 : 90))
-                        .animation(Chrome.panelSlide, value: collapsed)
+                        .rotationEffect(SidebarMotion.chevronAngle(collapsed: collapsed))
+                        .animation(SidebarMotion.slide(reduceMotion: reduceMotion), value: collapsed)
                     Text(verbatim: current.name)
                         .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
@@ -3508,8 +3642,10 @@ private struct UserGroupHeader: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(.rect)
+        .animation(SidebarMotion.slide(reduceMotion: reduceMotion), value: isFirst)
+        .animation(SidebarMotion.hover(reduceMotion: reduceMotion), value: isDropTargeted)
         .onHover { hovering in
-            withAnimation(Chrome.hover) { isHovering = hovering }
+            withAnimation(SidebarMotion.hover(reduceMotion: reduceMotion)) { isHovering = hovering }
         }
         .help(collapsed ? "Show \(current.name)" : "Hide \(current.name)")
         .accessibilityLabel(Text("\(current.name), \(count) threads"))
@@ -3526,6 +3662,7 @@ private struct UserGroupHeader: View {
 /// choice persists in settings, so the section stays as left across relaunch.
 private struct SettledHeader: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let count: Int
     let isFirst: Bool
     @State private var isConfirmingDelete = false
@@ -3533,15 +3670,15 @@ private struct SettledHeader: View {
     var body: some View {
         let collapsed = model.settings.settledCollapsed
         Button {
-            withAnimation(Chrome.panelSlide) {
+            withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) {
                 model.settings.settledCollapsed.toggle()
             }
         } label: {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .semibold))
-                    .rotationEffect(.degrees(collapsed ? 0 : 90))
-                    .animation(Chrome.panelSlide, value: collapsed)
+                    .rotationEffect(SidebarMotion.chevronAngle(collapsed: collapsed))
+                    .animation(SidebarMotion.slide(reduceMotion: reduceMotion), value: collapsed)
                 Text(verbatim: "Settled")
                     .font(.system(size: 12, weight: .semibold))
                 // Update the digits without a separate roll while the whole header moves.
@@ -3560,7 +3697,7 @@ private struct SettledHeader: View {
             .padding(.bottom, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(.rect)
-            .animation(Chrome.panelSlide, value: isFirst)
+            .animation(SidebarMotion.slide(reduceMotion: reduceMotion), value: isFirst)
         }
         .buttonStyle(.plain)
         .help(collapsed ? "Show settled threads" : "Hide settled threads")
@@ -3572,7 +3709,7 @@ private struct SettledHeader: View {
                 if model.settings.confirmBeforeDeleting {
                     isConfirmingDelete = true
                 } else {
-                    withAnimation(Chrome.panelSlide) { model.deleteFinishedThreads() }
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.deleteFinishedThreads() }
                 }
             }
         }
@@ -3585,7 +3722,7 @@ private struct SettledHeader: View {
                     : "The histories of all \(total) threads, across every project, will be removed. Files in your projects stay as they are.")
                 PopoverDivider()
                 PopoverItem(total == 1 ? "Delete thread" : "Delete \(total) threads", symbol: "trash", isDestructive: true) {
-                    withAnimation(Chrome.panelSlide) { model.deleteFinishedThreads() }
+                    withAnimation(SidebarMotion.slide(reduceMotion: reduceMotion)) { model.deleteFinishedThreads() }
                 }
             }
         }
