@@ -344,8 +344,10 @@ struct RowAction: Identifiable {
     var symbol: String?
     var isDestructive = false
     var startsGroup = false
+    var isChecked: Bool? = nil
     /// What the popover row says in place once tapped ("Copied"); see `PopoverItem.confirmation`.
     var confirms: String?
+    var children: [RowAction] = []
     let action: @MainActor () -> Void
 
     var id: String { title }
@@ -353,11 +355,84 @@ struct RowAction: Identifiable {
 
 struct RowActionItems: View {
     let actions: [RowAction]
+    @State private var expandedSubmenuID: String?
 
     var body: some View {
         ForEach(actions) { item in
             if item.startsGroup { PopoverDivider() }
-            PopoverItem(item.title, symbol: item.symbol, isDestructive: item.isDestructive, confirmation: item.confirms, action: item.action)
+            if item.children.isEmpty {
+                PopoverItem(
+                    item.title,
+                    symbol: item.symbol,
+                    isChecked: item.isChecked,
+                    isDestructive: item.isDestructive,
+                    confirmation: item.confirms,
+                    action: item.action
+                )
+            } else {
+                PopoverSubmenuRow(
+                    item: item,
+                    isExpanded: expandedSubmenuID == item.id,
+                    onToggle: {
+                        expandedSubmenuID = expandedSubmenuID == item.id ? nil : item.id
+                    }
+                )
+            }
+        }
+    }
+}
+
+private struct PopoverSubmenuRow: View {
+    let item: RowAction
+    let isExpanded: Bool
+    let onToggle: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Button(action: onToggle) {
+                HStack(spacing: 8) {
+                    if let symbol = item.symbol {
+                        Image(systemName: symbol)
+                            .font(.system(size: 12))
+                            .frame(width: 16)
+                    }
+                    Text(verbatim: item.title)
+                        .font(.system(size: 13))
+                        .lineLimit(1)
+                    Spacer(minLength: 16)
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Chrome.secondaryText)
+                }
+                .foregroundStyle(Chrome.primaryText)
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .background {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isHovering ? Chrome.overlay(0.1) : Color.clear)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .onHover { isHovering = $0 }
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(item.children) { child in
+                        if child.startsGroup { PopoverDivider() }
+                        PopoverItem(
+                            child.title,
+                            symbol: child.symbol,
+                            isChecked: child.isChecked,
+                            isDestructive: child.isDestructive,
+                            confirmation: child.confirms,
+                            action: child.action
+                        )
+                    }
+                }
+                .padding(.leading, 12)
+            }
         }
     }
 }
@@ -368,13 +443,27 @@ struct RowActionMenuButtons: View {
     var body: some View {
         ForEach(actions) { item in
             if item.startsGroup { Divider() }
-            Button(role: item.isDestructive ? .destructive : nil) {
-                item.action()
-            } label: {
-                if let symbol = item.symbol {
-                    Label(item.title, systemImage: symbol)
-                } else {
-                    Text(item.title)
+            if !item.children.isEmpty {
+                Menu {
+                    RowActionMenuButtons(actions: item.children)
+                } label: {
+                    if let symbol = item.symbol {
+                        Label(item.title, systemImage: symbol)
+                    } else {
+                        Text(item.title)
+                    }
+                }
+            } else {
+                Button(role: item.isDestructive ? .destructive : nil) {
+                    item.action()
+                } label: {
+                    if item.isChecked == true {
+                        Label(item.title, systemImage: "checkmark")
+                    } else if let symbol = item.symbol {
+                        Label(item.title, systemImage: symbol)
+                    } else {
+                        Text(item.title)
+                    }
                 }
             }
         }

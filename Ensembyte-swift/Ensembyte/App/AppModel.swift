@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host modes.
- * [OUTPUT]: Coordinates projects, per-project chat restoration, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals. Publishes idle runtime evictions and delivers fixed-copy native thread notifications.
+ * [OUTPUT]: Coordinates projects, user-defined sidebar groups, per-project chat restoration, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals. Publishes idle runtime evictions and delivers fixed-copy native thread notifications.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision. Startup and refresh reconcile the Hydra inventory before maintenance.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -58,6 +58,9 @@ final class AppModel {
     private(set) var projects: [Project] = [] {
         didSet { Self.write(Self.sync(&projectCells, with: projects)) }
     }
+    private(set) var sidebarGroups: [SidebarGroup] = [] {
+        didSet { Self.write(Self.sync(&sidebarGroupCells, with: sidebarGroups)) }
+    }
     @ObservationIgnored private var threadStorage: [ChatThread] = []
     private(set) var threadsRevision: UInt64 = 0
     /// The overview's agent-activity groups, cached per library revision (`AppModel+Hydra`
@@ -101,6 +104,7 @@ final class AppModel {
         }
     }
     @ObservationIgnored private var projectCells: [UUID: ObservedValue<Project?>] = [:]
+    @ObservationIgnored private var sidebarGroupCells: [UUID: ObservedValue<SidebarGroup?>] = [:]
     @ObservationIgnored private var threadCells: [UUID: ObservedValue<ChatThread?>] = [:]
     /// The children of one thread, by that thread's id: the ids alone, so a view showing a
     /// chat's panels depends on which children it has and on each of those children, never
@@ -398,8 +402,10 @@ final class AppModel {
         // Anything made in the moments before the library landed (a project opened from
         // the Finder, a chat from the menu) joins it rather than being written over.
         let knownProjects = Set(library.projects.map(\.id))
+        let knownGroups = Set(library.sidebarGroups.map(\.id))
         let knownThreads = Set(library.threads.map(\.id))
         projects = library.projects + projects.filter { !knownProjects.contains($0.id) }
+        sidebarGroups = library.sidebarGroups + sidebarGroups.filter { !knownGroups.contains($0.id) }
         threads = library.threads + threads.filter { !knownThreads.contains($0.id) }
         isLibraryLoaded = true
         libraryLoad = nil
@@ -790,8 +796,7 @@ final class AppModel {
                 scheduleSave()
             }
             let added = imported.map(\.thread)
-            var snapshot = Library()
-            snapshot.projects = projects
+            var snapshot = buildLibrarySnapshot()
             snapshot.threads = threads + added
             try await DiskWriter.shared.commitWorkspaceImport(imported.map(\.document), library: snapshot, root: Storage.root)
             threads += added
@@ -806,6 +811,89 @@ final class AppModel {
     /// One project, observed on its own: only a change to this project re-renders the caller.
     func project(_ id: UUID) -> Project? {
         projectCells[id]?.value ?? nil
+    }
+
+    /// One user-defined sidebar group, observed on its own.
+    func sidebarGroup(_ id: UUID) -> SidebarGroup? {
+        sidebarGroupCells[id]?.value ?? nil
+    }
+
+    /// User-defined groups ordered stably by `order`, then name.
+    var orderedSidebarGroups: [SidebarGroup] {
+        sidebarGroups.sorted { lhs, rhs in
+            if lhs.order != rhs.order { return lhs.order < rhs.order }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    @discardableResult
+    func createSidebarGroup(named rawName: String, assigningThread threadID: UUID? = nil) -> SidebarGroup? {
+        guard libraryRecovery == nil, libraryStartupError == nil else { return nil }
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        let nextOrder = (sidebarGroups.map(\.order).max() ?? -1) + 1
+        let group = SidebarGroup(name: name, order: nextOrder, collapsed: false)
+        sidebarGroups.append(group)
+        if let threadID {
+            _ = moveThread(threadID, toSidebarGroup: group.id)
+        } else {
+            saveLibrary()
+        }
+        return group
+    }
+
+    func renameSidebarGroup(_ id: UUID, to rawName: String) {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, let index = sidebarGroups.firstIndex(where: { $0.id == id }) else { return }
+        guard sidebarGroups[index].name != name else { return }
+        sidebarGroups[index].name = name
+        saveLibrary()
+    }
+
+    func toggleSidebarGroupCollapsed(_ id: UUID) {
+        guard let index = sidebarGroups.firstIndex(where: { $0.id == id }) else { return }
+        sidebarGroups[index].collapsed.toggle()
+        saveLibrary()
+    }
+
+    func deleteSidebarGroup(_ id: UUID) {
+        guard sidebarGroups.contains(where: { $0.id == id }) else { return }
+        // Members always return ungrouped when a group is removed; threads are never deleted.
+        let groupedIDs = threads.filter { $0.groupID == id }.map(\.id)
+        if !groupedIDs.isEmpty {
+            updateThreads(groupedIDs) { _, thread in
+                thread.groupID = nil
+            }
+        }
+        sidebarGroups.removeAll { $0.id == id }
+        saveLibrary()
+    }
+
+    @discardableResult
+    func moveThread(_ id: UUID, toSidebarGroup groupID: UUID?) -> Bool {
+        if let groupID, sidebarGroup(groupID) == nil { return false }
+        guard let moving = thread(id), !moving.isHelper else { return false }
+        let previousGroupID = moving.groupID
+        guard previousGroupID != groupID else { return true }
+        var affectedIDs = [id]
+        collectNestedForkIDs(of: id, matchingGroup: previousGroupID, visited: [id], into: &affectedIDs)
+        updateThreads(affectedIDs) { _, entry in
+            entry.groupID = groupID
+            if entry.id == id { entry.sortOrder = nil }
+        }
+        saveLibrary()
+        return true
+    }
+
+    private func collectNestedForkIDs(of sourceID: UUID, matchingGroup expectedGroupID: UUID?, visited: Set<UUID>, into result: inout [UUID]) {
+        for candidate in threads where candidate.isStandaloneListCandidate && !candidate.isSettled && !candidate.isPinned
+            && candidate.forkedFromThreadID == sourceID && candidate.groupID == expectedGroupID
+            && !visited.contains(candidate.id) {
+            result.append(candidate.id)
+            var nextVisited = visited
+            nextVisited.insert(candidate.id)
+            collectNestedForkIDs(of: candidate.id, matchingGroup: expectedGroupID, visited: nextVisited, into: &result)
+        }
     }
 
     /// One thread, observed on its own: only a change to this thread re-renders the caller.
@@ -935,17 +1023,25 @@ final class AppModel {
     /// settled first. A helper whose parent is among them sits under that parent instead
     /// (see `helpers(of:)`); an ordinary helper whose parent is gone or archived stands
     /// on its own. Hydra heads only appear under their lead, even across projects.
-    func threads(in project: Project) -> [ChatThread] {
+    func threads(in project: Project, excludingGrouped: Bool = false) -> [ChatThread] {
+        let validGroupIDs = Set(sidebarGroups.map(\.id))
         let shown = (threadIndex.projects[project.id] ?? []).map { threads[$0] }
-            .filter(\.isStandaloneListCandidate)
+            .filter { thread in
+                guard thread.isStandaloneListCandidate else { return false }
+                if excludingGrouped, !thread.isSettled, let gid = thread.groupID, validGroupIDs.contains(gid) {
+                    return false
+                }
+                return true
+            }
         let shownIDs = Set(shown.map(\.id))
         let shownOpenIDs = Set(shown.filter { !$0.isSettled }.map(\.id))
         let visibleHeadIDs = visibleThreadModeHeadIDs(in: shown)
         let visibleForkSources = shownOpenIDs.union(visibleHeadIDs)
+        let groupByID = Dictionary(uniqueKeysWithValues: shown.map { ($0.id, effectiveGroupID(of: $0, validGroupIDs: validGroupIDs)) })
         return shown
             .filter { thread in
                 if let parent = thread.parentThreadID, shownIDs.contains(parent) { return false }
-                if isNestedFork(thread, visibleSources: visibleForkSources) { return false }
+                if isNestedFork(thread, visibleSources: visibleForkSources, groupByID: groupByID) { return false }
                 return true
             }
             .sorted { lhs, rhs in
@@ -962,10 +1058,46 @@ final class AppModel {
             }
     }
 
-    /// Standalone open, unpinned threads forked directly from `sourceID`, newest first.
+    /// Open standalone threads assigned to user-defined sidebar group `groupID`, ordered for display.
+    func threads(inSidebarGroup groupID: UUID) -> [ChatThread] {
+        guard sidebarGroup(groupID) != nil else { return [] }
+        let shown = threads.filter { $0.isStandaloneListCandidate && !$0.isSettled && $0.groupID == groupID }
+        let shownIDs = Set(shown.map(\.id))
+        let visibleSources = shownIDs.union(visibleThreadModeHeadIDs(in: shown))
+        let groupByID = Dictionary(uniqueKeysWithValues: shown.map { ($0.id, UUID?.some(groupID)) })
+        return shown
+            .filter { !isNestedFork($0, visibleSources: visibleSources, groupByID: groupByID) }
+            .sorted { lhs, rhs in
+                if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                switch (lhs.sortOrder, rhs.sortOrder) {
+                case let (left?, right?) where left != right: return left < right
+                case (nil, .some): return true
+                case (.some, nil): return false
+                default: return lhs.createdAt > rhs.createdAt
+                }
+            }
+    }
+
+    private func effectiveGroupID(of thread: ChatThread, validGroupIDs: Set<UUID>) -> UUID? {
+        guard let gid = thread.groupID, validGroupIDs.contains(gid) else { return nil }
+        return gid
+    }
+
+    /// Standalone open, unpinned threads forked directly from `sourceID`, matching the source's group.
     func forks(of sourceID: UUID) -> [ChatThread] {
-        threads
-            .filter { $0.isStandaloneListCandidate && !$0.isSettled && !$0.isPinned && $0.forkedFromThreadID == sourceID }
+        let validGroupIDs = Set(sidebarGroups.map(\.id))
+        let sourceGroup: UUID? = thread(sourceID).flatMap { src in
+            if let parentID = src.parentThreadID, let parent = thread(parentID) {
+                return effectiveGroupID(of: parent, validGroupIDs: validGroupIDs)
+            }
+            return effectiveGroupID(of: src, validGroupIDs: validGroupIDs)
+        }
+        return threads
+            .filter {
+                $0.isStandaloneListCandidate && !$0.isSettled && !$0.isPinned
+                    && $0.forkedFromThreadID == sourceID
+                    && effectiveGroupID(of: $0, validGroupIDs: validGroupIDs) == sourceGroup
+            }
             .sorted { lhs, rhs in
                 switch (lhs.sortOrder, rhs.sortOrder) {
                 case let (left?, right?) where left != right: return left < right
@@ -977,10 +1109,15 @@ final class AppModel {
     }
 
     /// Whether `thread` renders nested beneath one of `visibleSources` rather than top-level.
-    func isNestedFork(_ thread: ChatThread, visibleSources: Set<UUID>) -> Bool {
+    func isNestedFork(_ thread: ChatThread, visibleSources: Set<UUID>, groupByID: [UUID: UUID?]? = nil) -> Bool {
         guard thread.isStandaloneListCandidate, !thread.isSettled, !thread.isPinned,
-              let sourceID = thread.forkedFromThreadID else { return false }
-        return visibleSources.contains(sourceID)
+              let sourceID = thread.forkedFromThreadID, visibleSources.contains(sourceID) else { return false }
+        if let groupByID {
+            let validGroupIDs = Set(sidebarGroups.map(\.id))
+            let sourceGroup = groupByID[sourceID] ?? effectiveGroupID(of: self.thread(sourceID) ?? thread, validGroupIDs: validGroupIDs)
+            return effectiveGroupID(of: thread, validGroupIDs: validGroupIDs) == sourceGroup
+        }
+        return true
     }
 
     /// IDs of Hydra heads visibly rendered as rows under an open thread-mode parent in `parents`.
@@ -1001,9 +1138,18 @@ final class AppModel {
     @discardableResult
     func moveThread(_ id: UUID, to targetID: UUID, placeAfter: Bool) -> Bool {
         guard id != targetID, let moving = thread(id), let target = thread(targetID),
-              moving.projectID == target.projectID, let project = project(moving.projectID),
               !moving.isSettled, !target.isSettled else { return false }
-        let before = threads(in: project).filter { !$0.isSettled }.map(\.id)
+        let validGroupIDs = Set(sidebarGroups.map(\.id))
+        let movingGroup = effectiveGroupID(of: moving, validGroupIDs: validGroupIDs)
+        let targetGroup = effectiveGroupID(of: target, validGroupIDs: validGroupIDs)
+        let before: [UUID]
+        if let targetGroup, movingGroup == targetGroup {
+            before = threads(inSidebarGroup: targetGroup).map(\.id)
+        } else {
+            guard movingGroup == nil, targetGroup == nil,
+                  moving.projectID == target.projectID, let project = project(moving.projectID) else { return false }
+            before = threads(in: project, excludingGrouped: true).filter { !$0.isSettled }.map(\.id)
+        }
         var order = before
         order.removeAll { $0 == id }
         guard let index = order.firstIndex(of: targetID) else { return false }
@@ -1043,16 +1189,31 @@ final class AppModel {
         (lhs.settledAt ?? lhs.updatedAt) > (rhs.settledAt ?? rhs.updatedAt)
     }
 
-    /// Threads in the order the sidebar shows them, for keyboard navigation: each thread
-    /// followed by its helpers and un-folded nested forks.
+    /// Threads in the order the sidebar shows them, for keyboard navigation: expanded user groups first,
+    /// then each expanded project's ungrouped threads, each followed by its helpers and un-folded nested forks.
     var sidebarThreads: [ChatThread] {
         var result: [ChatThread] = []
+        let validGroupIDs = Set(sidebarGroups.map(\.id))
+        for group in orderedSidebarGroups where !group.collapsed {
+            let members = threads(inSidebarGroup: group.id)
+            let visibleSources = Set(members.map(\.id)).union(visibleThreadModeHeadIDs(in: members))
+            for member in members {
+                result.append(member)
+                if !member.foldsHelpers {
+                    for helper in helpers(of: member.id) {
+                        result.append(helper)
+                        appendNestedForks(of: helper.id, visibleSources: visibleSources, visited: [member.id, helper.id], into: &result)
+                    }
+                }
+                appendNestedForks(of: member.id, visibleSources: visibleSources, visited: [member.id], into: &result)
+            }
+        }
         for project in projects where project.isExpanded {
             let shown = (threadIndex.projects[project.id] ?? []).map { threads[$0] }
-                .filter(\.isStandaloneListCandidate)
+                .filter { $0.isStandaloneListCandidate && ($0.isSettled || $0.groupID.map { !validGroupIDs.contains($0) } ?? true) }
             let visibleSources = Set(shown.filter { !$0.isSettled }.map(\.id))
                 .union(visibleThreadModeHeadIDs(in: shown))
-            for thread in threads(in: project) {
+            for thread in threads(in: project, excludingGrouped: true) {
                 result.append(thread)
                 guard !thread.isSettled else { continue }
                 if !thread.foldsHelpers {
@@ -1390,9 +1551,7 @@ final class AppModel {
             threads.append(destination)
         }
         guard thread(intent.destinationThreadID)?.projectID == projectID else { return false }
-        var library = Library()
-        library.projects = projects
-        library.threads = threads
+        var library = buildLibrarySnapshot()
         do {
             try await DiskWriter.shared.writeOrThrow(library, to: Storage.libraryURL)
             lastLibrarySave = .now
@@ -1456,6 +1615,11 @@ final class AppModel {
         forked.hydraThreadMode = source.hydraThreadMode
         forked.singleAgentMode = source.singleAgentMode
         forked.forkedFromThreadID = source.id
+        if let sourceGroup = source.groupID, sidebarGroup(sourceGroup) != nil {
+            forked.groupID = sourceGroup
+        } else if let parentID = source.parentThreadID, let parentGroup = thread(parentID)?.groupID, sidebarGroup(parentGroup) != nil {
+            forked.groupID = parentGroup
+        }
 
         if source.foldsForks {
             updateThread(source.id) { $0.foldsForks = false }
@@ -2448,12 +2612,18 @@ final class AppModel {
         }
     }
 
+    private func buildLibrarySnapshot() -> Library {
+        var library = Library()
+        library.projects = projects
+        library.sidebarGroups = sidebarGroups
+        library.threads = threads
+        return library
+    }
+
     private func saveLibrary() {
         guard isLibraryLoaded, persistenceEnabled else { return }
         lastLibrarySave = .now
-        var library = Library()
-        library.projects = projects
-        library.threads = threads
+        let library = buildLibrarySnapshot()
         let url = Storage.libraryURL
         DiskWriter.shared.encodeAndWrite(library, to: url)
     }
@@ -2464,9 +2634,7 @@ final class AppModel {
         guard isLibraryLoaded, persistenceEnabled, !isCommittingWorkspaceArchive, !CaptureRun.isEnabled else {
             throw ProviderError.failed("Provider history changes require a persistent library.")
         }
-        var library = Library()
-        library.projects = projects
-        library.threads = threads
+        let library = buildLibrarySnapshot()
         try await DiskWriter.shared.writeOrThrow(library, to: Storage.libraryURL)
         lastLibrarySave = .now
     }
@@ -2477,9 +2645,7 @@ final class AppModel {
         persistenceEnabled = false
         saveTask?.cancel()
         saveTask = nil
-        var library = Library()
-        library.projects = projects
-        library.threads = threads
+        let library = buildLibrarySnapshot()
         if !isCommittingWorkspaceArchive { DiskWriter.shared.writeSynchronously(library, to: Storage.libraryURL) }
         for runtime in runtimes.values {
             runtime.cancelPersistence()

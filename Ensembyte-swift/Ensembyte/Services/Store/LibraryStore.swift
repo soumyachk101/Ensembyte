@@ -237,8 +237,10 @@ struct LibraryStore: Sendable {
         guard let primary else { return backup }
         var result = Library()
         let projectIDs = Set(primary.projects.map(\.id))
+        let groupIDs = Set(primary.sidebarGroups.map(\.id))
         let threadIDs = Set(primary.threads.map(\.id))
         result.projects = primary.projects + (backup?.projects ?? []).filter { !projectIDs.contains($0.id) }
+        result.sidebarGroups = primary.sidebarGroups + (backup?.sidebarGroups ?? []).filter { !groupIDs.contains($0.id) }
         result.threads = primary.threads + (backup?.threads ?? []).filter { !threadIDs.contains($0.id) }
         return result
     }
