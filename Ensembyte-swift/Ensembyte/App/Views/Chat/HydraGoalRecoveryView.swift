@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Reads a persisted Hydra checkpoint and receives chat or orphan recovery actions.
- * [OUTPUT]: Shows checkpoint state and requests read-only verification of a publication.
- * [POS]: Shares checkpoint inspection between the chat and app-wide recovery.
+ * [OUTPUT]: Shows checkpoint state, status badge, framed surface, and requests read-only verification of a publication.
+ * [POS]: Shares checkpoint inspection between the chat, Mission Control, and app-wide recovery popover.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 
@@ -9,6 +9,11 @@ import Foundation
 import SwiftUI
 
 struct HydraGoalRecoveryView: View {
+    enum SurfaceStyle: Sendable {
+        case floating
+        case embedded
+    }
+
     let checkpoint: HydraGoalCheckpoint
     var onResume: (() -> Void)? = nil
     let onCancel: () -> Void
@@ -20,7 +25,9 @@ struct HydraGoalRecoveryView: View {
     var onInspect: (@MainActor () async -> Bool)? = nil
     var onPreserve: (() -> Void)? = nil
     var isWorking = false
+    var surface: SurfaceStyle = .floating
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isInspecting = false
     @State private var isConfirmingCancel = false
 
@@ -31,14 +38,18 @@ struct HydraGoalRecoveryView: View {
                 Spacer(minLength: 0)
                 actions
             }
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 summary
                 actions
             }
         }
         .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .popover(isPresented: $isInspecting) { details }
+        .modifier(RecoveryCardSurfaceModifier(surface: surface, needsAttention: checkpoint.requiresRecovery))
+        .accessibilityElement(children: .contain)
+        .popover(isPresented: $isInspecting) {
+            details
+                .presentedChrome()
+        }
         .confirmationDialog("Cancel this Hydra goal?", isPresented: $isConfirmingCancel) {
             Button("Cancel goal", role: .destructive, action: onCancel)
             Button("Keep goal", role: .cancel) {}
@@ -61,46 +72,85 @@ struct HydraGoalRecoveryView: View {
         return "Hydra goal"
     }
 
+    private var statusBadge: (label: String, color: Color) {
+        if checkpoint.requiresRecovery { return ("Needs review", Chrome.warning) }
+        if checkpoint.isCancelled { return ("Cancelled", Chrome.danger) }
+        if checkpoint.isComplete { return ("Complete", Chrome.success) }
+        if checkpoint.isTerminal { return ("Ended", Chrome.secondaryText) }
+        if checkpoint.isPaused { return ("Paused", Chrome.warning) }
+        return ("Active", Chrome.accent)
+    }
+
+    private var titleAccent: Color {
+        if checkpoint.requiresRecovery { return Chrome.warning }
+        if checkpoint.isCancelled { return Chrome.danger }
+        return Chrome.primaryText
+    }
+
     private var summary: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Label(title, systemImage: checkpoint.requiresRecovery ? "exclamationmark.triangle" : "point.3.connected.trianglepath.dotted")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(checkpoint.requiresRecovery ? Chrome.danger : Chrome.primaryText)
-                .accessibilityAddTraits(.isHeader)
+        let badge = statusBadge
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Label(title, systemImage: checkpoint.requiresRecovery ? "exclamationmark.triangle.fill" : "point.3.connected.trianglepath.dotted")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(titleAccent)
+                    .accessibilityAddTraits(.isHeader)
+
+                Text(verbatim: badge.label)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(badge.color)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule(style: .continuous).fill(badge.color.opacity(0.14)))
+            }
             Text(checkpoint.objective)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Chrome.primaryText.opacity(0.9))
                 .lineLimit(2)
             if checkpoint.requiresRecovery {
                 Text(onPreserve == nil ? "Review interrupted operations before resuming." : "Review interrupted operations in the checkpoint.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Chrome.secondaryText)
             }
         }
         .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title), \(badge.label)")
+        .accessibilityValue(checkpoint.objective)
     }
 
     private var actions: some View {
         HStack(spacing: 8) {
             Button("Inspect checkpoint") {
                 if let onInspect {
-                    Task { isInspecting = await onInspect() }
+                    Task {
+                        let open = await onInspect()
+                        withAnimation(HydraRecoveryMotion.animation(reduceMotion: reduceMotion)) {
+                            isInspecting = open
+                        }
+                    }
                 } else {
-                    isInspecting.toggle()
+                    withAnimation(HydraRecoveryMotion.animation(reduceMotion: reduceMotion)) {
+                        isInspecting.toggle()
+                    }
                 }
             }
+            .accessibilityHint("Shows tasks, worktree paths, and publication status in this checkpoint.")
             if let onPreserve {
                 Button("Preserve work", action: onPreserve)
+                    .accessibilityHint("Keeps worktrees and editor drafts on disk without modifying git state.")
             }
             if let onResume, checkpoint.isPaused || checkpoint.requiresRecovery {
                 Button("Resume", action: onResume)
                     .disabled(checkpoint.requiresRecovery || checkpoint.isCancelled
                               || (checkpoint.isTerminal && !checkpoint.isComplete))
+                    .accessibilityHint("Resumes this Hydra goal from the saved checkpoint.")
             } else if let onPause, !checkpoint.isTerminal {
                 Button("Pause", action: onPause)
+                    .accessibilityHint("Pauses active Hydra dispatch at the next boundary.")
             }
             if !checkpoint.isCancelled && !checkpoint.isTerminal {
                 Button("Cancel goal") { isConfirmingCancel = true }
+                    .accessibilityHint("Stops pending work while keeping existing worktrees for inspection.")
             }
             if isWorking { ProgressView().controlSize(.small).accessibilityLabel("Reading Hydra journal") }
         }
@@ -268,6 +318,33 @@ private struct HydraPublicationRecoveryRow: View {
         Task { @MainActor in
             verificationFailed = !(await action(publication.operation.id, suppliedURL))
             isVerifying = false
+        }
+    }
+}
+
+private struct RecoveryCardSurfaceModifier: ViewModifier {
+    let surface: HydraGoalRecoveryView.SurfaceStyle
+    let needsAttention: Bool
+
+    func body(content: Content) -> some View {
+        let rim = needsAttention ? Chrome.warning.opacity(0.28) : Chrome.overlay(0.09)
+        switch surface {
+        case .floating:
+            content.floatingGlass(
+                RoundedRectangle(cornerRadius: 16, style: .continuous),
+                tint: needsAttention ? Chrome.warning.opacity(0.08) : nil,
+                rim: rim
+            )
+        case .embedded:
+            content
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Chrome.overlay(0.04))
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(rim, lineWidth: 1)
+                }
         }
     }
 }

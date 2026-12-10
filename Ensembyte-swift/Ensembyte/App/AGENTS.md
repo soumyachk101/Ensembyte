@@ -23,7 +23,9 @@
 - Browser/ owns the in-app browser state and presentation.
 - Captures/ supplies app capture modes and fixtures.
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
-- Views/RootView.swift hosts the selected chat, prebuilds only eligible existing runtimes, retires evicted columns, and supplies Mission Control with the enclosing scroll view.
+- Views/RootView.swift hosts the selected chat, prebuilds only eligible existing runtimes, retires evicted columns, clears the empty detail view for the recovery bar, and supplies Mission Control with the enclosing scroll view.
+- Views/HydraRecoveryBanner.swift derives orphaned Hydra recovery counts, summaries, collapse/auto-expand state, Reduce Motion geometry, and VoiceOver metadata, and renders the floating/inset Liquid Glass recovery bar and `.presentedChrome()` review popover.
+- Views/Chat/HydraGoalRecoveryView.swift renders persisted Hydra checkpoints with `.floating` Liquid Glass or `.embedded` card framing, crisp status badges, `.presentedChrome()` inspection popovers, Reduce Motion support, and VoiceOver traits/hints.
 - Views/Chat/HydraMissionControlView.swift routes live and orphan goal controls, moves keyboard and VoiceOver focus to selected dependency headers, respects Reduce Motion, and revalidates worktree reveals through AppModel immediately before opening Finder.
 - Views/Chat/HydraMissionControlSnapshot.swift indexes checkpoint dependencies, derives task state summaries, scopes task selection and keyboard traversal, validates ownership-bound worktree reveal paths, and matches orphan recovery checkpoints.
 - Views/Chat/ArtifactFilePreview.swift checks the owning thread's workspace and renders bounded text, raster images, and keyboard/VoiceOver-navigable PDF pages from authorized bytes.
