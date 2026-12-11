@@ -4,10 +4,10 @@
 - AntiSlopPolicy.swift defines output style guidance for provider prompts.
 - AutoSwitchPolicy.swift selects eligible fallback accounts (enforcing headroom and backend limit-reached flags), tracks rate-limit cooldowns, and builds sanitized hop chains with follow-up, attachment-count, and unmerged-checkout awareness without ping-pong loops.
 - Browser.swift validates browser addresses and routes links to the browser panel.
-- ContinuationCheckpoint.swift records account-bound waits, claims, and authorized manual or automatic handoff intents.
+- ContinuationCheckpoint.swift records account-bound waits and send claims. Manual handoffs name a destination thread. Automatic handoffs can retain the source thread ID.
 - FileChangeSummary.swift counts file changes for turn summaries.
 - GitHub.swift defines GitHub resource, authentication, pre-compiled redaction rules, and safe error models.
-- Hydra.swift defines Hydra configuration, head records, landing checkpoint metadata (`HydraLanding`), checkpoint/contention ownership rules (`HydraMergeOwnership`), delegation briefs, verified direct-PR merge and report prompt policies, and prompt admission.
+- Hydra.swift defines Hydra configuration, head records, landing checkpoint metadata (`HydraLanding`), checkpoint/contention ownership rules (`HydraMergeOwnership`), delegation briefs, auto-merge-gated project wording, manual publishing with user-requested direct PR merges, verified direct-PR merge and report prompt policies, and prompt admission.
 - HydraCandidateVerification.swift binds locally approved commands and observed results to the exact candidate, target, and project.
 - HydraCookbook.swift defines provider and model recipes for Hydra pairs.
 - HydraDelegationStream.swift decodes legacy delegation entries as they arrive.

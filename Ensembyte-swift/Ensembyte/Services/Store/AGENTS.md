@@ -6,7 +6,7 @@
 - LocalSearchIndex.swift commits source stamps and text together in a bounded SQLite cache and returns only matching identifiers.
 - LocalSearchService.swift refreshes committed transcripts and authorized artifact bytes, removes obsolete scopes, and reads redacted excerpts from matching revisions.
 - LibraryStore.swift validates and versions library snapshots (projects, sidebar groups, and threads), preserves prior revisions, and restores selected recovery candidates.
-- Storage.swift writes turn evidence and thread heads under a record lock. It rejects stale snapshot writers and preserves the stored continuation checkpoint. DiskWriter exposes the same lock for goals. Local search reads bounded committed revisions and observes changes after head writes or deletes.
+- Storage.swift writes turn evidence and thread heads under a record lock. It rejects stale snapshot writers and preserves the stored continuation checkpoint. It consumes an in-place switch draft and records its replacement turn in one transaction. DiskWriter exposes the same lock for goals. Local search reads bounded committed revisions and observes changes after head writes or deletes.
 - TokenLedger.swift aggregates local provider usage and persists daily token spend.
 
 - WorkspaceImportJournal.swift tracks pending import writes and reconciles them against the committed library.

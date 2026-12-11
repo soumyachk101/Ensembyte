@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses local storage paths, LibraryStore, timeline values, attachment metadata, and Darwin file locks.
- * [OUTPUT]: Exposes library recovery, versioned thread transactions, committed search snapshots, attachment storage, and record locks.
+ * [OUTPUT]: Exposes library recovery, versioned thread transactions, in-place handoff drafts, committed search snapshots, attachment storage, and record locks.
  * [POS]: Coordinates persistence for App without reading application state.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -754,6 +754,11 @@ final class DiskWriter: Sendable {
         return queue.sync { writeThread(snapshot) }
     }
 
+    func claimHandoffTurn(_ snapshot: ThreadSave, consuming intent: ContinuationHandoffIntent) -> Bool {
+        forgetPrefetchedThread(snapshot.head.threadID)
+        return queue.sync { writeThread(snapshot, checkpoint: .consumeHandoff(intent)) }
+    }
+
     func writeThreadDurably(_ snapshot: ThreadSave) async -> Bool {
         forgetPrefetchedThread(snapshot.head.threadID)
         return await read { [self] in writeThread(snapshot) }
@@ -800,6 +805,16 @@ final class DiskWriter: Sendable {
         return await read { [self] in
             (try? withThreadLock(id) {
                 let url = threadURL(id)
+                if intent.continuesInSourceThread {
+                    guard let data = try LibraryStore.readRegularFile(url) else { return false }
+                    var head = try JSONDecoder.storage.decode(ThreadDocument.self, from: data)
+                    guard head.threadID == id, head.continuationCheckpoint?.pendingHandoff == intent,
+                          head.handoffDraft == nil || head.handoffDraft == intent else { return false }
+                    head.handoffDraft = intent
+                    head.handoffVisitedAccountIDs = intent.visitedAccountIDs
+                    try JSONEncoder.storage.encode(head).write(to: url, options: .atomic)
+                    return true
+                }
                 if let existing = try LibraryStore.readRegularFile(url) {
                     let head = try storedHead(in: existing, for: id)
                     return head.handoffDraft == nil || head.handoffDraft == intent
@@ -819,6 +834,12 @@ final class DiskWriter: Sendable {
                 guard let data = try LibraryStore.readRegularFile(url) else { return false }
                 var head = try JSONDecoder.storage.decode(ThreadDocument.self, from: data)
                 guard head.threadID == id, head.handoffDraft == intent else { return false }
+                if intent.continuesInSourceThread {
+                    guard head.continuationCheckpoint?.approvedHandoff == intent,
+                          head.continuationCheckpoint?.pendingHandoff == nil else { return false }
+                    head.continuationCheckpoint = nil
+                    head.handoffVisitedAccountIDs = intent.visitedAccountIDs
+                }
                 head.handoffDraft = nil
                 try JSONEncoder.storage.encode(head).write(to: url, options: .atomic)
                 return true
@@ -841,6 +862,7 @@ final class DiskWriter: Sendable {
     private enum CheckpointWrite {
         case preserve
         case replace(ContinuationCheckpoint?)
+        case consumeHandoff(ContinuationHandoffIntent)
     }
 
     private func writeThread(_ snapshot: ThreadSave, checkpoint: CheckpointWrite = .preserve) -> Bool {
@@ -864,6 +886,7 @@ final class DiskWriter: Sendable {
                     stored = nil
                 }
 
+                head.handoffDraft = stored?.handoffDraft
                 switch checkpoint {
                 case .preserve:
                     head.continuationCheckpoint = stored?.continuationCheckpoint
@@ -872,8 +895,13 @@ final class DiskWriter: Sendable {
                         errors.withLock { $0[url] = "The persisted continuation checkpoint changed." }
                         return false
                     }
+                case .consumeHandoff(let intent):
+                    guard intent.continuesInSourceThread, intent.sourceThreadID == id,
+                          stored?.handoffDraft == intent, stored?.continuationCheckpoint?.approvedHandoff == intent,
+                          stored?.continuationCheckpoint?.pendingHandoff == nil else { return false }
+                    head.handoffDraft = nil
+                    head.continuationCheckpoint = nil
                 }
-                head.handoffDraft = stored?.handoffDraft
                 // A runtime advances its own revision or takes over the head it loaded.
                 if let intended = head.saveRevision {
                     if let committed = stored?.saveRevision, committed.writerID == intended.writerID {

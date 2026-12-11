@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The umbrella version tracks cross-project work. Each subproject (Ensembyte-swift,
 Ensembyte-rust) keeps its own changelog for platform-specific changes.
 
+## [1.1.30] - 2026-12-11
+
+Ensembyte 1.1.30 adds same-thread automatic account failover so opt-in usage-limit switches continue directly in the originating chat transcript rather than opening a separate thread, alongside Hydra manual-publication prompt wording refinements (`AutoContinue`, `ThreadRuntime`, `AppModel`, `ContinuationCheckpoint`, `Storage`, `Hydra`, `SettingsView`).
+
+### macOS Updates (`Ensembyte-swift/`)
+- **Same-Thread Automatic Account Handoff (`AutoContinue.swift`, `ThreadRuntime.swift`, `AppModel.swift`, `ContinuationCheckpoint.swift`, `Storage.swift`)**: Allows auto-started `ContinuationHandoffIntent` values to retain `sourceThreadID` (`continuesInSourceThread`), retires the exhausted session and rebinds the replacement account in place (`bindAutomaticHandoff`), atomically claims the next turn while consuming `handoffDraft` and `continuationCheckpoint` via `DiskWriter.claimHandoffTurn`, scopes provider item IDs (`transcriptID(for:)`) across replacement turns, preserves same-thread recovery semantics on wakeup reconciliation, and expands `AutoSwitchAccountTests`.
+- **Hydra Manual-Publish Wording & Settings Copy (`Hydra.swift`, `AppSettings.swift`, `SettingsView.swift`, `HydraTaskSchedulingTests.swift`)**: Gates project-checkout publication wording in `HydraPrompts.projectRule(_:autoMerges:)` with `manualPublishRule` when `autoMerges` is off and updates **Auto-switch account on usage limit** copy in `ConversationSettingsSection`.
+
 ## [1.1.29] - 2026-12-10
 
 Ensembyte 1.1.29 delivers the six-part sidebar overhaul—nested thread/head forking, user-defined collapsible groups with drag-and-drop, Reduce Motion-aware animations, full VoiceOver and keyboard navigation, a prominent live **Running** section, and opt-in transient auto-pinning—alongside the Liquid Glass Hydra orphan checkpoint recovery banner and popover (`PRs #159, #160, #163, #164, #165, #166, #167`).

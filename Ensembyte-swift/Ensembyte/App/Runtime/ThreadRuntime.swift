@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider sessions, lifecycle gates, DiskWriter, and workspace services.
- * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, dispatches opt-in automatic and project-scoped manual account handoffs safely (with attachments and reverse-scanned limit notice matching), forwards auto-merge verification requirements into Hydra head report turns, and scopes Mission Control actions to the displayed goal.
+ * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, replaces the account session on automatic failover, dispatches project-scoped manual handoffs with attachments, forwards auto-merge verification requirements into Hydra head report turns, and scopes Mission Control actions to the displayed goal.
  * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -240,7 +240,7 @@ final class ThreadRuntime {
     private var persistedHandoffDraft: ContinuationHandoffIntent?
     private(set) var lastLimitSelectionGeneration: UInt64 = 0
     private(set) var isContinuingStoppedThread = false
-    @ObservationIgnored private var autoHandoffDispatched = false
+    @ObservationIgnored private var dispatchingHandoff: ContinuationHandoffIntent?
     @ObservationIgnored private var writingContinuation = false
     @ObservationIgnored private var continuationWriteUnconfirmed = false
     private(set) var phase: RuntimePhase = .idle
@@ -919,7 +919,8 @@ final class ThreadRuntime {
         // Transcript and library writes commit separately. Hold a restored queue if
         // either document indicates an interruption.
         if case .claimed = continuationCheckpoint?.state { return }
-        guard turns.last?.status != .interrupted else { return }
+        guard turns.last?.status != .interrupted,
+              continuationCheckpoint?.approvedHandoff?.continuesInSourceThread != true else { return }
         flushFollowUpsIfIdle()
     }
 
@@ -1229,17 +1230,25 @@ final class ThreadRuntime {
 
     func discardHandoffDraft() async {
         let previous = draft
+        let handoff = persistedHandoffDraft
+        let clearsComposer = handoff?.continuesInSourceThread != true
+            || previous.text == handoff?.draftText && previous.attachments.isEmpty
         guard await clearPersistedHandoffDraft() else {
             app?.showToast("The recovered draft could not be discarded.")
             return
         }
-        if draft == previous { draft = ComposerDraft() }
+        if draft == previous, clearsComposer { draft = ComposerDraft() }
     }
 
     private func clearPersistedHandoffDraft() async -> Bool {
         guard let intent = persistedHandoffDraft else { return true }
         guard await DiskWriter.shared.clearHandoffDraft(intent) else { return false }
-        if persistedHandoffDraft == intent { persistedHandoffDraft = nil }
+        if persistedHandoffDraft == intent {
+            persistedHandoffDraft = nil
+            if intent.continuesInSourceThread, continuationCheckpoint?.approvedHandoff == intent {
+                continuationCheckpoint = nil
+            }
+        }
         return true
     }
 
@@ -1671,12 +1680,14 @@ final class ThreadRuntime {
         text: String, attachments: [Attachment], hydraHeads: [Int]? = nil,
         hydraBrief: Bool = false, hydraTimeoutReport: Bool = false, continuationTurnID: UUID? = nil,
         explicitGraphFollowUp: Bool = false, queuedFollowUp: FollowUpPrompt? = nil,
-        providerPromptOverride: String? = nil, isPausedResume: Bool = false
+        providerPromptOverride: String? = nil, isPausedResume: Bool = false,
+        handoff: ContinuationHandoffIntent? = nil
     ) async {
         // A new turn must not race a provider-side archive. This wait occurs before
         // claiming the idle runtime, and the same session is restored before sending.
         await providerHistoryOperation?.value
         await ensureLoaded()
+        if let handoff, !canSendHandoffTurn(handoff) { return }
         guard !historyWriteBlocked else {
             finishUnstartedGraphHead(hydraBrief: hydraBrief, hydraTimeoutReport: hydraTimeoutReport, reason: "The head's saved history is read-only.")
             return
@@ -1732,7 +1743,13 @@ final class ThreadRuntime {
                 return
             }
         }
-        if continuationTurnID == nil, persistedHandoffDraft != nil {
+        let inPlaceHandoff = persistedHandoffDraft.flatMap { $0.continuesInSourceThread ? $0 : nil }
+        if let inPlaceHandoff {
+            guard canSendHandoffTurn(inPlaceHandoff) else {
+                if handoff == nil, draft.isEmpty { draft = ComposerDraft(text: text, attachments: attachments) }
+                return
+            }
+        } else if continuationTurnID == nil, persistedHandoffDraft != nil {
             guard await clearPersistedHandoffDraft(), phase == .idle, thread == initialThread else {
                 if draft.isEmpty { draft = ComposerDraft(text: text, attachments: attachments) }
                 app.showToast("The recovered draft could not be prepared for sending.")
@@ -1752,6 +1769,11 @@ final class ThreadRuntime {
         if let continuationTurnID { turn.id = continuationTurnID }
         let userItem = TimelineItem(turnID: turn.id, content: .user(UserMessage(text: text, attachments: attachments, hydraHeads: hydraHeads, hydraBrief: hydraBrief ? true : nil, isPausedResume: isPausedResume ? true : nil)))
         turn.userItemID = userItem.id
+        if let inPlaceHandoff, !claimHandoffTurn(turn, userItem: userItem, consuming: inPlaceHandoff) {
+            if draft.isEmpty { draft = ComposerDraft(text: text, attachments: attachments) }
+            app.showToast("The account continuation could not be saved for sending.")
+            return
+        }
         turns.append(turn)
         saveRevision += 1
         currentTurnID = turn.id
@@ -1938,7 +1960,7 @@ final class ThreadRuntime {
             // spends the one delivery.
             var injectedContinuation = false
             let continuationEpoch = sessionEpoch
-            if let continuation, continuationDelivery.isPending, SlashCommand.name(in: text) == nil {
+            if let continuation, handoffVisitedAccountIDs.isEmpty, continuationDelivery.isPending, SlashCommand.name(in: text) == nil {
                 prompt = continuation.prompt + "\n\n" + prompt
                 injectedContinuation = true
             }
@@ -3624,6 +3646,13 @@ final class ThreadRuntime {
         appendNotice(.info, "\(name) picked the work back up after a background task finished.")
     }
 
+    /// A replacement session can reuse an item ID from a turn already in the local transcript.
+    private func transcriptID(for providerID: String) -> String {
+        guard !handoffVisitedAccountIDs.isEmpty, let turnID = turnIDForNewRows,
+              let existing = entryIndex[providerID], existing.turnID != turnID else { return providerID }
+        return "\(turnID.uuidString)/\(providerID)"
+    }
+
     private func handle(_ event: ProviderEvent) {
         if opensTurnAfterFinish {
             deferredBackgroundTurnEvents.append(event)
@@ -3664,22 +3693,24 @@ final class ThreadRuntime {
         case .backgroundTasks(let descriptions):
             backgroundTasks = descriptions
         case .messageDelta(let id, let text):
-            queueDelta(id, .message, text)
+            queueDelta(transcriptID(for: id), .message, text)
         case .messageCompleted(let id, let text):
             flushDeltas()
-            completeMessage(id, text: text)
+            completeMessage(transcriptID(for: id), text: text)
         case .reasoningDelta(let id, let text):
-            queueDelta(id, .reasoning, text)
+            queueDelta(transcriptID(for: id), .reasoning, text)
         case .reasoningCompleted(let id, let text):
             flushDeltas()
-            completeReasoning(id, text: text)
-        case .toolStarted(let id, let call):
+            completeReasoning(transcriptID(for: id), text: text)
+        case .toolStarted(let providerID, let call):
+            let id = transcriptID(for: providerID)
             flushDeltas()
             upsertTool(id, call)
             if call.kind == .command { watchCommand(id, call) }
         case .toolOutput(let id, let text):
-            queueDelta(id, .toolOutput, text)
-        case .toolUpdated(let id, let update):
+            queueDelta(transcriptID(for: id), .toolOutput, text)
+        case .toolUpdated(let providerID, let update):
+            let id = transcriptID(for: providerID)
             flushDeltas()
             applyToolUpdate(id, update)
             if let entry = entryIndex[id], case .tool(let call) = entry.item.content,
@@ -3687,16 +3718,17 @@ final class ThreadRuntime {
                 settleCommand(id)
             }
         case .planDelta(let id, let text):
-            queueDelta(id, .plan, text)
+            queueDelta(transcriptID(for: id), .plan, text)
         case .planCompleted(let id, let markdown):
             flushDeltas()
-            completePlan(id, markdown: markdown)
+            completePlan(transcriptID(for: id), markdown: markdown)
         case .todos(let steps):
             upsertTodos(steps)
         case .artifact(let artifact):
             upsertArtifact(artifact)
-        case .approval(let request):
+        case .approval(var request):
             guard phase == .running, let turnID = currentTurnID, session?.isRunning == true else { break }
+            if let itemID = request.toolItemID { request.toolItemID = transcriptID(for: itemID) }
             let interruption = RuntimeSavedProviderRequests.recording(request, in: providerInterruption(for: turnID))
             setProviderInterruption(interruption, for: turnID)
             if persistenceEnabled, !commitProviderSnapshot() {
@@ -5827,24 +5859,78 @@ final class ThreadRuntime {
         await startTurn(text: AutoContinue.continueMessage, attachments: [], continuationTurnID: id)
     }
 
-    /// Dispatches a persisted automatic-switch handoff turn once on an empty destination thread.
-    func sendHandoffTurnIfReady(attachments: [Attachment] = []) async {
+    /// Retires the exhausted account's event generation before publishing the replacement binding.
+    func bindAutomaticHandoff(_ intent: ContinuationHandoffIntent) -> Bool {
+        guard let app, let thread, intent.continuesInSourceThread, intent.sourceThreadID == threadID,
+              let checkpoint = continuationCheckpoint, checkpoint.pendingHandoff == intent,
+              turns.last?.id == checkpoint.sourceTurnID, turns.last?.status == .failed,
+              phase == .idle, !isReverting, !isRecoveringProviderTurn, !thread.isArchived,
+              !thread.isHydraHead, !app.autoContinue.hasActiveHydraTeam(threadID),
+              thread.provider == intent.destinationProvider,
+              let account = app.providers.accounts.account(intent.destinationAccountID),
+              account.provider == thread.provider, app.providers.isLiveAccount(account) else { return false }
+        if continuationOwner == checkpoint.owner {
+            releaseSession(stop: true)
+            app.updateThread(threadID) {
+                $0.providerAccountID = intent.destinationAccountID
+                $0.providerAccountPrincipal = intent.destinationPrincipal
+                $0.providerSessionID = nil
+                $0.providerResumeAt = nil
+            }
+            usage = nil
+        } else {
+            // Recovery can find the library already rebound and the draft still pending.
+            guard thread.providerAccountID == intent.destinationAccountID,
+                  thread.providerAccountPrincipal == intent.destinationPrincipal,
+                  thread.providerSessionID == nil else { return false }
+        }
+        persistedHandoffDraft = intent
+        handoffVisitedAccountIDs = intent.visitedAccountIDs
+        if draft.isEmpty { draft.text = intent.draftText }
+        consumeFollowUpsAfterHandoff()
+        return true
+    }
+
+    func canSendHandoffTurn(_ intent: ContinuationHandoffIntent) -> Bool {
+        guard phase == .idle, !isReverting, !isRecoveringProviderTurn, !historyWriteBlocked,
+              persistedHandoffDraft == intent, intent.autoStart, intent.destinationThreadID == threadID,
+              let thread, !thread.isArchived, thread.provider == intent.destinationProvider,
+              thread.providerAccountID == intent.destinationAccountID else { return false }
+        if intent.continuesInSourceThread {
+            guard let checkpoint = continuationCheckpoint,
+                  intent.destinationPrincipal == nil || thread.providerAccountPrincipal == intent.destinationPrincipal else { return false }
+            return checkpoint.approvedHandoff == intent && checkpoint.pendingHandoff == nil
+                && turns.last?.id == checkpoint.sourceTurnID && turns.last?.status == .failed
+        }
+        return turns.isEmpty && !hasSentPrompts
+    }
+
+    /// Commit the new local turn and consume its draft together, before the provider sees the prompt.
+    private func claimHandoffTurn(_ turn: TurnRecord, userItem: TimelineItem, consuming intent: ContinuationHandoffIntent) -> Bool {
+        saveRevision += 1
+        var snapshot = snapshotForSave()
+        snapshot.head.turns.append(turn)
+        snapshot.head.items.append(userItem)
+        snapshot.head.itemPositions?[userItem.id] = (itemPositions.values.max() ?? 0) + 1
+        guard DiskWriter.shared.claimHandoffTurn(snapshot, consuming: intent) else { return false }
+        acknowledgeSave(snapshot)
+        persistedHandoffDraft = nil
+        continuationCheckpoint = nil
+        return true
+    }
+
+    func sendHandoffTurnIfReady(attachments: [Attachment] = [], expected: ContinuationHandoffIntent? = nil) async {
         await ensureLoaded()
-        guard !autoHandoffDispatched, phase == .idle, !isReverting, !isRecoveringProviderTurn,
-              !historyWriteBlocked, turns.isEmpty, !hasSentPrompts,
-              let thread, !thread.isArchived,
-              let handoff = persistedHandoffDraft, handoff.autoStart,
-              handoff.destinationThreadID == threadID,
-              thread.providerAccountID == handoff.destinationAccountID,
-              thread.provider == handoff.destinationProvider else { return }
+        guard let handoff = persistedHandoffDraft, expected == nil || expected == handoff,
+              dispatchingHandoff != handoff, canSendHandoffTurn(handoff) else { return }
         let outgoing = handoff.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !outgoing.isEmpty || !attachments.isEmpty else { return }
-        autoHandoffDispatched = true
-        draft = ComposerDraft()
-        await startTurn(text: outgoing, attachments: attachments)
-        if turns.isEmpty, persistedHandoffDraft == handoff {
-            autoHandoffDispatched = false
+        dispatchingHandoff = handoff
+        defer { if dispatchingHandoff == handoff { dispatchingHandoff = nil } }
+        if !handoff.continuesInSourceThread || draft.text == handoff.draftText && draft.attachments.isEmpty {
+            draft = ComposerDraft()
         }
+        await startTurn(text: outgoing, attachments: attachments, handoff: handoff)
     }
 
     private var hydraAllowsAutomaticContinuation: Bool {
@@ -6023,6 +6109,7 @@ final class ThreadRuntime {
     var holdsOnlyPersistedState: Bool {
         isQuiescent
             && session == nil
+            && continuationCheckpoint?.approvedHandoff?.continuesInSourceThread != true
             && draft.isEmpty && followUpEdit == nil && messageEdit == nil
             && approvals.isEmpty && questions.isEmpty
             && hydraLanding == nil && !isHydraMerging && headBudget == nil

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation identifiers and dates, provider account capabilities, and GitHubError redaction.
- * [OUTPUT]: Persists continuation waits, send claims, and approved unsent handoff intents.
+ * [OUTPUT]: Persists continuation waits, send claims, and approved handoffs to a new thread or a replacement account on the source thread.
  * [POS]: Supplies source transitions and shared draft metadata for ThreadDocument.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -19,6 +19,8 @@ struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
     let visitedAccountIDs: [UUID]
     let destinationPrincipal: ProviderAccountPrincipal?
 
+    var continuesInSourceThread: Bool { destinationThreadID == sourceThreadID }
+
     private enum CodingKeys: String, CodingKey {
         case sourceThreadID, sourceCheckpointID, destinationThreadID, destinationAccountID
         case destinationProvider, draftText, autoStart, visitedAccountIDs, destinationPrincipal
@@ -28,7 +30,7 @@ struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
           destinationAccountID: UUID, destinationProvider: ProviderKind, draftText: String,
           autoStart: Bool = false, visitedAccountIDs: [UUID] = [],
           destinationPrincipal: ProviderAccountPrincipal? = nil) {
-        guard destinationThreadID != sourceThreadID, destinationProvider.supportsAccounts,
+        guard destinationThreadID != sourceThreadID || autoStart, destinationProvider.supportsAccounts,
               draftText.utf8.count <= 17_000,
               !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               Self.sanitized(draftText) == draftText,

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses account-bound limit events, persisted thread checkpoints, live provider account status, active Hydra state, and a clock.
- * [OUTPUT]: Switches automatically to an unvisited signed-in account with headroom when opted in, executes explicit manual account continuation for stopped threads, or schedules/reconciles same-account waits without ping-pong loops.
+ * [OUTPUT]: Continues automatic account switches on the originating thread, creates separate threads for manual handoffs, and reconciles pending switches and same-account waits.
  * [POS]: Owns continuation timers, automatic failover selection, manual continuation, and handoff consent in the app runtime.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -27,6 +27,10 @@ final class AutoContinue {
 
     func isHandoffInFlight(for threadID: UUID) -> Bool {
         activeHandoffThreadIDs.contains(threadID)
+    }
+
+    func hasPendingWork(for threadID: UUID) -> Bool {
+        waitTokens[threadID] != nil || isHandoffInFlight(for: threadID)
     }
 
     private struct LimitSignal {
@@ -498,9 +502,10 @@ final class AutoContinue {
 
         let completedTools = completedToolCount(in: runtime, turnID: note.sourceTurnID)
         let unmergedFiles = app.hydraUnmergedFileCount(of: threadID)
-        guard let destID = await executeHandoff(
+        guard await executeHandoff(
             runtime: runtime,
             threadID: threadID,
+            destinationThreadID: threadID,
             sourceThread: currentThread,
             project: project,
             baseCheckpoint: baseCheckpoint,
@@ -517,18 +522,20 @@ final class AutoContinue {
             notifyLimit: true,
             playSwitchedSound: true,
             forceSelectDestination: false
-        ) else {
+        ) != nil else {
+            if let checkpoint = runtime.continuationCheckpoint,
+               checkpoint.pendingHandoff?.continuesInSourceThread == true {
+                showRecovery(threadID, checkpoint: checkpoint, message: "The account switch could not be saved. Review this thread before continuing.")
+                return true
+            }
             return false
         }
         reservationTransferredToTurn = true
         let sourceID = threadID
         let fallbackID = fallback.id
-        Task { @MainActor [weak self, weak app] in
+        Task { @MainActor [weak self] in
             defer { self?.releaseSwitchAccount(fallbackID, sourceThreadID: sourceID) }
-            guard let self, let app, app.thread(destID)?.isArchived == false else { return }
-            let destination = app.runtime(for: destID)
-            await destination.ensureLoaded()
-            await destination.sendHandoffTurnIfReady()
+            await runtime.sendHandoffTurnIfReady()
         }
         return true
     }
@@ -649,6 +656,7 @@ final class AutoContinue {
             guard let destID = await self.executeHandoff(
                 runtime: runtime,
                 threadID: threadID,
+                destinationThreadID: UUID(),
                 sourceThread: currentThread,
                 project: project,
                 baseCheckpoint: baseCheckpoint,
@@ -678,6 +686,7 @@ final class AutoContinue {
     private func executeHandoff(
         runtime: ThreadRuntime,
         threadID: UUID,
+        destinationThreadID: UUID,
         sourceThread: ChatThread,
         project: Project,
         baseCheckpoint: ContinuationCheckpoint,
@@ -728,7 +737,7 @@ final class AutoContinue {
             gitState: gitState
         ).intent(
             to: destination.id,
-            destinationThreadID: UUID(),
+            destinationThreadID: destinationThreadID,
             objective: objective,
             remaining: remaining,
             sourceProviderSessionID: baseCheckpoint.providerSessionID,
@@ -753,12 +762,12 @@ final class AutoContinue {
             forceSelectDestination: forceSelectDestination
         )
         guard created else {
-            if !destinationExistedBefore, let currentApp = self.app, currentApp.thread(intent.destinationThreadID) != nil {
+            if !intent.continuesInSourceThread, !destinationExistedBefore, let currentApp = self.app, currentApp.thread(intent.destinationThreadID) != nil {
                 currentApp.delete(intent.destinationThreadID, removeWorktree: false)
             }
             return nil
         }
-        runtime.consumeFollowUpsAfterHandoff()
+        if !intent.continuesInSourceThread { runtime.consumeFollowUpsAfterHandoff() }
         notice(threadID, .info, noticeMessage, checkpoint: runtime.continuationCheckpoint ?? committed)
         if playSwitchedSound {
             let played = app.playSoundCue(.accountSwitched)
@@ -803,19 +812,18 @@ final class AutoContinue {
         guard let app, intent.sourceThreadID == runtime.threadID, checkpoint.approvedHandoff == intent else { return false }
         if checkpoint.pendingHandoff == nil {
             guard app.thread(intent.destinationThreadID) != nil else { return false }
-            if intent.autoStart, forceSelectDestination || app.selectedThreadID == nil || app.selectedThreadID == intent.sourceThreadID {
+            if !intent.continuesInSourceThread, intent.autoStart, forceSelectDestination || app.selectedThreadID == nil || app.selectedThreadID == intent.sourceThreadID {
                 app.selectedThreadID = intent.destinationThreadID
             }
             return true
         }
-        let sourceWasSelected = forceSelectDestination || app.selectedThreadID == nil || app.selectedThreadID == intent.sourceThreadID
         guard await app.ensureHandoffDestination(intent, projectID: projectID) else { return false }
         var completed = checkpoint
         guard completed.markHandoffDraftCreated(destinationThreadID: intent.destinationThreadID) else { return false }
         let recorded = await runtime.writeContinuation(completed, replacing: checkpoint)
         if recorded {
             outcomes[runtime.threadID] = .handedOff(intent.destinationThreadID)
-            if intent.autoStart, sourceWasSelected {
+            if !intent.continuesInSourceThread, intent.autoStart, forceSelectDestination || app.selectedThreadID == nil || app.selectedThreadID == intent.sourceThreadID {
                 app.selectedThreadID = intent.destinationThreadID
             }
         }
@@ -839,7 +847,7 @@ final class AutoContinue {
     ) async {
         let destination = app.runtime(for: intent.destinationThreadID)
         await destination.ensureLoaded()
-        guard destination.turns.isEmpty, destination.hasHandoffDraft,
+        guard destination.canSendHandoffTurn(intent),
               let destThread = app.thread(intent.destinationThreadID), !destThread.isArchived else { return }
         guard let destAccount = app.providers.accounts.account(intent.destinationAccountID),
               destAccount.provider == intent.destinationProvider,
@@ -878,7 +886,7 @@ final class AutoContinue {
                 return
             }
         }
-        await destination.sendHandoffTurnIfReady()
+        await destination.sendHandoffTurnIfReady(expected: intent)
     }
 
     func reconcile(_ threadIDs: [UUID], afterWake: Bool = false) async {
@@ -895,6 +903,7 @@ final class AutoContinue {
             guard let restored = await Storage.readContinuation(id),
                   waitTokens[id] == nil, let source = app.thread(id), !source.isArchived else { continue }
             if let intent = restored.pendingHandoff {
+                if intent.continuesInSourceThread, !app.settings.autoSwitchAccountOnLimit { continue }
                 let runtime = app.runtime(for: id)
                 await runtime.ensureLoaded()
                 guard runtime.continuationCheckpoint == restored else { continue }
@@ -904,7 +913,7 @@ final class AutoContinue {
             if let intent = restored.approvedHandoff, intent.autoStart,
                app.settings.autoSwitchAccountOnLimit,
                let destThread = app.thread(intent.destinationThreadID),
-               !destThread.isArchived, destThread.lastStatus == nil {
+               !destThread.isArchived, intent.continuesInSourceThread || destThread.lastStatus == nil {
                 await dispatchVerifiedAutoStart(intent: intent, projectID: source.projectID, app: app)
             }
             switch restored.state {

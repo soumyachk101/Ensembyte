@@ -528,7 +528,7 @@ struct ConversationSettingsSection: View {
                     SettingsSwitch(label: "Continue after a usage limit", isOn: $settings.autoContinueAfterLimit)
                 }
                 ChromeRowDivider()
-                ChromeRow(title: "Auto-switch account on usage limit", detail: "When another signed-in account of the same provider has headroom, opens a new thread on that account and continues automatically") {
+                ChromeRow(title: "Auto-switch account on usage limit", detail: "Continue this chat on another signed-in account of the same provider when it has quota available") {
                     SettingsSwitch(label: "Auto-switch account on usage limit", isOn: $settings.autoSwitchAccountOnLimit)
                 }
                 ChromeRowDivider()

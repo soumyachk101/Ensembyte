@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses AutoSwitchPolicy, AccountCooldownTracker, AutoSwitchDraftBuilder, AutoContinue, AppModel, ThreadRuntime, and local multi-account Codex fixtures.
- * [OUTPUT]: Verifies fallback selection, cooldowns, hop/ping-pong prevention, secret sanitization, settings persistence, auto-handoff turn execution, and crash recovery.
+ * [OUTPUT]: Verifies fallback selection, cooldowns, hop/ping-pong prevention, secret sanitization, settings persistence, same-thread transcript and sidebar continuity, and idempotent handoff recovery.
  * [POS]: Covers unit and integration invariants for automatic account switching on provider usage limits.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -179,6 +179,23 @@ final class AutoSwitchAccountTests: XCTestCase {
         XCTAssertEqual(Set(merged).count, ContinuationHandoffIntent.maxVisitedAccounts)
     }
 
+    func testSameThreadHandoffRequiresAutoStartAndSurvivesRoundTrip() throws {
+        let origin = UUID()
+        let checkpoint = UUID()
+        let sourceAccount = UUID()
+        let replacement = UUID()
+        func intent(autoStart: Bool) -> ContinuationHandoffIntent? {
+            .init(sourceThreadID: origin, sourceCheckpointID: checkpoint, destinationThreadID: origin,
+                  destinationAccountID: replacement, destinationProvider: .codex, draftText: "Finish the task",
+                  autoStart: autoStart, visitedAccountIDs: [sourceAccount])
+        }
+
+        XCTAssertNil(intent(autoStart: false))
+        let automatic = try XCTUnwrap(intent(autoStart: true))
+        XCTAssertEqual(try JSONDecoder().decode(ContinuationHandoffIntent.self,
+                                                from: JSONEncoder().encode(automatic)), automatic)
+    }
+
     func testHandoffIntentCodableDefaultsAndRejectsLoopingVisitedAccounts() throws {
         let sourceThreadID = UUID()
         let checkpointID = UUID()
@@ -343,7 +360,7 @@ final class AutoSwitchAccountTests: XCTestCase {
     // MARK: - Integration Tests (AutoContinue + AppModel + ThreadRuntime + Storage)
 
     @MainActor
-    func testAutoSwitchOnUsageLimitHandsOffAndAutoStartsTurnOnSecondAccount() async throws {
+    func testAutomaticSwitchRecordsReplacementReplyOnceInOriginalTranscript() async throws {
         let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 18)])
         defer { fixture.cleanUp() }
 
@@ -365,7 +382,16 @@ final class AutoSwitchAccountTests: XCTestCase {
         let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
         let session = try await runtime.codexSessionForVoice()
         fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Identify the lexer states")
+        runtime.rehearse(.messageCompleted(id: "reply-82", text: "There are three states."))
+        runtime.rehearse(.turnCompleted(status: .completed, error: nil))
+        let firstTurnFinished = await fixture.eventually { !runtime.isRunning }
+        XCTAssertTrue(firstTurnFinished)
+        let originalItems = runtime.entries.map(\.item)
         runtime.rehearseTurn("Refactor the lexer state machine")
+        let originalTurns = runtime.turns.map(\.id)
+        let originalThreads = fixture.app.threads.map(\.id)
+        runtime.draft.text = "An unsent edit"
 
         let reset = Date.now.addingTimeInterval(900)
         session.onEvent?(.usageLimit(resetsAt: reset))
@@ -382,28 +408,36 @@ final class AutoSwitchAccountTests: XCTestCase {
         guard case .handedOff(let destinationID)? = fixture.app.autoContinue.outcomes[runtime.threadID] else {
             return XCTFail("Expected .handedOff outcome")
         }
-        XCTAssertNotEqual(destinationID, runtime.threadID)
-        XCTAssertEqual(fixture.app.selectedThreadID, destinationID)
-        XCTAssertEqual(fixture.app.thread(destinationID)?.providerAccountID, fixture.accounts[1].id)
+        XCTAssertEqual(destinationID, runtime.threadID)
+        XCTAssertEqual(fixture.app.selectedThreadID, runtime.threadID)
         XCTAssertEqual(fixture.app.providers.accounts.activeAccount(for: .codex)?.id, fixture.accounts[1].id)
 
-        let destinationCompleted = await fixture.eventually {
-            let dest = fixture.app.runtime(for: destinationID)
-            return dest.turns.count == 1 && !dest.isRunning && dest.turns.last?.status == .completed
+        let completed = await fixture.eventually {
+            runtime.turns.count == 3 && !runtime.isRunning && runtime.turns.last?.status == .completed
         }
-        XCTAssertTrue(destinationCompleted)
+        XCTAssertTrue(completed)
+        await fixture.app.autoContinue.reconcile([runtime.threadID])
+        XCTAssertEqual(fixture.app.thread(runtime.threadID)?.providerAccountID, fixture.accounts[1].id)
+        XCTAssertEqual(fixture.app.thread(runtime.threadID)?.providerSessionID, "fixture-s-82")
+        XCTAssertEqual(fixture.app.threads.map(\.id), originalThreads)
+        XCTAssertEqual(Array(runtime.turns.map(\.id).prefix(2)), originalTurns)
+        XCTAssertEqual(Array(runtime.entries.map(\.item).prefix(originalItems.count)), originalItems)
+        XCTAssertTrue(runtime.sentPrompts.contains("Refactor the lexer state machine"))
+        XCTAssertEqual(runtime.draft.text, "An unsent edit")
         XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
         XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
-        XCTAssertFalse(fixture.app.runtime(for: destinationID).hasHandoffDraft)
-        XCTAssertEqual(fixture.app.runtime(for: destinationID).handoffVisitedAccountIDs, [fixture.accounts[0].id])
-
-        let persistedDest = await Storage.readDocument(destinationID)
-        XCTAssertNil(persistedDest?.document.handoffDraft)
-        XCTAssertEqual(persistedDest?.document.handoffVisitedAccountIDs, [fixture.accounts[0].id])
-
-        let sourceCheckpoint = await Storage.readContinuation(runtime.threadID)
-        XCTAssertEqual(sourceCheckpoint?.state, .cancelled)
-        XCTAssertNil(sourceCheckpoint?.pendingHandoff)
+        let persisted = await Storage.readDocument(runtime.threadID)
+        let document = try XCTUnwrap(persisted?.document)
+        XCTAssertEqual(document.threadID, runtime.threadID)
+        XCTAssertEqual(document.turns.map(\.id), runtime.turns.map(\.id))
+        XCTAssertEqual(document.handoffVisitedAccountIDs, [fixture.accounts[0].id])
+        XCTAssertNil(document.handoffDraft)
+        let replies = document.items.filter {
+            if case .assistant(let message) = $0.content { return message.text == "Reply from account 82" }
+            return false
+        }
+        XCTAssertEqual(replies.count, 1)
+        XCTAssertEqual(replies.first?.turnID, runtime.turns.last?.id)
     }
 
     @MainActor
@@ -426,7 +460,7 @@ final class AutoSwitchAccountTests: XCTestCase {
         let firstSwitchDone = await fixture.eventually {
             if case .handedOff(let dest)? = fixture.app.autoContinue.outcomes[runtime1.threadID] {
                 let r = fixture.app.runtime(for: dest)
-                return r.turns.count == 1 && !r.isRunning
+                return r.turns.count == 2 && !r.isRunning
             }
             return false
         }
@@ -434,6 +468,7 @@ final class AutoSwitchAccountTests: XCTestCase {
         guard case .handedOff(let thread2ID)? = fixture.app.autoContinue.outcomes[runtime1.threadID] else {
             return XCTFail("Expected first handoff")
         }
+        XCTAssertEqual(thread2ID, runtime1.threadID)
         XCTAssertEqual(fixture.app.thread(thread2ID)?.providerAccountID, fixture.accounts[1].id)
 
         // Make account 0 appear low-usage on disk again; visitedAccountIDs must still block ping-pong back to account 0!
@@ -451,7 +486,7 @@ final class AutoSwitchAccountTests: XCTestCase {
         let secondSwitchDone = await fixture.eventually {
             if case .handedOff(let dest)? = fixture.app.autoContinue.outcomes[thread2ID] {
                 let r = fixture.app.runtime(for: dest)
-                return r.turns.count == 1 && !r.isRunning
+                return r.turns.count == 4 && !r.isRunning
             }
             return false
         }
@@ -459,6 +494,7 @@ final class AutoSwitchAccountTests: XCTestCase {
         guard case .handedOff(let thread3ID)? = fixture.app.autoContinue.outcomes[thread2ID] else {
             return XCTFail("Expected second handoff to account 2")
         }
+        XCTAssertEqual(thread3ID, runtime1.threadID)
         XCTAssertEqual(fixture.app.thread(thread3ID)?.providerAccountID, fixture.accounts[2].id)
         XCTAssertEqual(
             fixture.app.runtime(for: thread3ID).handoffVisitedAccountIDs,
@@ -596,6 +632,45 @@ final class AutoSwitchAccountTests: XCTestCase {
         XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
     }
 
+    @MainActor
+    func testReconcilePendingSameThreadSwitchStartsReplacementOnce() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 12)])
+        defer { fixture.cleanUp() }
+        fixture.app.settings.autoSwitchAccountOnLimit = false
+        fixture.app.settings.autoContinueAfterLimit = false
+        let origin = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await origin.codexSessionForVoice()
+        fixture.persistSession(session, runtime: origin)
+        origin.rehearseTurn("Recover this turn")
+        origin.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached"))
+        let stopped = await fixture.eventually { !origin.isRunning }
+        XCTAssertTrue(stopped)
+        let owner = try XCTUnwrap(origin.continuationOwner)
+        let sourceTurn = try XCTUnwrap(origin.turns.last?.id)
+        var checkpoint = ContinuationCheckpoint(
+            id: UUID(), sourceTurnID: sourceTurn, provider: .codex, accountID: owner.accountID,
+            providerSessionID: owner.providerSessionID, waitDeadline: nil, expiresAt: nil, principal: owner.principal
+        )
+        let intent = try XCTUnwrap(ContinuationHandoffIntent(
+            sourceThreadID: origin.threadID, sourceCheckpointID: checkpoint.id, destinationThreadID: origin.threadID,
+            destinationAccountID: fixture.accounts[1].id, destinationProvider: .codex, draftText: "Recover this turn",
+            autoStart: true, visitedAccountIDs: [fixture.accounts[0].id]
+        ))
+        XCTAssertNotNil(checkpoint.approveHandoff(intent, expectedOwner: owner))
+        let saved = await origin.writeContinuation(checkpoint, replacing: nil)
+        XCTAssertTrue(saved)
+        fixture.app.settings.autoSwitchAccountOnLimit = true
+        let threadIDs = fixture.app.threads.map(\.id)
+        await fixture.app.autoContinue.reconcile([origin.threadID])
+        let completed = await fixture.eventually { !origin.isRunning && origin.turns.last?.status == .completed }
+        XCTAssertTrue(completed)
+        await fixture.app.autoContinue.reconcile([origin.threadID])
+        XCTAssertEqual(origin.turns.count, 2)
+        XCTAssertEqual(origin.turns.first?.id, sourceTurn)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+        XCTAssertEqual(fixture.app.threads.map(\.id), threadIDs)
+    }
+
     func testSelectFallbackRejectsStaleUsageProbeFailuresAndDuplicateIdentities() {
         let now = Date(timeIntervalSinceReferenceDate: 10_000)
         let source = ProviderAccount(id: UUID(), provider: .codex, home: nil, name: "Source", email: "alice@example.com", addedAt: now)
@@ -674,7 +749,7 @@ final class AutoSwitchAccountTests: XCTestCase {
         let handedOff = await fixture.eventually {
             if case .handedOff(let dest)? = fixture.app.autoContinue.outcomes[runtime.threadID] {
                 let destRuntime = fixture.app.runtime(for: dest)
-                return destRuntime.turns.count == 1 && !destRuntime.isRunning
+                return destRuntime.turns.count == 2 && !destRuntime.isRunning
             }
             return false
         }
@@ -690,6 +765,46 @@ final class AutoSwitchAccountTests: XCTestCase {
             }
             XCTAssertTrue(userTexts.joined(separator: "\n").contains("Then verify schema checksums"))
         }
+    }
+
+    @MainActor
+    func testNavigationDuringAutomaticSwitchKeepsFocusAndRoutesReplyToOrigin() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 15)])
+        defer { fixture.cleanUp() }
+        fixture.app.settings.autoSwitchAccountOnLimit = true
+        let other = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let origin = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await origin.codexSessionForVoice()
+        fixture.persistSession(session, runtime: origin)
+        let originalIDs = fixture.app.threads.map(\.id)
+        let home = URL(fileURLWithPath: try XCTUnwrap(fixture.accounts[1].home))
+        let hold = home.appending(path: ".hold-usage-read")
+        try Data().write(to: hold)
+        defer { try? FileManager.default.removeItem(at: hold) }
+
+        origin.rehearseTurn("Continue the background task")
+        session.onEvent?(.usageLimit(resetsAt: Date.now.addingTimeInterval(600)))
+        origin.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached"))
+        let switching = await fixture.eventually {
+            FileManager.default.fileExists(atPath: home.appending(path: ".usage-read-started").path)
+        }
+        XCTAssertTrue(switching)
+        XCTAssertTrue(fixture.app.autoContinue.isHandoffInFlight(for: origin.threadID))
+        fixture.app.selectedThreadID = other.threadID
+        try FileManager.default.removeItem(at: hold)
+
+        let completed = await fixture.eventually { origin.turns.last?.status == .completed && !origin.isRunning }
+        XCTAssertTrue(completed)
+        XCTAssertEqual(fixture.app.selectedThreadID, other.threadID)
+        XCTAssertEqual(fixture.app.providers.accounts.activeAccount(for: .codex)?.id, fixture.accounts[0].id)
+        XCTAssertEqual(fixture.app.thread(origin.threadID)?.providerAccountID, fixture.accounts[1].id)
+        XCTAssertEqual(fixture.app.threads.map(\.id), originalIDs)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+        XCTAssertEqual(origin.entries.filter {
+            if case .assistant(let message) = $0.item.content { return message.text == "Reply from account 82" }
+            return false
+        }.count, 1)
+        XCTAssertTrue(other.entries.isEmpty)
     }
 
     @MainActor
@@ -713,7 +828,7 @@ final class AutoSwitchAccountTests: XCTestCase {
 
         let handedOff = await fixture.eventually {
             if case .handedOff(let dest)? = fixture.app.autoContinue.outcomes[background.threadID] {
-                return fixture.app.runtime(for: dest).turns.count == 1 && !fixture.app.runtime(for: dest).isRunning
+                return fixture.app.runtime(for: dest).turns.count == 2 && !fixture.app.runtime(for: dest).isRunning
             }
             return false
         }
@@ -1277,7 +1392,7 @@ final class AutoSwitchAccountTests: XCTestCase {
                     return false
                 }
                 let dest = fixture.app.runtime(for: destID)
-                return dest.turns.count == 1 && !dest.isRunning && dest.turns.last?.status == .completed
+                return destID == source.threadID && dest.turns.count == 2 && !dest.isRunning && dest.turns.last?.status == .completed
             }
         }
         XCTAssertTrue(allSwitchedAndCompleted)
@@ -1511,7 +1626,7 @@ final class AutoSwitchAccountTests: XCTestCase {
         let handedOff = await fixture.eventually {
             if case .handedOff(let dest)? = fixture.app.autoContinue.outcomes[lead.threadID] {
                 let r = fixture.app.runtime(for: dest)
-                return r.turns.count == 1 && !r.isRunning && r.turns.last?.status == .completed
+                return dest == lead.threadID && r.turns.count == 2 && !r.isRunning && r.turns.last?.status == .completed
             }
             return false
         }
@@ -1821,6 +1936,10 @@ final class AutoSwitchAccountTests: XCTestCase {
                         result=$(printf '{"account":{"type":"chatgpt"},"userId":"%s"}' "$subject")
                     fi ;;
                 *'"method":"account/rateLimits/read"'*)
+                    if [ -f "$CODEX_HOME/.hold-usage-read" ]; then
+                        touch "$CODEX_HOME/.usage-read-started"
+                        while [ -f "$CODEX_HOME/.hold-usage-read" ]; do sleep 0.02; done
+                    fi
                     if [ "$limit_flag" = "1" ]; then
                         result=$(printf '{"ordinaryUsageAllowed":false,"rateLimits":{"planType":"team","rateLimitReachedType":"workspace_member_credits_depleted","primary":{"usedPercent":%s,"windowDurationMins":300,"resetsAt":1800003600}}}' "$percent")
                     else
@@ -1839,6 +1958,7 @@ final class AutoSwitchAccountTests: XCTestCase {
             fi
             printf '{"id":%s,"result":%s}\n' "$request_id" "$result"
             if [ "$completes" = true ]; then
+                printf '{"method":"item/completed","params":{"threadId":"fixture-s-%s","item":{"id":"reply-%s","type":"agentMessage","text":"Reply from account %s"}}}\n' "$account" "$account" "$account"
                 printf '{"method":"turn/completed","params":{"threadId":"fixture-s-%s","turn":{"id":"fixture-turn-%s","status":"completed"}}}\n' "$account" "$account"
             fi
         done

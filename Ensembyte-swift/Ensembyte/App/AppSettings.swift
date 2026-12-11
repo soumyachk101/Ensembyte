@@ -304,8 +304,7 @@ final class AppSettings {
         didSet { defaults.set(autoContinueAfterLimit, forKey: Key.autoContinueAfterLimit) }
     }
 
-    /// When another signed-in account of the same provider has quota headroom and a turn hits
-    /// a usage limit, opens a new thread on that account and carries on automatically.
+    /// Continues the limited thread on another signed-in account of the same provider with available quota.
     var autoSwitchAccountOnLimit: Bool {
         didSet { defaults.set(autoSwitchAccountOnLimit, forKey: Key.autoSwitchAccountOnLimit) }
     }

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host modes.
- * [OUTPUT]: Coordinates projects, user-defined sidebar groups, per-project chat restoration, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals. Publishes idle runtime evictions and delivers fixed-copy native thread notifications.
+ * [OUTPUT]: Coordinates projects, user-defined sidebar groups, per-project chat restoration, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals. Persists replacement account bindings on the originating chat. Publishes idle runtime evictions and delivers fixed-copy native thread notifications.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision. Startup and refresh reconcile the Hydra inventory before maintenance.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -1401,7 +1401,7 @@ final class AppModel {
               // queue that no shared list carries is checked here.
               runtime.followUps.isEmpty,
               runtime.holdsOnlyPersistedState, !sessionsToRelease.contains(id),
-              autoContinue.resumesAt[id] == nil, terminals.sessions(for: id).isEmpty,
+              !autoContinue.hasPendingWork(for: id), terminals.sessions(for: id).isEmpty,
               !children(of: id).contains(where: {
                   $0.hydra?.status == .running || existingRuntime(for: $0.id)?.isRunning == true
               }) else { return false }
@@ -1549,9 +1549,14 @@ final class AppModel {
             guard existing.projectID == projectID else { return false }
         }
         guard await DiskWriter.shared.prepareHandoffDestination(intent), project(projectID) != nil else { return false }
-        let sourceAccountID = thread(intent.sourceThreadID)?.providerAccountID
-        let sourceWasSelected = selectedThreadID == nil || selectedThreadID == intent.sourceThreadID
-        if thread(intent.destinationThreadID) == nil {
+        let sourceAccountID = intent.continuesInSourceThread
+            ? existingRuntime(for: intent.sourceThreadID)?.continuationCheckpoint?.accountID
+            : thread(intent.sourceThreadID)?.providerAccountID
+        if intent.continuesInSourceThread {
+            guard thread(intent.sourceThreadID)?.projectID == projectID,
+                  let runtime = existingRuntime(for: intent.sourceThreadID),
+                  runtime.bindAutomaticHandoff(intent) else { return false }
+        } else if thread(intent.destinationThreadID) == nil {
             let source = intent.autoStart ? thread(intent.sourceThreadID) : nil
             var destination = ChatThread(projectID: projectID, provider: intent.destinationProvider,
                                          model: source?.model ?? providers.defaultModel(for: intent.destinationProvider)?.id,
@@ -1580,7 +1585,7 @@ final class AppModel {
         do {
             try await DiskWriter.shared.writeOrThrow(library, to: Storage.libraryURL)
             lastLibrarySave = .now
-            if intent.autoStart, sourceWasSelected,
+            if intent.autoStart, selectedThreadID == intent.sourceThreadID || selectedThreadID == nil,
                let activeID = providers.accounts.activeAccount(for: intent.destinationProvider)?.id,
                activeID == sourceAccountID {
                 providers.accounts.select(intent.destinationAccountID)

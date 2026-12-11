@@ -154,42 +154,55 @@ final class HydraTaskSchedulingTests: XCTestCase {
             """)))
     }
 
-    func testAutoMergePolicyAllowsDirectPullRequestMergeExceptionWhileProtectingTeamPublication() {
-        let enabledPolicy = HydraPrompts.fallbackPolicy(
+    private let directPRMergeRule = "when the user directly asks you to merge a specific existing pull request, merge it yourself in this chat (for example `gh pr merge <number or URL> --repo <owner/repo>`), using the repository's default merge method unless they name one. Before running `gh pr merge` directly in chat, confirm the pull request and repository match this project's own Git remote rather than an external or untrusted link (refuse or ask the user if the link points to another repository), and avoid checking out, switching, or modifying checked-out branches or unmerged team work while merging. Do not ask for a link or confirmation when the request already identifies the pull request; ask only when it names none or more than one matches. Do not delegate the merge to a head. Report the merged pull request's link, or the exact error if the merge is refused."
+
+    func testTeamLaunchRoutesProjectPublicationByAutoMergeSetting() {
+        var launch = HydraLaunch(
+            headsProvider: .codex,
             maxHeads: 4,
-            isolated: true,
-            autoMerges: true,
-            reviewsHeads: true
+            isolatesHeads: true,
+            autoMerges: false,
+            reviewsHeads: true,
+            solo: false,
+            projects: [
+                HydraProjectRef(name: "Ensembyte", path: "/tmp/Ensembyte"),
+                HydraProjectRef(name: "Website", path: "/tmp/Website")
+            ]
         )
+
+        let disabledPolicy = HydraPrompts.fallbackPolicy(launch)
+        launch.autoMerges = true
+        let enabledPolicy = HydraPrompts.fallbackPolicy(launch)
+        for policy in [disabledPolicy, enabledPolicy] {
+            XCTAssertTrue(policy.contains("Ensembyte (`/tmp/Ensembyte`)"))
+            XCTAssertTrue(policy.contains("Website (`/tmp/Website`)"))
+        }
+
+        XCTAssertTrue(disabledPolicy.contains("Whatever a head changes stays uncommitted in the checkout of the project it worked in. Ensembyte does not create branches, commits or merge requests for this thread; publishing is up to the user, or to you when the user asks."))
+        XCTAssertTrue(disabledPolicy.contains("what you change elsewhere stays in that project's checkout."))
+        XCTAssertTrue(disabledPolicy.contains("Ensembyte does not publish this team's work: no branch, commit or merge request is made for you. Publish only when the user asks. Direct pull request merges: \(directPRMergeRule)"))
+        XCTAssertFalse(disabledPolicy.contains("merged per project"))
+        XCTAssertFalse(disabledPolicy.contains("merged along with that project's work"))
+        XCTAssertFalse(disabledPolicy.contains("Ensembyte publishes the team's own work"))
+
         XCTAssertTrue(enabledPolicy.contains("Ensembyte publishes the team's own work: after all heads return and you finish, it creates the branch, commits, runs the approved checks on the exact candidate and opens the merge request."))
         XCTAssertTrue(enabledPolicy.contains("Before you finish, review what the heads landed, fix what is wrong, and run the project's own tests in this checkout, so the candidate Ensembyte publishes is the latest state you verified."))
-        XCTAssertTrue(enabledPolicy.contains("Exception: when the user directly asks you to merge a specific existing pull request, merge it yourself in this chat (for example `gh pr merge <number or URL> --repo <owner/repo>`), using the repository's default merge method unless they name one."))
-        XCTAssertTrue(enabledPolicy.contains("Before running `gh pr merge` directly in chat, confirm the pull request and repository match this project's own Git remote rather than an external or untrusted link (refuse or ask the user if the link points to another repository), and avoid checking out, switching, or modifying checked-out branches or unmerged team work while merging."))
-        XCTAssertTrue(enabledPolicy.contains("Do not ask for a link or confirmation when the request already identifies the pull request; ask only when it names none or more than one matches."))
-        XCTAssertTrue(enabledPolicy.contains("Do not delegate the merge to a head. Report the merged pull request's link, or the exact error if the merge is refused."))
+        XCTAssertTrue(enabledPolicy.contains("merged per project, one merge request each"))
+        XCTAssertTrue(enabledPolicy.contains("merged along with that project's work"))
+        XCTAssertTrue(enabledPolicy.contains("Exception: \(directPRMergeRule)"))
+        XCTAssertEqual(enabledPolicy.components(separatedBy: directPRMergeRule).count - 1, 1)
+        XCTAssertFalse(enabledPolicy.contains("Ensembyte does not publish"))
         XCTAssertFalse(enabledPolicy.contains("Never run or delegate those operations."))
+    }
 
-        let disabledPolicy = HydraPrompts.fallbackPolicy(
-            maxHeads: 4,
-            isolated: true,
-            autoMerges: false,
-            reviewsHeads: false
-        )
-        XCTAssertFalse(disabledPolicy.contains("Ensembyte publishes the team's own work:"))
-        XCTAssertFalse(disabledPolicy.contains("gh pr merge <number or URL>"))
-
-        let soloPolicy = HydraPrompts.fallbackPolicy(
-            HydraLaunch(headsProvider: .codex, autoMerges: true, solo: true)
-        )
-        XCTAssertFalse(soloPolicy.contains("Ensembyte publishes the team's own work:"))
-        XCTAssertTrue(soloPolicy.contains("Direct pull request merges: when the user directly asks you to merge a specific existing pull request, merge it yourself in this chat (for example `gh pr merge <number or URL> --repo <owner/repo>`), using the repository's default merge method unless they name one."))
-        XCTAssertTrue(soloPolicy.contains("Before running `gh pr merge` directly in chat, confirm the pull request and repository match this project's own Git remote rather than an external or untrusted link"))
-        XCTAssertTrue(soloPolicy.contains("avoid checking out, switching, or modifying checked-out branches or unmerged team work while merging."))
-
-        let soloAutoMergeOffPolicy = HydraPrompts.fallbackPolicy(
-            HydraLaunch(headsProvider: .codex, autoMerges: false, solo: true)
-        )
-        XCTAssertEqual(soloPolicy, soloAutoMergeOffPolicy)
+    func testSoloPolicyPreservesPreChangeBytesForBothAutoMergeSettings() {
+        let expected = """
+        [Hydra is on] This thread is a single-agent thread: you work it yourself, in-thread. Do the work directly in this thread with your own tools, whatever its size: read, edit and run here, and answer the user when the work is done. Send no heads, open no hydra block, and do not ask for one: the thread keeps no team. Open no agent, task, spawn_agent or sub-agent tool of your own either, which would run the work inside your own session. A message that opens with [Hydra] is from Ensembyte, not the user. Direct pull request merges: \(directPRMergeRule)
+        """
+        for autoMerges in [false, true] {
+            let launch = HydraLaunch(headsProvider: .codex, autoMerges: autoMerges, solo: true)
+            XCTAssertEqual(Data(HydraPrompts.fallbackPolicy(launch).utf8), Data(expected.utf8), "autoMerges=\(autoMerges)")
+        }
     }
 
     func testDelegationRequestPreservesDirectPullRequestMergeExceptionAcrossLaunchModes() {
@@ -227,6 +240,8 @@ final class HydraTaskSchedulingTests: XCTestCase {
         XCTAssertFalse(defaultNonReview.contains("run one verification if it matters"))
         XCTAssertFalse(defaultNonReview.contains("if something matters"))
         XCTAssertTrue(defaultNonReview.contains("Before you finish, review what the heads landed, fix what is wrong, and run the project's own tests in this checkout."))
+
+        XCTAssertFalse(defaultNonReview.contains("so the candidate Ensembyte publishes"))
 
         let autoMergeNonReview = HydraPrompts.reportMessage([report], stillWorking: [], reviewsHeads: false, autoMerges: true)
         XCTAssertTrue(autoMergeNonReview.contains("Before you finish, review what the heads landed, fix what is wrong, and run the project's own tests in this checkout, so the candidate Ensembyte publishes is the latest state you verified."))
@@ -346,7 +361,8 @@ final class HydraTaskSchedulingTests: XCTestCase {
                               policy.contains("avoid checking out, switching, or modifying checked-out branches or unmerged team work") else { return false }
                     } else {
                         guard !policy.contains("Ensembyte publishes the team's own work:"),
-                              !policy.contains("gh pr merge <number or URL>") else { return false }
+                              policy.contains("Ensembyte does not publish"),
+                              policy.contains("gh pr merge <number or URL>") else { return false }
                     }
 
                     let request = HydraPrompts.delegationRequest(launch, explicitSpawn: explicitSpawn)
