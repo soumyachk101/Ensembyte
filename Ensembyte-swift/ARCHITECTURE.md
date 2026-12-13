@@ -297,7 +297,7 @@ Each provider adapter tracks its own quota state:
 - **DeepSeek** — API key credit balance.
 - **Command Code** — usage also tracked via API key credits.
 
-In Ensembyte for macOS, the effort slider fuses the lead's model and the heads' model into a single control when Hydra is active.
+The macOS composer and Models settings use the same effort slider. `EffortScale` orders the levels the provider advertises and preserves their wire values. For models with fewer than two distinct levels, Quick and Thorough add a preference to the outgoing prompt. Balanced leaves it unchanged. The thread stores guidance separately from native effort. The transcript keeps the original message.
 
 ---
 
@@ -320,7 +320,7 @@ Lead agent (your chat)
 - Each head runs in its own copy of the project (a git worktree).
 - A Hydra pair configures the lead's model and the heads' model independently.
 - The pair can cross providers: a strong lead on one, quick heads on another.
-- One effort slider controls both the lead and the heads.
+- The paired slider adjusts the lead. The caption shows the heads’ effort. An explicit worker setting takes precedence over inherited effort.
 - Heads can be queued (run one at a time) or launched in parallel.
 - The lead's floating panel shows each head's status, tool calls, and token spend.
 

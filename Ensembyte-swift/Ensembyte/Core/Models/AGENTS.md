@@ -5,6 +5,7 @@
 - AutoSwitchPolicy.swift selects eligible fallback accounts (enforcing headroom and backend limit-reached flags), tracks rate-limit cooldowns, and builds sanitized hop chains with follow-up, attachment-count, and unmerged-checkout awareness without ping-pong loops.
 - Browser.swift validates browser addresses and routes links to the browser panel.
 - ContinuationCheckpoint.swift records account-bound waits and send claims. Manual handoffs name a destination thread. Automatic handoffs can retain the source thread ID.
+- EffortScale.swift orders distinct provider levels through Max, Ultra and Persistent. It separates an unknown default from a selection and scopes Quick or Thorough guidance to ordinary prompts.
 - FileChangeSummary.swift counts file changes for turn summaries.
 - GitHub.swift defines GitHub resource, authentication, pre-compiled redaction rules, and safe error models.
 - Hydra.swift defines Hydra configuration, head records, landing checkpoint metadata (`HydraLanding`), checkpoint/contention ownership rules (`HydraMergeOwnership`), delegation briefs, auto-merge-gated project wording, manual publishing with user-requested direct PR merges, verified direct-PR merge and report prompt policies, and prompt admission.
@@ -15,7 +16,7 @@
 - HydraTaskScheduler.swift validates dependencies and reserves capacity for live attempts.
 - IDECodeAnalysis.swift reuses line lexer state and emits UTF-16 syntax and outline ranges for a bounded native editor buffer.
 - LicenseNotice.swift defines authoritative `AppContact` endpoints, nonisolated `LicenseNoticeStore`, fenced-code-aware `TrademarkNoticeParser`, and strict canonical `LicenseContactRouter` URL/email validation.
-- Library.swift defines persistent projects, user-defined sidebar groups (`SidebarGroup`), and threads (including `handoffSourceThreadID` lineage across continuation switches, `forkedFromThreadID`, `groupID`, and `expandsForks` / `foldsForks` fold state). Legacy thread records can supply interruption evidence for older turns.
+- Library.swift defines persistent projects, user-defined sidebar groups (`SidebarGroup`), and threads (including optional effort guidance separate from native effort, `handoffSourceThreadID` lineage across continuation switches, `forkedFromThreadID`, `groupID`, and `expandsForks` / `foldsForks` fold state). Legacy thread records can supply interruption evidence for older turns.
 - MCP.swift defines MCP transport, catalog, and connection models.
 - MCPCatalog.swift declares supported MCP server catalog entries.
 - MCPCustom.swift validates user-configured MCP servers.

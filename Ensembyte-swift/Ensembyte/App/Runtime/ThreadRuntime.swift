@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses provider sessions, lifecycle gates, DiskWriter, and workspace services.
+ * [INPUT]: Uses provider sessions, EffortScale, lifecycle gates, DiskWriter, and workspace services.
  * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, replaces the account session on automatic failover, dispatches project-scoped manual handoffs with attachments, forwards auto-merge verification requirements into Hydra head report turns, and scopes Mission Control actions to the displayed goal.
- * [POS]: Provides the per-thread runtime facade and delegates event admission to lifecycle gates.
+ * [POS]: Binds native effort at launch and dispatch. Restricts guided effort to ordinary outbound prompts. Delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -1910,6 +1910,12 @@ final class ThreadRuntime {
                 app.providers.commands[ProviderRegistry.commandKey(thread.provider, directory: directory)]?.first { $0.name == name }
             }
             var prompt = providerPromptOverride ?? text
+            // কেবল পাঠানোর কপিতে নির্দেশনা দিন। রিজিউম, হ্যান্ডঅফ আর Hydra-র নিজস্ব বার্তা অপরিবর্তিত থাকে।
+            if let guidance = thread.effortGuidance, providerPromptOverride == nil, !isPausedResume,
+               hydraHeads == nil, !hydraBrief, !hydraTimeoutReport, !isFinalReport,
+               continuationTurnID == nil, handoff == nil {
+                prompt = EffortScale(app.effortOption(for: thread)).prompt(text, guidance: guidance)
+            }
             let files = attachments.filter { !$0.isImage }
             if !files.isEmpty {
                 prompt += "\n\nAttached files:\n" + files.map { "- \($0.path)" }.joined(separator: "\n")
@@ -2030,7 +2036,7 @@ final class ThreadRuntime {
                 text: prompt,
                 images: thread.provider.supportsImages ? attachments.filter(\.isImage) : [],
                 model: thread.model,
-                effort: thread.effort,
+                effort: app.providerEffort(for: thread),
                 serviceTier: serviceTier(for: thread),
                 fastMode: thread.fastMode,
                 runtimeMode: thread.runtimeMode,
@@ -2090,9 +2096,13 @@ final class ThreadRuntime {
         guard thread.model == nil, let app else { return }
         await app.providers.loadCatalog(thread.provider)
         if let model = app.providers.defaultModel(for: thread.provider) {
+            let preference = app.settings.preference(for: thread.provider, model: model.id)
+            let scale = EffortScale(model)
             app.updateThread(threadID) {
+                guard $0.provider == thread.provider, $0.model == nil else { return }
                 $0.model = model.id
-                $0.effort = $0.effort ?? model.defaultEffort
+                $0.effort = scale.providerEffort($0.effort ?? preference.effort)
+                $0.effortGuidance = scale.isGuided ? $0.effortGuidance ?? preference.effortGuidance : nil
             }
         }
     }
@@ -2196,11 +2206,12 @@ final class ThreadRuntime {
         guard sessionEpoch == launchEpoch, !isStartingSession else { throw CancellationError() }
         try validateLaunchTarget()
         let hydra = Self.keepsHydraPolicyInSystemPrompt(thread.provider) ? app.hydraLaunch(for: thread) : nil
+        let providerEffort = app.providerEffort(for: thread)
         let signature = SessionSignature(
             provider: thread.provider,
             directory: directory,
             launchRuntimeMode: thread.provider == .cursor || thread.provider == .grok || thread.provider == .devin || thread.provider == .antigravity || thread.provider == .omp ? thread.runtimeMode : copilotLaunchMode,
-            launchEffort: thread.provider == .claude || thread.provider == .antigravity ? thread.effort : nil,
+            launchEffort: thread.provider == .claude || thread.provider == .antigravity ? providerEffort : nil,
             launchFast: thread.provider == .claude ? thread.fastMode : nil,
             launchModel: thread.provider == .antigravity ? thread.model : nil,
             launchInteraction: thread.provider == .antigravity || thread.provider == .omp ? thread.interactionMode : nil,
@@ -2285,7 +2296,7 @@ final class ThreadRuntime {
                     resumeID: resumeID,
                     resumeAt: resumeID == nil ? nil : thread.providerResumeAt,
                     model: thread.model,
-                    effort: thread.effort,
+                    effort: providerEffort,
                     fastMode: thread.fastMode,
                     runtimeMode: thread.runtimeMode,
                     interactionMode: thread.interactionMode,
@@ -2350,7 +2361,7 @@ final class ThreadRuntime {
                 resumeID: resumeID,
                 resumeAt: resumeID == nil || recovery != nil ? nil : thread.providerResumeAt,
                 model: thread.model,
-                effort: thread.effort,
+                effort: providerEffort,
                 fastMode: thread.fastMode,
                 runtimeMode: thread.runtimeMode,
                 interactionMode: thread.interactionMode,
@@ -6383,7 +6394,7 @@ extension ThreadRuntime {
                 provider: thread.provider,
                 directory: directory,
                 launchRuntimeMode: thread.provider == .cursor || thread.provider == .grok || thread.provider == .devin || thread.provider == .antigravity || thread.provider == .omp ? thread.runtimeMode : copilotLaunchMode,
-                launchEffort: thread.provider == .claude || thread.provider == .antigravity ? thread.effort : nil,
+                launchEffort: thread.provider == .claude || thread.provider == .antigravity ? app.providerEffort(for: thread) : nil,
                 launchFast: thread.provider == .claude ? thread.fastMode : nil,
                 launchModel: thread.provider == .antigravity ? thread.model : nil,
                 launchInteraction: thread.provider == .antigravity || thread.provider == .omp ? thread.interactionMode : nil,

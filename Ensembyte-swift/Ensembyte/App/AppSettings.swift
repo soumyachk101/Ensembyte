@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Reads preferences from UserDefaults through the CaptureRun suite when active.
- * [OUTPUT]: Provides observable preferences, recent project chat selections, bounded sidebar provider-group folds, Running section collapse state, sidebar auto-pin mode/window settings, and project-scoped Hydra verification approvals.
+ * [OUTPUT]: Provides observable preferences, separate native and guided effort defaults for each model, recent project chat selections, bounded sidebar provider-group folds, Running section collapse state, sidebar auto-pin mode/window settings, and project-scoped Hydra verification approvals.
  * [POS]: Stores app-wide preferences for settings views and runtime consumers.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -151,6 +151,7 @@ struct ModelPin: Codable, Hashable, Identifiable, Sendable {
 struct ModelPreference: Codable, Hashable, Sendable {
     var effort: String?
     var fastMode = false
+    var effortGuidance: EffortGuidance?
 }
 
 /// Preferences that belong to this Mac, stored in user defaults.
@@ -1242,6 +1243,10 @@ final class AppSettings {
     func setPreference(_ preference: ModelPreference, for provider: ProviderKind, model: String) {
         let key = ModelPin(provider: provider, modelID: model).id
         modelPreferences[key] = preference == ModelPreference() ? nil : preference
+        // নতুন চ্যাট যেন Reset-এর পর পুরোনো effort ফিরিয়ে না আনে।
+        if lastModel(for: provider) == model, lastEffort(for: provider) != preference.effort {
+            lastEfforts[provider.rawValue] = preference.effort
+        }
     }
 
     private func store<Value: Encodable>(_ value: Value, forKey key: String) {
@@ -1289,8 +1294,8 @@ final class AppSettings {
     }
 
     func remember(model: String?, effort: String?, for provider: ProviderKind) {
-        lastModels[provider.rawValue] = model
-        lastEfforts[provider.rawValue] = effort
+        if lastModel(for: provider) != model { lastModels[provider.rawValue] = model }
+        if lastEffort(for: provider) != effort { lastEfforts[provider.rawValue] = effort }
     }
 
     /// The API key Ensembyte sends to an API-key provider: the value from Settings,

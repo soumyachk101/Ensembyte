@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the local library, provider services, settings, Hydra landing ownership and goal journals, and isolated host modes.
- * [OUTPUT]: Coordinates projects, user-defined sidebar groups, per-project chat restoration, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals. Persists replacement account bindings on the originating chat. Publishes idle runtime evictions and delivers fixed-copy native thread notifications.
+ * [OUTPUT]: Coordinates projects, thread effort inheritance, user-defined sidebar groups, per-project chat restoration, committed search scope, startup, persistence, and recovery for library and orphaned Hydra journals. Persists replacement account bindings on the originating chat. Publishes idle runtime evictions and delivers fixed-copy native thread notifications.
  * [POS]: Startup keeps the library read-only until storage returns a valid revision. Startup and refresh reconcile the Hydra inventory before maintenance.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -1568,6 +1568,7 @@ final class AppModel {
             destination.providerAccountPrincipal = intent.destinationPrincipal
             destination.handoffSourceThreadID = intent.sourceThreadID
             if let source {
+                if source.provider == destination.provider { destination.effortGuidance = source.effortGuidance }
                 destination.speedTier = source.speedTier
                 destination.hydraEnabled = source.hydraEnabled
                 destination.hydraThreadMode = source.hydraThreadMode
@@ -1636,6 +1637,7 @@ final class AppModel {
         )
         forked.title = Self.forkTitle(from: source)
         forked.hasCustomTitle = true
+        forked.effortGuidance = source.effortGuidance
         forked.speedTier = source.speedTier
         forked.interactionMode = source.interactionMode
         forked.providerAccountID = source.providerAccountID
@@ -1753,7 +1755,8 @@ final class AppModel {
         let carriesModel = projectPair?.orchestratorModel == nil && current?.provider == provider
         let model = carriesModel ? current?.model : providers.defaultModel(for: provider)?.id
         let preference = settings.preference(for: provider, model: model)
-        let effort = carriesModel ? current?.effort : (preference.effort ?? settings.lastEffort(for: provider))
+        let lastEffort = settings.lastModel(for: provider) == model ? settings.lastEffort(for: provider) : nil
+        let effort = carriesModel ? current?.effort : (preference.effort ?? lastEffort)
         let fastMode = carriesModel ? (current?.fastMode ?? false) : preference.fastMode
         var thread = ChatThread(
             projectID: project.id,
@@ -1763,6 +1766,7 @@ final class AppModel {
             runtimeMode: settings.defaultRuntimeMode,
             fastMode: fastMode
         )
+        thread.effortGuidance = carriesModel ? current?.effortGuidance : preference.effortGuidance
         if carriesModel { thread.speedTier = current?.speedTier }
         // A chat made from one that leads a pair carries the pair along with the model.
         // With no chat to carry from, the last pair is where the new chat starts, on its
@@ -1773,6 +1777,7 @@ final class AppModel {
             let lead = hydraLead(of: pair, for: thread)
             thread.model = lead.model
             thread.effort = lead.effort
+            thread.effortGuidance = lead.guidance
             thread.fastMode = lead.fastMode
             thread.speedTier = lead.speedTier
             thread.hydraPairID = pair.id
@@ -1783,6 +1788,7 @@ final class AppModel {
             let lead = hydraLead(of: pair, for: thread)
             thread.model = lead.model
             thread.effort = lead.effort
+            thread.effortGuidance = lead.guidance
             thread.fastMode = lead.fastMode
             thread.speedTier = lead.speedTier
             thread.hydraPairID = pair.id

@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The umbrella version tracks cross-project work. Each subproject (Ensembyte-swift,
 Ensembyte-rust) keeps its own changelog for platform-specific changes.
 
+## [1.1.31] - 2026-12-13
+
+Ensembyte 1.1.31 adds `GPT-6.3 Astra` (`gpt-6.3-astra`) to the Codex model catalog, introduces a redesigned modular reasoning-effort slider and model picker (`EffortScale`, `AppModel+Effort`, `EffortSlider`, `EffortTrack`, `ModelEffortButton`), and separates native provider effort levels from optional `EffortGuidance` for fixed-level models.
+
+### macOS Updates (`Ensembyte-swift/`)
+- **Codex `GPT-6.3 Astra` Catalog Entry (`ProviderRegistry.swift`, `EffortRoutingTests.swift`)**: Adds `gpt-6.3-astra` with 7 native reasoning levels (`low` through `persistent`), default `low`, and priority fast-mode support while keeping existing Codex catalog defaults intact.
+- **Modular Reasoning Effort Slider & Guided Routing (`EffortScale.swift`, `AppModel+Effort.swift`, `EffortSlider.swift`, `EffortTrack.swift`, `ModelEffortButton.swift`, `ModelsSettingsPage.swift`, `ThreadRuntime.swift`, `ACPSession.swift`, `AppSettings.swift`, `Library.swift`, `EffortSliderTests.swift`)**: Unifies effort scaling across composer popovers, Settings → Models, ACP catalog ordering, and Hydra pairs; renders ambient/interactive track visuals with Reduce Motion and performance-mode gating; and isolates per-model `effortGuidance` persistence from provider CLI flags.
+
 ## [1.1.30] - 2026-12-11
 
 Ensembyte 1.1.30 adds same-thread automatic account failover so opt-in usage-limit switches continue directly in the originating chat transcript rather than opening a separate thread, alongside Hydra manual-publication prompt wording refinements (`AutoContinue`, `ThreadRuntime`, `AppModel`, `ContinuationCheckpoint`, `Storage`, `Hydra`, `SettingsView`).

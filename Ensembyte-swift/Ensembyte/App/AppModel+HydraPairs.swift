@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: HydraPair, ProviderRegistry, EffortScale ও মডেলের সংরক্ষিত পছন্দ।
+ * [OUTPUT]: জোড়ার lead-এর মডেল, effort, নির্দেশনা আর গতি নির্ধারণ করে।
+ * [POS]: AppModel-এ জোড়া নির্বাচন বা সম্পাদনার সময় lead-এর চ্যাট হালনাগাদ করে।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 // A pair set up in Settings is somewhere a chat goes, not a rule it falls under: with Hydra
@@ -38,6 +44,7 @@ extension AppModel {
             }
             thread.model = lead.model
             thread.effort = lead.effort
+            thread.effortGuidance = lead.guidance
             thread.fastMode = lead.fastMode
             thread.speedTier = lead.speedTier
             thread.hydraPairID = pair.id
@@ -53,7 +60,7 @@ extension AppModel {
     }
 
     /// The model, effort and speed a chat runs on as a pair's lead.
-    func hydraLead(of pair: HydraPair, for thread: ChatThread) -> (model: String?, effort: String?, fastMode: Bool, speedTier: String?) {
+    func hydraLead(of pair: HydraPair, for thread: ChatThread) -> (model: String?, effort: String?, guidance: EffortGuidance?, fastMode: Bool, speedTier: String?) {
         let provider = pair.provider
         let switchesProvider = provider != thread.provider
         // A pair with no lead model runs on any model, so the chat keeps the one it is on;
@@ -78,11 +85,12 @@ extension AppModel {
         } else {
             preference.effort.flatMap { (option?.efforts.contains($0) ?? false) ? $0 : nil }
         }
+        let guidance = effort == nil && EffortScale(option).isGuided ? preference.effortGuidance : nil
         // The pair's own speed wins too; without one, the speed this model was last left on.
         if let speed = hydraLeadSpeed(of: pair, option: option) {
-            return (modelID, effort, speed.fastMode, speed.tier)
+            return (modelID, effort, guidance, speed.fastMode, speed.tier)
         }
-        return (modelID, effort, (option?.supportsFast ?? false) && preference.fastMode, nil)
+        return (modelID, effort, guidance, (option?.supportsFast ?? false) && preference.fastMode, nil)
     }
 
     /// The lead's speed as the pair sets it: fast mode, and the tier when the pair picked
@@ -111,10 +119,12 @@ extension AppModel {
                 continue
             }
             let lead = hydraLead(of: pair, for: thread)
-            guard lead.model != thread.model || lead.effort != thread.effort || lead.fastMode != thread.fastMode || lead.speedTier != thread.speedTier else { continue }
+            guard lead.model != thread.model || lead.effort != thread.effort
+                    || lead.guidance != thread.effortGuidance || lead.fastMode != thread.fastMode || lead.speedTier != thread.speedTier else { continue }
             updateThread(thread.id) {
                 $0.model = lead.model
                 $0.effort = lead.effort
+                $0.effortGuidance = lead.guidance
                 $0.fastMode = lead.fastMode
                 $0.speedTier = lead.speedTier
             }

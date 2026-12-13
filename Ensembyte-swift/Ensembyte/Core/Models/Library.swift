@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Foundation and the provider, interaction, and Hydra value models.
- * [OUTPUT]: Defines projects, user-defined sidebar groups, the library snapshot, continuation source lineage (`handoffSourceThreadID`), fork lineage (`forkedFromThreadID`, `foldsForks`), group membership (`groupID`), and the ownership and approval evidence saved with turns.
+ * [OUTPUT]: Defines projects, user-defined sidebar groups, the library snapshot, continuation source lineage (`handoffSourceThreadID`), fork lineage (`forkedFromThreadID`, `foldsForks`), group membership (`groupID`), per-thread effort guidance, and the ownership and approval evidence saved with turns.
  * [POS]: Supplies persisted library data to Storage and project state to App.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -225,10 +225,18 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
     /// `ProviderKind.supports`) takes the mode down to one it can, and says so to
     /// `PermissionLowering`.
     var provider: ProviderKind {
-        didSet { runtimeMode = Self.supportedMode(runtimeMode, on: provider) }
+        didSet {
+            runtimeMode = Self.supportedMode(runtimeMode, on: provider)
+            if provider != oldValue { effortGuidance = nil }
+        }
     }
-    var model: String?
+    var model: String? {
+        didSet {
+            if oldValue != nil, model != oldValue { effortGuidance = nil }
+        }
+    }
     var effort: String?
+    var effortGuidance: EffortGuidance?
     var fastMode: Bool
     /// Which of the model's faster tiers fast mode runs on, when a pair picked one past
     /// the plain fast tier (Codex's Ultrafast); nil is the model's own fast tier.
@@ -380,6 +388,7 @@ struct ChatThread: Codable, Identifiable, Hashable, Sendable {
         provider = container.value(.provider, default: .codex)
         model = container.value(.model, default: nil)
         effort = container.value(.effort, default: nil)
+        effortGuidance = container.value(.effortGuidance, default: nil)
         fastMode = container.value(.fastMode, default: false)
         speedTier = container.value(.speedTier, default: nil)
         // `value` swallows a type mismatch as well as a missing key, so a mode that

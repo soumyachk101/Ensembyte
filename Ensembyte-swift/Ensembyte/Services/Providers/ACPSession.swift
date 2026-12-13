@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses provider launch configuration, JSON-RPC, and MCP session access.
+ * [INPUT]: Uses provider launch configuration, EffortScale catalog ordering, JSON-RPC, and MCP session access.
  * [OUTPUT]: Launches ACP agents and loads existing sessions when the peer supports it.
  * [POS]: Enforces the launch policy at the ACP session/load and session/new boundary.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -463,29 +463,13 @@ final class ACPSession: ProviderSession {
         }
     }
 
-    /// Values that belong on the effort slider, as opposed to a boolean thinking toggle.
+    /// অন/অফ সুইচকে সংখ্যাক্রমে সাজানো effort হিসেবে দেখাবেন না।
     private static func isEffortScale(_ values: [String]) -> Bool {
-        let known: Set<String> = ["none", "low", "medium", "high", "xhigh", "max", "extra-high"]
-        return values.contains { known.contains($0.lowercased()) }
+        values.contains { $0.lowercased() != "off" && EffortScale.rank($0) != nil }
     }
 
-    /// The scale low to high, whatever order the agent lists it in: Grok's ACP advertises
-    /// its levels from extra high down to low, and the slider (see `EffortSlider`) reads
-    /// the list left to right as low to high, so its knob sat at Low for the highest. A
-    /// level the ranks do not know keeps its place among its neighbours.
     static func orderedEfforts(_ values: [String]) -> [String] {
-        let ranks: [String: Int] = [
-            "none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4,
-            "xhigh": 5, "extra-high": 5, "extra_high": 5, "extra high": 5, "max": 6, "ultra": 6,
-        ]
-        let ranked = values.enumerated().map { (offset: $0.offset, value: $0.element, rank: ranks[$0.element.lowercased()]) }
-        guard ranked.count(where: { $0.rank != nil }) > 1 else { return values }
-        return ranked.sorted { lhs, rhs in
-            switch (lhs.rank, rhs.rank) {
-            case (let l?, let r?) where l != r: return l < r
-            default: return lhs.offset < rhs.offset
-            }
-        }.map(\.value)
+        EffortScale.orderedLevels(values)
     }
 
     /// Cursor's parameterized IDs are `model[effort=high,…]`; the picker stores the base name.

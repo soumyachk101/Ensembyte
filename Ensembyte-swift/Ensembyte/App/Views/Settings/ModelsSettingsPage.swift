@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: ProviderRegistry-এর ক্যাটালগ, AppSettings আর EffortSliderCard।
+ * [OUTPUT]: পিন করা মডেলের ক্রম, নিজস্ব effort, ঐচ্ছিক নির্দেশনা ও Fast Mode।
+ * [POS]: নতুন চ্যাটের ডিফল্ট লেখে। খোলা চ্যাটের বর্তমান পছন্দ অক্ষুণ্ণ রাখে।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 
 /// Chooses the models the composer's picker offers, and each one's effort and fast mode for new chats.
@@ -20,7 +26,7 @@ struct ModelsSettingsPage: View {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let visiblePins = self.visiblePins(query: trimmed)
         let providers = registry.availableProviders.filter { provider in
-            trimmed.isEmpty || registry.models(for: provider).contains { Self.matches($0, id: $0.id, provider: provider, query: trimmed) }
+            trimmed.isEmpty || registry.models(for: provider).contains { ModelCatalog.matches($0, id: $0.id, provider: provider, query: trimmed) }
         }
         // Filtering is instant with no transitions: animating dozens of rows with blur on every
         // keystroke (and all of them again when clearing) is what made entries overlap and jump.
@@ -95,7 +101,7 @@ struct ModelsSettingsPage: View {
     private func visiblePins(query: String) -> [ModelPin] {
         let registry = model.providers
         return model.settings.modelList.filter { pin in
-            Self.matches(registry.model(pin.modelID, for: pin.provider), id: pin.modelID, provider: pin.provider, query: query)
+            ModelCatalog.matches(registry.model(pin.modelID, for: pin.provider), id: pin.modelID, provider: pin.provider, query: query)
         }
     }
 
@@ -141,12 +147,6 @@ struct ModelsSettingsPage: View {
         }
     }
 
-    /// Whether a model matches the search by name, description or provider.
-    static func matches(_ option: ModelOption?, id: String, provider: ProviderKind, query: String) -> Bool {
-        guard !query.isEmpty else { return true }
-        let fields = [option?.shortName, option?.name, option?.detail, id, provider.displayName]
-        return fields.contains { $0?.localizedCaseInsensitiveContains(query) == true }
-    }
 }
 
 private struct PinnedModelRow: View {
@@ -165,6 +165,7 @@ private struct PinnedModelRow: View {
     var body: some View {
         let settings = model.settings
         let option = model.providers.model(pin.modelID, for: pin.provider)
+        let name = option.map { ModelCatalog.title($0, provider: pin.provider) } ?? pin.modelID
         let preference = settings.preference(for: pin.provider, model: pin.modelID)
         HStack(spacing: 10) {
             Image(systemName: "line.3.horizontal")
@@ -202,7 +203,7 @@ private struct PinnedModelRow: View {
                         .foregroundStyle(Chrome.primaryText)
                         .frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: option?.shortName ?? pin.modelID)
+                        Text(verbatim: name)
                             .font(.system(size: 13))
                             .foregroundStyle(Chrome.primaryText)
                         Text(verbatim: summary(option: option, preference: preference))
@@ -221,7 +222,7 @@ private struct PinnedModelRow: View {
             .onHover { isHovering = $0 }
             .popover(isPresented: $isPresented, arrowEdge: .trailing) {
                 EffortSliderCard(
-                    modelName: option?.shortName ?? pin.modelID,
+                    modelName: name,
                     provider: pin.provider,
                     efforts: option?.efforts ?? [],
                     defaultEffort: option?.defaultEffort,
@@ -231,6 +232,16 @@ private struct PinnedModelRow: View {
                         set: { effort in
                             var updated = settings.preference(for: pin.provider, model: pin.modelID)
                             updated.effort = effort
+                            updated.effortGuidance = nil
+                            settings.setPreference(updated, for: pin.provider, model: pin.modelID)
+                        }
+                    ),
+                    guidance: Binding(
+                        get: { settings.preference(for: pin.provider, model: pin.modelID).effortGuidance },
+                        set: { guidance in
+                            var updated = settings.preference(for: pin.provider, model: pin.modelID)
+                            updated.effort = nil
+                            updated.effortGuidance = guidance
                             settings.setPreference(updated, for: pin.provider, model: pin.modelID)
                         }
                     ),
@@ -270,9 +281,9 @@ private struct PinnedModelRow: View {
 
     private func summary(option: ModelOption?, preference: ModelPreference) -> String {
         var parts = [pin.provider.displayName]
-        if let option, !option.efforts.isEmpty {
-            parts.append(ModelOption.effortTitle(preference.effort ?? option.defaultEffort ?? "") + " effort")
-        }
+        let scale = EffortScale(option)
+        let level = scale.displayTitle(effort: preference.effort, guidance: preference.effortGuidance)
+        parts.append(scale.isGuided ? "Guided · " + level : level + " effort")
         if preference.fastMode, option?.supportsFast == true { parts.append("Fast") }
         return parts.joined(separator: " · ")
     }
@@ -309,7 +320,7 @@ private struct ProviderModelsSection: View {
         let settings = model.settings
         let registry = model.providers
         let options = registry.models(for: provider).filter {
-            ModelsSettingsPage.matches($0, id: $0.id, provider: provider, query: query)
+            ModelCatalog.matches($0, id: $0.id, provider: provider, query: query)
         }
         let isFull = settings.modelList.count >= AppSettings.modelListLimit
         VStack(alignment: .leading, spacing: Chrome.sectionHeaderSpacing) {
@@ -336,7 +347,8 @@ private struct ProviderModelsSection: View {
                         let isAdded = settings.isInModelList(pin)
                         VStack(spacing: 0) {
                         if index > 0 { ChromeRowDivider() }
-                        ChromeRow(title: option.shortName, detail: option.detail) {
+                        let name = ModelCatalog.title(option, provider: provider)
+                        ChromeRow(title: name, detail: option.detail) {
                             HStack(spacing: 10) {
                                 if option.supportsFast {
                                     Image(systemName: "bolt")
@@ -360,7 +372,7 @@ private struct ProviderModelsSection: View {
                                 // every other disabled control on this page.
                                 .opacity(!isAdded && isFull ? 0.35 : 1)
                                 .help(isAdded ? "Remove from the picker" : (isFull ? "The picker holds up to \(AppSettings.modelListLimit) models" : "Add to the picker"))
-                                .accessibilityLabel(Text(isAdded ? "Remove \(option.shortName) from the picker" : "Add \(option.shortName) to the picker"))
+                                .accessibilityLabel(Text(isAdded ? "Remove \(name) from the picker" : "Add \(name) to the picker"))
                             }
                         }
                         }

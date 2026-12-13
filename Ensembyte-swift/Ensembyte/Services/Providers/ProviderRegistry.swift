@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses provider settings, account environments, CLI and API readers, and the isolated Debug profile.
- * [OUTPUT]: Provides provider status, catalogs, limits, balances, monotonic selection sequences, and account observations.
+ * [OUTPUT]: Provides provider status, model catalogs with a Codex Astra fallback, limits, balances, monotonic selection sequences, and account observations.
  * [POS]: Projects the selected account's observations into provider-wide views.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -127,6 +127,13 @@ final class ProviderRegistry {
     /// A forced credits read that arrived while one is out, remembered and drained when it
     /// lands rather than dropped (the limits `forcedLimitReads` on the balance side).
     @ObservationIgnored private var forcedCreditsReads: Set<ProviderKind> = []
+
+    // Codex CLI 0.177.3-এর বান্ডল করা ক্যাটালগ। অ্যাকাউন্টের নিজস্ব সারি আগে আসে।
+    private static let codexAstra = ModelOption(
+        id: "gpt-6.3-astra", name: "GPT-6.3 Astra", detail: "Requires access through your Codex account",
+        efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+        defaultEffort: "low", fastTier: "priority"
+    )
 
     private static let claudeEfforts = ["low", "medium", "high", "xhigh", "max"]
     private static let claudeSeed = [
@@ -575,7 +582,9 @@ final class ProviderRegistry {
     // MARK: - Models
 
     func models(for provider: ProviderKind) -> [ModelOption] {
-        catalogs[provider] ?? []
+        let list = catalogs[provider] ?? []
+        guard provider == .codex, !list.contains(where: { $0.id == Self.codexAstra.id }) else { return list }
+        return [Self.codexAstra] + list
     }
 
     func model(_ id: String?, for provider: ProviderKind) -> ModelOption? {
@@ -614,10 +623,11 @@ final class ProviderRegistry {
     }
 
     func defaultModel(for provider: ProviderKind) -> ModelOption? {
-        let list = models(for: provider)
         if let last = settings.lastModel(for: provider), let match = model(last, for: provider) {
             return match
         }
+        // পিকারের অতিরিক্ত সারি যেন ব্যবহারকারীর অজান্তে নতুন চ্যাটের ডিফল্ট না হয়।
+        let list = catalogs[provider] ?? []
         return list.first(where: \.isDefault) ?? list.first
     }
 

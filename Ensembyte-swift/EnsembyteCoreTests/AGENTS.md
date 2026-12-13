@@ -12,6 +12,8 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ContinuationDiskClaimTests.swift verifies disk claims, stale-write rejection, and recovery of prior turn revisions.
 - ContinuationHandoffRecoveryTests.swift verifies durable approval, safe draft content, and restart decisions.
 - DiffInspectorAccessibilityTests.swift verifies path-specific and split-diff review controls, Reduce Motion policy, terminal focus restoration, and IDE accessibility labels.
+- EffortRoutingTests.swift checks Codex Astra selection and cache precedence, per-model settings, Fast Mode, Hydra lead reset, API mappings and dispatched turns with an isolated provider session.
+- EffortSliderTests.swift checks native and guided levels, all provider bindings, bidirectional pointer geometry, accessibility actions, motion gates and light and dark card rendering.
 - MenuBarSessionStatusTests.swift verifies opt-in persistence, VoiceOver status labels, Open Ensembyte settings dismissal, and aggregate activity and approval counts.
 - GitHubBotTokenCacheTests.swift tests installation ID isolation, token replacement, removal, and refresh windows.
 - GitHubCredentialLifecycleTests.swift tests token expiry, rejection, replacement, and subprocess credential isolation with local fixtures.
