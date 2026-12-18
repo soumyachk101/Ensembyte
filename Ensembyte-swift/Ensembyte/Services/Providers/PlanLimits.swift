@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: প্রোভাইডারের usage আর reset-এর উত্তর।
+ * [OUTPUT]: Claude-এর যাচাই করা ব্যবহার, মেয়াদ যাচাই করা reset, ক্রেডিট, reset-এর মালিক, সরাসরি অনুমতি, লগইন ব্যর্থতা আর workspace-এর অস্থায়ী পরিচয়।
+ * [POS]: প্রোভাইডারভেদে আলাদা তথ্যকে অ্যাকাউন্টের একবারের পর্যবেক্ষণে রূপ দেয়।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import CryptoKit
 import Foundation
 
@@ -18,6 +24,30 @@ struct PlanLimits: Sendable, Equatable {
     var problem: String? = nil
     /// Set when the backend explicitly denies ordinary usage or reports workspace/spend credit exhaustion even below 95%.
     var limitReached: Bool = false
+    var ordinaryUsageAllowed: Bool?
+    var workspace: ProviderAccountPrincipal?
+    var resetOwner: ProviderAccountPrincipal?
+    var resetKeyRevision: UUID?
+    var resetBinding: ResetBinding {
+        ResetBinding(owner: resetOwner, workspace: workspace, revision: resetKeyRevision)
+    }
+
+    struct ResetBinding: Hashable, Sendable {
+        let owner: ProviderAccountPrincipal?
+        let workspace: ProviderAccountPrincipal?
+        let revision: UUID?
+
+        func canSpend(_ provider: ProviderKind, id: String?) -> Bool {
+            switch provider {
+            case .codex: owner != nil && (workspace != nil || id != nil)
+            case .zai: revision != nil && id != nil
+            default: false
+            }
+        }
+    }
+
+    var workspaceCreditsDepleted = false
+    var requiresSignIn = false
 
     /// One reset Codex has banked for the account. `title` and `detail` are the app-server's own words when it gives any.
     struct ResetCredit: Sendable, Equatable, Identifiable {
@@ -31,6 +61,23 @@ struct PlanLimits: Sendable, Equatable {
     struct ResetCredits: Sendable, Equatable {
         var availableCount: Int
         var credits: [ResetCredit]
+
+        // আইডি ছাড়া সব reset একই অনুরোধ পাঠায়। মোট সংখ্যা যতই হোক, একটিই দেখাই।
+        func choices(at now: Date) -> [ResetCredit?] {
+            guard availableCount > 0 else { return [] }
+            var ids = Set<String>()
+            var options: [ResetCredit?] = []
+            for credit in credits where ids.insert(credit.id).inserted {
+                guard credit.expiresAt.map({ $0 > now }) ?? true else { continue }
+                options.append(credit)
+            }
+            if availableCount > ids.count { options.append(nil) }
+            return options
+        }
+
+        func canUse(_ id: String?, at now: Date) -> Bool {
+            choices(at: now).contains { $0?.id == id }
+        }
     }
 
     /// What the app-server answered when a reset was spent.
@@ -307,8 +354,12 @@ enum PlanLimitsReader {
     /// The `limits` rows (session, weekly, weekly per model), falling back to the top-level
     /// `five_hour` and `seven_day` windows, plus extra usage when it is turned on.
     nonisolated static func parseClaudeUsage(_ root: JSONValue, limits: [JSONValue], planName: String?, titlePrefix: String? = nil) -> PlanLimits? {
+        func usagePercent(_ value: JSONValue?) -> Double? {
+            guard let percent = value?.double, (0...Double(Int32.max)).contains(percent) else { return nil }
+            return percent
+        }
         var windows = limits.enumerated().compactMap { index, limit -> PlanLimits.Window? in
-            guard let percent = limit["percent"]?.double else { return nil }
+            guard let percent = usagePercent(limit["percent"]) else { return nil }
             let kind = limit["kind"]?.string ?? ""
             let group = self.planName(limit["group"]?.string) ?? "Usage"
             let scope = limit["scope"]?["model"]?["display_name"]?.string
@@ -328,13 +379,13 @@ enum PlanLimitsReader {
         }
         if windows.isEmpty {
             for (key, title) in [("five_hour", "5-hour limit"), ("seven_day", "Weekly · all models")] {
-                guard let window = root[key], let percent = window["utilization"]?.double else { continue }
+                guard let window = root[key], let percent = usagePercent(window["utilization"]) else { continue }
                 let fullTitle = titlePrefix.map { "\($0) · \(title)" } ?? title
                 let idPrefix = titlePrefix.map { $0.lowercased() + "-" } ?? ""
                 windows.append(PlanLimits.Window(id: "\(idPrefix)\(key)", title: fullTitle, percent: percent, resetsAt: window["resets_at"]?.string.flatMap(parseDate)))
             }
         }
-        if let extra = root["extra_usage"], extra["is_enabled"]?.bool == true, let percent = extra["utilization"]?.double {
+        if let extra = root["extra_usage"], extra["is_enabled"]?.bool == true, let percent = usagePercent(extra["utilization"]) {
             let title = titlePrefix.map { "\($0) · Extra usage" } ?? "Extra usage"
             let idPrefix = titlePrefix.map { $0.lowercased() + "-" } ?? ""
             windows.append(PlanLimits.Window(id: "\(idPrefix)extra-usage", title: title, percent: percent, resetsAt: nil))

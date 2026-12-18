@@ -1,12 +1,16 @@
 /**
- * [INPUT]: Reads the active limit checkpoint, stopped thread state, and account headroom from AppModel.
+ * [INPUT]: Reads the active limit checkpoint, stopped thread state, and confirmed account checks with headroom from AppModel.
  * [OUTPUT]: Renders one-click continuation onto healthy accounts, wait cancellation, pre-populated handoff approval, and the composer limit banner.
- * [POS]: Adds manual account continuation controls to timeline notices and the composer.
+ * [POS]: চলতি নোটিশ আর কম্পোজারেই অ্যাকাউন্ট বদলের নিয়ন্ত্রণ দেখায়।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import SwiftUI
 
 enum LimitContinueTargetResolver {
+    static func isCurrentNotice(_ checkpointID: UUID?, waitingID: UUID?) -> Bool {
+        checkpointID == nil || checkpointID == waitingID
+    }
+
     @MainActor
     static func eligibleTargets(for provider: ProviderKind, excluding sourceAccountID: UUID?, in model: AppModel) -> [ProviderAccount] {
         model.providers.accounts.accounts(for: provider).filter { account in
@@ -15,7 +19,7 @@ enum LimitContinueTargetResolver {
             return !model.providers.sharesIdentity(account, with: sourceAccountID)
                 && !state.isLimitReached
                 && !state.isExhausted
-                && !state.lastUsageReadFailed
+                && !state.checkFailed
                 && !model.autoContinue.isAccountLimited(account.id)
         }
     }
@@ -86,7 +90,8 @@ struct LimitHandoffActions: View {
     }
 
     private var canContinueStoppedThread: Bool {
-        guard showsStoppedActions, let runtime, let thread,
+        guard showsStoppedActions, LimitContinueTargetResolver.isCurrentNotice(checkpointID, waitingID: checkpoint?.id),
+              let runtime, let thread,
               !thread.isHydraHead, !thread.isArchived,
               !model.autoContinue.hasActiveHydraTeam(threadID) else { return false }
         return runtime.lastTurnHitLimit && !targets.isEmpty

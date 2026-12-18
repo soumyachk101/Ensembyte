@@ -4,7 +4,7 @@
 - AttachmentFlight.swift passes a picked file's screen position to the attachment chip.
 - ComposerDictation.swift streams dictation into the active draft and exposes the microphone button.
 - ComposerTextView.swift connects AppKit text editing, selection and shortcuts to the SwiftUI draft.
-- ComposerView.swift assembles the editor, draft actions, model chip and request popovers.
+- ComposerView.swift assembles the editor, draft actions, model chip and request popovers. The usage popover follows the thread account.
 - ComposerWorkingDots.swift uses Core Animation replicators for progress and completion sweeps.
 - DownloadsPopover.swift previews recent downloads and forwards a picked attachment.
 - EditorAttachments.swift shows attachments in the prompt editor.

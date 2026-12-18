@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses ThreadRuntime drafts, file/command suggestion state, and Reduce Motion preferences.
+ * [INPUT]: Uses ThreadRuntime drafts and account binding, file/command suggestion state, and Reduce Motion preferences.
  * [OUTPUT]: Renders the chat composer pill, accessible action controls, attachment strip, and suggestion popover.
  * [POS]: Owns keyboard-accessible prompt editing and draft controls for the active thread.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -861,7 +861,7 @@ private struct ContextMeter: View {
                     }
                     .padding(.top, 10)
                     .padding(.horizontal, 16)
-                    UsagePanel(usage: usage, provider: provider, headsProvider: headsProvider)
+                    UsagePanel(usage: usage, provider: provider, headsProvider: headsProvider, accountID: runtime.thread?.providerAccountID)
                 }
                 .presentedChrome()
             }

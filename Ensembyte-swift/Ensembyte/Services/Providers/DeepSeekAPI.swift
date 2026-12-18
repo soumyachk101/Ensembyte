@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: API কী, URLSession আর প্রোভাইডারের JSON উত্তর।
+ * [OUTPUT]: মডেল তালিকা, লগইনের অবস্থা আর পৃথক মুদ্রার ব্যালান্স।
+ * [POS]: DeepSeek-এর অর্থের অঙ্ক যাচাই করে। ভিন্ন মুদ্রা যোগ করে না।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// Minimal OpenAI-compatible HTTP client for api.deepseek.com.
@@ -9,22 +15,14 @@ enum DeepSeekAPI {
     static let modelsURL = URL(string: "https://api.deepseek.com/models")!
     static let balanceURL = URL(string: "https://api.deepseek.com/user/balance")!
 
-    /// True when the key lists models successfully.
-    static func validate(apiKey: String) async -> Bool {
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return false }
-        var request = URLRequest(url: modelsURL, timeoutInterval: 15)
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (_, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse else { return false }
-        return http.statusCode == 200
+    static func validate(apiKey: String, session: URLSession = .shared) async -> ProviderStatus.Auth {
+        await OpenAICompatibleSession.validateKey(apiKey, modelsURL: modelsURL, session: session)
     }
 
     static func listModels(apiKey: String) async throws -> [ModelOption] {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return [] }
-        var request = URLRequest(url: modelsURL, timeoutInterval: 15)
+        var request = URLRequest(url: modelsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -43,7 +41,7 @@ enum DeepSeekAPI {
     static func balance(apiKey: String) async -> ProviderCredits? {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return nil }
-        var request = URLRequest(url: balanceURL, timeoutInterval: 15)
+        var request = URLRequest(url: balanceURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
@@ -56,15 +54,18 @@ enum DeepSeekAPI {
     /// "granted_balance": "2.34", "topped_up_balance": "10.00"}]}`. One entry per currency,
     /// and the amounts arrive as strings, so they are parsed rather than decoded as numbers.
     static func credits(from json: JSONValue) -> ProviderCredits? {
-        guard let info = json["balance_infos"]?.array?.first,
-              let total = info["total_balance"]?.string.flatMap(Double.init) else { return nil }
-        return ProviderCredits(
-            total: total,
-            currency: info["currency"]?.string ?? "",
-            toppedUp: info["topped_up_balance"]?.string.flatMap(Double.init),
-            granted: info["granted_balance"]?.string.flatMap(Double.init),
-            isUsable: json["is_available"]?.bool ?? true
-        )
+        let balances = (json["balance_infos"]?.array ?? []).compactMap { info -> ProviderCredits? in
+            guard let total = ProviderCredits.number(info["total_balance"]) else { return nil }
+            return ProviderCredits(
+                total: total,
+                currency: info["currency"]?.string ?? "",
+                toppedUp: ProviderCredits.number(info["topped_up_balance"]),
+                granted: ProviderCredits.number(info["granted_balance"]),
+                isUsable: json["is_available"]?.bool ?? true
+            )
+        }
+        // মুদ্রা মেশাব না। প্রথম মুদ্রা শেষ হলেও অন্যটিতে টাকা থাকতে পারে।
+        return balances.first(where: { $0.total > 0 }) ?? balances.first
     }
 
     static let deepseekEfforts = ["low", "high", "max"]

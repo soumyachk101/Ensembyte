@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The umbrella version tracks cross-project work. Each subproject (Ensembyte-swift,
 Ensembyte-rust) keeps its own changelog for platform-specific changes.
 
+## [1.1.32] - 2026-12-18
+
+### macOS Updates (`Ensembyte-swift/`)
+- Claude and Grok also keep automatic account switches in the current chat. Queued attachments and changed prompts stay available for review. A successful turn allows a new switch sequence on the next composer send.
+- Updated sign-in detection for Cursor, Devin, OpenCode Zen and Go, Antigravity, Copilot, Pi and omp. Incomplete usage reports no longer become zero usage.
+- DeepSeek, Meta, Z.ai and Command Code retire stale sessions and meter reads when the key changes. Z.ai checks the selected reset period.
+- Scheduled continuations preserve their cancellation controls and wait for all exhausted windows to reset.
+- Automatic account switching now recognizes Codex usage limits before a reply starts and skips accounts known to share a workspace that has run out of credits.
+- Added Codex accounts keep sign-in locks and session controls separate. Temporary check failures offer a retry, and revoked logins prompt for sign-in.
+- The usage panel follows the chat’s account and checks reset availability and expiry before use. When Codex reports only a total, the panel shows one reset button.
+- The installer displays a continuous glass infinity loop, with drag instructions above the icons and filenames left to Finder.
+
 ## [1.1.31] - 2026-12-13
 
 Ensembyte 1.1.31 adds `GPT-6.3 Astra` (`gpt-6.3-astra`) to the Codex model catalog, introduces a redesigned modular reasoning-effort slider and model picker (`EffortScale`, `AppModel+Effort`, `EffortSlider`, `EffortTrack`, `ModelEffortButton`), and separates native provider effort levels from optional `EffortGuidance` for fixed-level models.

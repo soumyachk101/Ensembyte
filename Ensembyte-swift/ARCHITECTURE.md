@@ -110,7 +110,8 @@ The top-level assembly. Knows about everything.
 - Project library, thread runtime, and capture system.
 - The runtime layer: `ThreadRuntime`, `AutoContinue`, and `LimitHandoff` that drive background agent execution and recovery.
 - Hydra Mission Control reads the selected lead's committed journal or live runtime from the app layer. It pages the journal inventory and routes goal controls through the lead runtime with the selected goal ID. It uses the existing chat and diff views for reviewing saved work.
-- Account-capable sessions keep their launch account for reuse and reopen. Usage observations retain their account and reading time. Recent history stays in memory for the current app session.
+- Account-capable sessions keep their launch account for reuse and reopen. Usage observations retain their account and reading time. Recent history stays in memory and clears when the observed login changes. Account checks coalesce by slot. An inconclusive CLI response preserves the prior observation and suspends automatic selection until another check succeeds. Usage and banked resets in a chat follow its bound account.
+- On a workspace-wide credit refusal, automatic switching skips slots with the same reported Codex workspace ID. The registry holds a digest in memory. A member-only limit still allows a healthy teammate. A fresh destination principal check catches a login replaced in the same home. A first request refused before the provider accepts a turn uses a local handoff identity that cannot authorize upstream resume.
 - A thread document stores the continuation under a per-thread lock. A claim compares the expected disk state before it commits. Automatic continuation checks the bound upstream session and a provider principal. Codex supplies the principal when its account endpoint provides the user ID. A claim restored after restart requires review.
 - Interrupted Codex turns can be checked explicitly against the original workspace, session, and verified account. Bound Codex dispatch commits its recovery identity with the turn before sending. Saved process fingerprints classify stale identities. The turn transaction stores only an opaque ID and an app-owned label for a pending approval. Codex correlates each live request with its upstream thread and turn before the runtime accepts a response.
 - An approved handoff commits its destination identity with cancellation of the source wait. Startup restores the unsent draft to that destination and preserves any existing draft or explicit discard.
@@ -274,28 +275,30 @@ The lifecycle is common to both implementations:
 |-------------|-------------------------------------|-----------------------------------|:----------:|:-----:|
 | Claude      | `claude`                            | stream-json with permission prompts | yes        | yes   |
 | Codex       | `codex`                             | app-server JSON-RPC               | yes        | yes   |
-| OpenCode    | `opencode`                          | Agent Client Protocol             | yes        | —     |
+| OpenCode Zen | `opencode`                          | Agent Client Protocol             | yes        | —     |
+| OpenCode Go | `opencode`, Go credential | Agent Client Protocol | yes | — |
 | Cursor      | `cursor-agent`                      | Agent Client Protocol             | yes        | yes   |
 | Grok        | `grok`                              | Agent Client Protocol             | yes        | yes   |
 | Antigravity | `agy`                               | stream-json headless              | yes        | yes   |
 | Copilot     | `copilot`                           | headless JSON-RPC (Copilot SDK)   | yes        | —     |
 | Command Code| `cmd`                               | headless print mode (NDJSON)      | yes        | —     |
 | Pi          | `pi`                                | RPC mode (JSONL over stdio)       | yes        | yes   |
-| Devin       | `devin`                             | local agent                       | —          | yes   |
+| omp         | `omp` | RPC UI | yes | — |
+| Devin       | `devin` | Agent Client Protocol on macOS | yes | yes |
 | Hermes      | `hermes`                            | local agent                       | —          | yes   |
-| DeepSeek    | `DEEPSEEK_API_KEY` / `ZAI_API_KEY`  | OpenAI-compatible HTTP            | yes        | —     |
+| Z.ai | `ZAI_API_KEY` | OpenAI-compatible HTTP | yes | — |
+| DeepSeek    | `DEEPSEEK_API_KEY` | OpenAI-compatible HTTP            | yes        | —     |
 | Meta        | `MODEL_API_KEY` at `api.meta.ai/v1` | Muse Spark HTTP                   | yes        | —     |
 
-Native-API providers (DeepSeek, Meta) connect via HTTP and bypass a CLI entirely. The remaining adapters wrap a child process and parse its stdout.
+DeepSeek, Meta and Z.ai use native HTTP sessions. Command Code accepts a Settings key or its CLI login. The registry keeps an in-memory revision per effective credential. A change retires the old meter reads and prevents session reuse. Native sessions check that revision before each HTTP attempt.
 
-#### Credits and Plan Limits
+#### Credits and plan limits
 
-Each provider adapter tracks its own quota state:
-
-- **Codex** — rolling window resets; a banked reset can be spent from the usage popover.
-- **Claude, Antigravity, Copilot, Command Code** — per-plan rolling limits and reset timers.
-- **DeepSeek** — API key credit balance.
-- **Command Code** — usage also tracked via API key credits.
+- Codex, Claude and Grok support multiple logins and automatic switching in the current chat. Grok has no usage meter. Timed retries require a verified Codex identity. A fresh composer send after a successful turn starts a new switch chain.
+- Automatic handoff merges eligible short text once. Attachments, held prompts, changed text and incomplete drafts stay in the source queue for review. The timeline stores the cancellation ID with the limit notice.
+- Codex, Claude, Copilot, Antigravity, Command Code, Pi, omp and Z.ai report usage windows. Missing measurements stay unavailable. DeepSeek and Command Code report prepaid balances.
+- Codex checks owner, workspace and credit on the connection that spends a reset. When both observations lack a workspace, only a named credit with a verified owner qualifies. Z.ai confirms a reset against the selected card period.
+- A failed login probe is inconclusive. An explicit rejection clears the old observations. The failover picker excludes accounts that failed their check.
 
 The macOS composer and Models settings use the same effort slider. `EffortScale` orders the levels the provider advertises and preserves their wire values. For models with fewer than two distinct levels, Quick and Thorough add a preference to the outgoing prompt. Balanced leaves it unchanged. The thread stores guidance separately from native effort. The transcript keeps the original message.
 

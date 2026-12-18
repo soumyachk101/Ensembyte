@@ -26,6 +26,8 @@
 - Runtime/ binds provider sessions, thread state, and durable Hydra and continuation operations.
 - Views/RootView.swift hosts the selected chat, prebuilds only eligible existing runtimes, retires evicted columns, clears the empty detail view for the recovery bar, and supplies Mission Control with the enclosing scroll view.
 - Views/HydraRecoveryBanner.swift derives orphaned Hydra recovery counts, summaries, collapse/auto-expand state, Reduce Motion geometry, and VoiceOver metadata, and renders the floating/inset Liquid Glass recovery bar and `.presentedChrome()` review popover.
+- Views/Usage/ চ্যাটের অ্যাকাউন্টের ব্যবহার, লগইন আর reset দেখায়।
+- Views/Chat/LimitHandoffActions.swift চেক ব্যর্থ হলে সেই অ্যাকাউন্টে চালিয়ে যাওয়ার বিকল্প বাদ দেয়।
 - Views/Composer/ owns the draft, the model picker and the animated effort slider shared with Views/Settings/.
 - Views/Settings/ edits app preferences including model pins, defaults and Hydra pairs.
 - Views/Chat/HydraGoalRecoveryView.swift renders persisted Hydra checkpoints with `.floating` Liquid Glass or `.embedded` card framing, crisp status badges, `.presentedChrome()` inspection popovers, Reduce Motion support, and VoiceOver traits/hints.

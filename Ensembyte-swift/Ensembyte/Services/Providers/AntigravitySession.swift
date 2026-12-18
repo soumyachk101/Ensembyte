@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Antigravity CLI-এর স্ট্রিম, মডেলের TSV আর কোটার উত্তর।
+ * [OUTPUT]: চ্যাট ইভেন্ট, মডেল, effort, লগইনের অবস্থা, যাচাই করা ব্যবহার আর অবশিষ্ট ক্রেডিট।
+ * [POS]: চ্যাট আর রেজিস্ট্রি একই লগইন ত্রুটি শনাক্ত করে। কেবল stdout-এর মডেল সারি লগইন নিশ্চিত করে।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// Drives Google's Antigravity CLI (`agy`) in headless streaming mode.
@@ -373,7 +379,7 @@ final class AntigravitySession: ProviderSession {
         if let continuation = initContinuation {
             initContinuation = nil
             let tail = process?.errorTail ?? ""
-            continuation.resume(throwing: ProviderError.failed(authHint(in: tail) ?? (TextCleanup.lastLines(tail) ?? "Antigravity exited.")))
+            continuation.resume(throwing: ProviderError.failed(Self.authHint(in: tail) ?? (TextCleanup.lastLines(tail) ?? "Antigravity exited.")))
         }
         if turnActive {
             turnActive = false
@@ -381,7 +387,7 @@ final class AntigravitySession: ProviderSession {
                 onEvent?(.turnCompleted(status: .interrupted, error: nil))
             } else {
                 let tail = process?.errorTail ?? ""
-                onEvent?(.turnCompleted(status: .failed, error: authHint(in: tail) ?? TextCleanup.lastLines(tail) ?? "Antigravity exited."))
+                onEvent?(.turnCompleted(status: .failed, error: Self.authHint(in: tail) ?? TextCleanup.lastLines(tail) ?? "Antigravity exited."))
             }
             interruptRequested = false
         }
@@ -389,10 +395,13 @@ final class AntigravitySession: ProviderSession {
         onEvent?(.exited(error: TextCleanup.lastLines(process?.errorTail ?? "")))
     }
 
-    private func authHint(in text: String) -> String? {
+    private static func authHint(in text: String) -> String? {
         let lowered = text.lowercased()
-        guard lowered.contains("authentication required") || lowered.contains("not signed in")
-            || lowered.contains("unauthenticated") || (lowered.contains("login") && lowered.contains("agy")) else { return nil }
+        let messages = [
+            "authentication required", "not signed in", "unauthenticated", "not logged in",
+            "login required", "sign-in required", "please sign in", "please log in", "run agy login"
+        ]
+        guard messages.contains(where: lowered.contains) else { return nil }
         return "Antigravity is not signed in. Run `agy` once in Terminal to sign in."
     }
 
@@ -536,15 +545,15 @@ final class AntigravitySession: ProviderSession {
         guard let result = try? await Shell.run(executable, ["models"], environment: environment, timeout: 20) else {
             return .unknown
         }
-        let text = TextCleanup.stripANSI(result.output + result.errorOutput)
-        let rows = text.components(separatedBy: .newlines).filter { isSlug($0.split(separator: "\t").first.map(String.init) ?? "") }
-        if result.succeeded, !rows.isEmpty { return .signedIn(nil) }
-        let lowered = text.lowercased()
-        if lowered.contains("authentication required") || lowered.contains("not signed in")
-            || lowered.contains("unauthenticated") || lowered.contains("sign in") || lowered.contains("login") {
-            return .signedOut
+        let stdout = TextCleanup.stripANSI(result.output)
+        if result.succeeded, stdout.components(separatedBy: .newlines).contains(where: { row in
+            let columns = row.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+            return columns.count == 2 && isSlug(String(columns[0]).trimmed) && !String(columns[1]).trimmed.isEmpty
+        }) {
+            return .signedIn(nil)
         }
-        return result.succeeded ? .signedIn(nil) : .unknown
+        let diagnostic = stdout + "\n" + TextCleanup.stripANSI(result.errorOutput)
+        return authHint(in: diagnostic) == nil ? .unknown : .signedOut
     }
 
     // MARK: - Plan limits
@@ -563,10 +572,10 @@ final class AntigravitySession: ProviderSession {
         let usage = try? await usageFetch
         let credits = try? await creditsFetch
         var windows: [PlanLimits.Window] = []
-        if let usage, let data = String(data: usage.stdout, encoding: .utf8), let json = JSONValue.parse(data) {
+        if let usage, usage.succeeded, let data = String(data: usage.stdout, encoding: .utf8), let json = JSONValue.parse(data) {
             windows += parseUsage(json["command"]?["data"], fallback: json["response"]?.string)
         }
-        if let credits, let data = String(data: credits.stdout, encoding: .utf8), let json = JSONValue.parse(data),
+        if let credits, credits.succeeded, let data = String(data: credits.stdout, encoding: .utf8), let json = JSONValue.parse(data),
            let window = parseCredits(json["command"]?["data"], fallback: json["response"]?.string) {
             windows.append(window)
         }
@@ -577,17 +586,17 @@ final class AntigravitySession: ProviderSession {
     /// The structured envelope: groups of models sharing a weekly and a
     /// 5-hour bucket. `remaining_fraction` is what is left, so the usage
     /// panel's percent is the complement.
-    private static func parseUsage(_ data: JSONValue?, fallback response: String?) -> [PlanLimits.Window] {
+    static func parseUsage(_ data: JSONValue?, fallback response: String?) -> [PlanLimits.Window] {
         var windows: [PlanLimits.Window] = []
         for group in data?["groups"]?.array ?? [] {
             let groupName = group["name"]?.string ?? "Models"
             for bucket in group["buckets"]?.array ?? [] {
-                guard let remaining = bucket["remaining_fraction"]?.double else { continue }
+                guard let remaining = bucket["remaining_fraction"]?.double, (0...1).contains(remaining) else { continue }
                 windows.append(PlanLimits.Window(
                     id: bucket["id"]?.string ?? "\(groupName)-\(windows.count)",
                     title: "\(groupName) · \(bucket["name"]?.string ?? "Limit")",
-                    percent: max(0, min(100, (1 - remaining) * 100)),
-                    resetsAt: bucket["reset_time"]?.string.flatMap(ISO8601DateFormatter().date(from:))
+                    percent: (1 - remaining) * 100,
+                    resetsAt: bucket["reset_time"]?.string.flatMap(PlanLimitsReader.parseDate)
                 ))
             }
         }
@@ -600,41 +609,40 @@ final class AntigravitySession: ProviderSession {
     private static func parseUsageText(_ response: String) -> [PlanLimits.Window] {
         var windows: [PlanLimits.Window] = []
         for line in response.components(separatedBy: .newlines) {
-            let parts = line.split(separator: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
-            guard parts.count >= 3 else { continue }
-            let percentText = parts[2].replacingOccurrences(of: "%", with: "")
-            guard let remaining = Double(percentText) else { continue }
-            let reset = parts.count >= 4 ? ISO8601DateFormatter().date(from: parts[3]) : nil
+            let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count >= 3, !parts[0].isEmpty, !parts[1].isEmpty else { continue }
+            let percentText = parts[2].hasSuffix("%") ? String(parts[2].dropLast()).trimmed : parts[2]
+            guard let remaining = Double(percentText), (0...100).contains(remaining) else { continue }
+            let reset = parts.count >= 4 ? PlanLimitsReader.parseDate(parts[3]) : nil
             windows.append(PlanLimits.Window(
                 id: "usage-\(windows.count)",
                 title: "\(parts[0]) · \(parts[1])",
-                percent: max(0, min(100, 100 - remaining)),
+                percent: 100 - remaining,
                 resetsAt: reset
             ))
         }
         return windows
     }
 
-    private static func parseCredits(_ data: JSONValue?, fallback response: String?) -> PlanLimits.Window? {
-        if let remaining = data?["remaining_credits"]?.int {
-            return PlanLimits.Window(
+    static func parseCredits(_ data: JSONValue?, fallback response: String?) -> PlanLimits.Window? {
+        func credits(_ remaining: Int) -> PlanLimits.Window {
+            PlanLimits.Window(
                 id: "ai-credits",
                 title: "AI credits · \(remaining) remaining",
                 percent: remaining > 0 ? 0 : 100,
                 resetsAt: nil
             )
         }
+        if let value = data?["remaining_credits"], let remaining = value.int, remaining >= 0,
+           value.double == nil || value.double == Double(remaining) {
+            return credits(remaining)
+        }
         guard let response else { return nil }
         for line in response.components(separatedBy: .newlines) {
-            let parts = line.split(separator: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+            let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
             guard parts.count >= 2, parts[0].localizedCaseInsensitiveContains("credit"),
-                  let remaining = Int(parts[1]) else { continue }
-            return PlanLimits.Window(
-                id: "ai-credits",
-                title: "AI credits · \(remaining) remaining",
-                percent: remaining > 0 ? 0 : 100,
-                resetsAt: nil
-            )
+                  let remaining = Int(parts[1]), remaining >= 0 else { continue }
+            return credits(remaining)
         }
         return nil
     }

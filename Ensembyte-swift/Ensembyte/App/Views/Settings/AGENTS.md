@@ -11,10 +11,10 @@
 - MCPSettingsPage.swift lists connected and available MCP servers.
 - MCPSetupPanel.swift opens setup instructions when an MCP server requires external steps.
 - ModelsSettingsPage.swift pins and reorders models. EffortSliderCard edits native effort or guided preferences and Fast Mode for future chats.
-- ProviderAccountsSection.swift selects provider accounts and shows usage windows.
+- ProviderAccountsSection.swift opens the scoped login shared by account settings, the checklist and usage views. It distinguishes exhausted credits from failed checks.
 - ProviderUpdateViews.swift presents provider CLI versions and update actions.
 - SettingsScrollTracker.swift reports scrolling to pause decorative work.
-- SettingsView.swift routes preference pages and shared accessibility actions.
+- SettingsView.swift routes preference pages and shared accessibility actions. It invalidates prior credentials immediately when a key changes.
 - ShortcutsSettingsPage.swift records application shortcuts.
 - TokenActivitySection.swift displays token use by day.
 - WallpaperCard.swift previews a local wallpaper and adjusts its blur.

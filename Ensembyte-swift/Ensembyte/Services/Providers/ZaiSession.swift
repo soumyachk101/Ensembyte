@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: GLM-এর মডেল, reasoning effort আর API-এর ত্রুটির কোড।
+ * [OUTPUT]: চ্যাটের অনুরোধ, কী, প্ল্যান আর ব্যবহারসীমার বার্তা।
+ * [POS]: একই HTTP স্ট্যাটাসে মডেল আর ব্যবহারের সীমা আলাদা করে।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// Native Z.ai agent: talks to https://api.z.ai/api/coding/paas/v4/chat/completions
@@ -52,12 +58,12 @@ final class ZaiSession: OpenAICompatibleSession {
         if (lower.contains("context") && (lower.contains("length") || lower.contains("window") || lower.contains("token"))) || lower.contains("prompt too long") {
             return "The conversation no longer fits GLM-5.3's context window. Start a new thread or compact first."
         }
-        if statusCode == 401 || lower.contains("token expired") || lower.contains("incorrect") || lower.contains("authentication") {
+        if Self.keyRejected(message, statusCode: statusCode) {
             return "Z.ai rejected the API key. Check it in Settings → Providers → Z.ai."
         }
         // 1311: the plan does not carry the model asked for. Nothing was spent, no window
         // is involved, and the model is named back so the picker can be set right.
-        if lower.contains("does not yet include access") {
+        if lower.contains("does not yet include access") || lower.hasPrefix("[1311]") {
             return "Your Z.ai Coding Plan does not include \(Self.planRefusedModel(in: message)). Pick GLM-5.3 or GLM-5.3 Flash for the model, or move up a plan tier."
         }
         // 1302 and 1305: the account's request rate, or Z.ai's own load. Both pass on their own.
@@ -85,7 +91,9 @@ final class ZaiSession: OpenAICompatibleSession {
         }
         // A spent window (1308, 1310, 1316–1321): "usage limit" is what auto-continue
         // listens for; it then reads the reset time from Z.ai's quota API.
-        if lower.contains("usage limit") || lower.contains("limit exhausted") || lower.contains("extra usage") {
+        let limitCodes = [1308, 1310, 1316, 1317, 1318, 1319, 1320, 1321]
+        if limitCodes.contains(where: { lower.hasPrefix("[\($0)]") })
+            || lower.contains("usage limit") || lower.contains("limit exhausted") || lower.contains("extra usage") {
             return "Your GLM Coding Plan usage limit is reached for this window. It refreshes on its own; the usage ring shows when. Details at z.ai/manage-apikey/subscription."
         }
         // 1211, and any other wording for a model Z.ai does not have.

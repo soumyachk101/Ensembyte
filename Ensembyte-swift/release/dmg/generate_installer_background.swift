@@ -1,36 +1,24 @@
 #!/usr/bin/env swift
-// Renders the Ensembyte installer (DMG) window background at 1x and 2x, plus a
-// preview composite that mimics how Finder lays out the two icons on top of it.
-//
-// Usage: swift generate_installer_background.swift <output-directory> [path/to/AppIcon.icns]
-//
-// The geometry here is the single source of truth shared with the pre-baked
-// .DS_Store (see release/dmg/README.md). If any of these constants change, the
-// .DS_Store must be re-baked so Finder's icon positions match the artwork:
-//   window content size: 660x370
-//   Ensembyte.app icon center: (165, 208)   Applications icon center: (495, 208)
-//   icon size: 128
+/**
+ * [INPUT]: Finder-এর স্থির বিন্যাস, AppKit আর ঐচ্ছিক অ্যাপ আইকন।
+ * [OUTPUT]: তীরহীন লুপের ১x আর ২x ব্যাকগ্রাউন্ড এবং লেবেলহীন প্রিভিউ।
+ * [POS]: DMG-র জন্য ছবি আঁকে। Finder আসল আইকন আর ফাইলের নাম বসায়।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 
-// Canvas + layout (points, top-left origin)
+// MARK: - Finder
 let canvasW: CGFloat = 660
 let canvasH: CGFloat = 370
-// The exported image carries extra flat-color bleed below the composition so
-// that no interpretation of Finder's WindowBounds (with or without titlebar
-// chrome) can ever expose an unpainted strip, which would render white in
-// light mode. Finder anchors backgrounds top-left, so the bleed only shows if
-// the content area is taller than the designed 370pt, and then it is just
-// more of the same flat color.
 let exportBleed: CGFloat = 60
 let appIconCenter = CGPoint(x: 165, y: 208)
 let applicationsIconCenter = CGPoint(x: 495, y: 208)
 let iconSize: CGFloat = 128
 
-// Brand tokens (website styles).
-let backgroundColor = NSColor(srgbRed: 0x0b / 255.0, green: 0x0e / 255.0, blue: 0x14 / 255.0, alpha: 1)
-let textPrimary = NSColor(srgbRed: 0xe8 / 255.0, green: 0xea / 255.0, blue: 0xed / 255.0, alpha: 1)
-let accent = NSColor(srgbRed: 0x4f / 255.0, green: 0x9c / 255.0, blue: 0xff / 255.0, alpha: 1)
-let wordmark = "Ensembyte"
+func ink(_ hex: Int, _ alpha: CGFloat = 1) -> NSColor {
+    NSColor(srgbRed: CGFloat(hex >> 16) / 255, green: CGFloat(hex >> 8 & 255) / 255,
+            blue: CGFloat(hex & 255) / 255, alpha: alpha)
+}
 let outputStem = "installer-background"
 
 guard CommandLine.arguments.count >= 2 else {
@@ -40,80 +28,130 @@ guard CommandLine.arguments.count >= 2 else {
 let outputDir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
-func notchPath(centerX: CGFloat, width: CGFloat, height: CGFloat, cornerRadius: CGFloat, filletRadius: CGFloat) -> CGPath {
-    let path = CGMutablePath()
-    let left = centerX - width / 2
-    let right = centerX + width / 2
-    path.move(to: CGPoint(x: left - filletRadius, y: 0))
-    path.addQuadCurve(to: CGPoint(x: left, y: filletRadius), control: CGPoint(x: left, y: 0))
-    path.addLine(to: CGPoint(x: left, y: height - cornerRadius))
-    path.addArc(tangent1End: CGPoint(x: left, y: height), tangent2End: CGPoint(x: left + cornerRadius, y: height), radius: cornerRadius)
-    path.addLine(to: CGPoint(x: right - cornerRadius, y: height))
-    path.addArc(tangent1End: CGPoint(x: right, y: height), tangent2End: CGPoint(x: right, y: height - cornerRadius), radius: cornerRadius)
-    path.addLine(to: CGPoint(x: right, y: filletRadius))
-    path.addQuadCurve(to: CGPoint(x: right + filletRadius, y: 0), control: CGPoint(x: right, y: 0))
-    path.closeSubpath()
-    return path
+// MARK: - Artwork
+
+func drawText(_ string: String, font: NSFont, color: NSColor, center: CGPoint, tracking: CGFloat = 0) {
+    let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .kern: tracking]
+    let text = NSAttributedString(string: string, attributes: attributes)
+    let size = text.size()
+    text.draw(at: CGPoint(x: center.x - size.width / 2, y: center.y - size.height / 2))
 }
 
-func drawText(_ string: String, font: NSFont, color: NSColor, center: CGPoint) {
-    let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-    let attributed = NSAttributedString(string: string, attributes: attributes)
-    let size = attributed.size()
-    attributed.draw(at: CGPoint(x: center.x - size.width / 2, y: center.y - size.height / 2))
+func gradient(_ colors: [NSColor]) -> CGGradient {
+    CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors.map(\.cgColor) as CFArray, locations: nil)!
+}
+
+func glow(_ context: CGContext, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ color: NSColor) {
+    context.saveGState()
+    context.translateBy(x: x, y: y)
+    context.scaleBy(x: w, y: h)
+    context.drawRadialGradient(gradient([color, color.withAlphaComponent(0)]),
+                               startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 1, options: [])
+    context.restoreGState()
+}
+
+// MARK: - Infinity
+
+// প্রতিটি পৃষ্ঠের বাঁক অনুযায়ী স্টুডিওর আলোর প্রতিফলন বদলায়।
+func drawLoop(_ context: CGContext) {
+    let samples = 1300
+    struct Section {
+        let origin: CGPoint
+        let normal: CGVector
+        let width: CGFloat
+        let twist: CGFloat
+        func point(_ u: CGFloat) -> CGPoint {
+            let amount = u * width
+            return CGPoint(x: origin.x + normal.dx * amount, y: origin.y + normal.dy * amount)
+        }
+    }
+    let sections: [Section] = (0...samples).map { index in
+        let t = .pi + CGFloat(index) * 2 * .pi / CGFloat(samples)
+        let x = 330 + 288 * sin(t)
+        let y = 207 + 103 * sin(2 * t)
+        let dx = 288 * cos(t)
+        let dy = 206 * cos(2 * t)
+        let length = hypot(dx, dy)
+        let width = 8 + 9 * pow(abs(sin(t)), 1.5) + 5 * sin(2 * t)
+        return Section(origin: CGPoint(x: x, y: y), normal: CGVector(dx: -dy / length, dy: dx / length),
+                       width: width, twist: 0.55 * sin(3 * t + 0.8))
+    }
+    func strip(_ offset: CGFloat) -> CGPath {
+        let path = CGMutablePath()
+        path.move(to: sections[0].point(offset))
+        for section in sections.dropFirst() { path.addLine(to: section.point(offset)) }
+        path.closeSubpath()
+        return path
+    }
+    context.saveGState()
+    context.setLineCap(.round)
+    context.setStrokeColor(ink(0x0c0914).cgColor)
+    context.setShadow(offset: CGSize(width: 0, height: -6), blur: 14, color: ink(0x000000,0.85).cgColor)
+    context.setLineWidth(15)
+    context.addPath(strip(0))
+    context.strokePath()
+    context.restoreGState()
+
+    // সরু আলোর রেখা আর পালিশ করা প্রান্ত।
+    for i in 0...420 {
+        let u = CGFloat(i) / 210 - 1
+        let v = asin(u)
+        func light(_ center: CGFloat, _ scale: CGFloat) -> CGFloat {
+            let d = (v - center) * scale
+            return exp(-d * d)
+        }
+        let rim = pow(abs(u), 12)
+        let specular = 0.8 * light(-0.82, 18) + 0.25 * light(-0.65, 4.5) + 0.5 * light(0.37, 30)
+        let edge = 0.8 * light(1.15, 16) + 0.8 * light(-1.34, 24)
+        let tint = 0.62 * light(0.69, 3.5) + 0.74 * light(-1.05, 7)
+        let soft = 0.16 * light(-0.34, 3)
+        let intensity = specular + edge + 0.22 * rim
+        let path = CGMutablePath()
+        for (j, section) in sections.enumerated() {
+            let skew = (1 - u * u) * section.twist
+            let point = section.point(u + skew * 0.79)
+            if j == 0 { path.move(to: point) } else { path.addLine(to: point) }
+        }
+        path.closeSubpath()
+        context.saveGState()
+        context.addPath(path)
+        context.setLineWidth(0.58)
+        context.replacePathWithStrokedPath()
+        context.clip()
+        func metal(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ shine: CGFloat) -> NSColor {
+            let l = (intensity + soft) * shine
+            return NSColor(srgbRed: min(1, l + r * tint + 0.045),
+                           green: min(1, l + g * tint + 0.027),
+                           blue: min(1, l + b * tint + 0.118), alpha: 1)
+        }
+        let colors = [
+            metal(0.16, 0.05, 0.4, 0.21), metal(0.54, 0.26, 1, 0.86), metal(0.32, 0.14, 0.86, 0.58),
+            metal(0.11, 0.05, 0.25, 0.21), metal(0.38, 0.23, 0.91, 0.95), metal(0.52, 0.3, 1, 0.65),
+            metal(0.3, 0.24, 0.8, 0.25), metal(0.25, 0.15, 0.72, 0.33), metal(0.31, 0.34, 0.97, 0.94),
+            metal(0.08, 0.18, 0.64, 0.42), metal(0.23, 0.4, 0.82, 0.39), metal(0.5, 0.65, 1, 1.2),
+            metal(0.12, 0.16, 0.45, 0.28)
+        ]
+        context.drawLinearGradient(gradient(colors), start: CGPoint(x: 20, y: 130), end: CGPoint(x: 642, y: 240),
+                                   options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+        context.restoreGState()
+    }
 }
 
 func drawBackground(into context: CGContext) {
-    // Flat base, matching the site's near-black canvas
-    context.setFillColor(backgroundColor.cgColor)
-    context.fill(CGRect(x: 0, y: 0, width: canvasW, height: canvasH + exportBleed))
+    let base = gradient([ink(0x18171f), ink(0x090810), ink(0x06050a), ink(0x0d0b15)])
+    context.drawLinearGradient(base, start: .zero, end: CGPoint(x: 0, y: canvasH + exportBleed), options: [])
+    glow(context, 155, 192, 230, 172, ink(0x5430bb, 0.38))
+    glow(context, 515, 196, 216, 167, ink(0x233e84, 0.33))
+    glow(context, 337, 330, 304, 88, ink(0x3d2363, 0.14))
+    drawLoop(context)
 
-    // One soft accent glow bleeding out from under the notch
-    context.saveGState()
-    let glowColors = [accent.withAlphaComponent(0.16).cgColor, accent.withAlphaComponent(0).cgColor] as CFArray
-    if let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: glowColors, locations: [0, 1]) {
-        context.translateBy(x: canvasW / 2, y: 4)
-        context.scaleBy(x: 1, y: 0.42)
-        context.drawRadialGradient(gradient, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 210, options: [])
-    }
-    context.restoreGState()
-
-    // The notch silhouette, hanging from the top edge with outward fillets
-    context.setFillColor(NSColor.black.cgColor)
-    context.addPath(notchPath(centerX: canvasW / 2, width: 150, height: 27, cornerRadius: 10, filletRadius: 7))
-    context.fillPath()
-
-    // Wordmark
-    drawText(wordmark, font: .systemFont(ofSize: 31, weight: .semibold), color: textPrimary, center: CGPoint(x: canvasW / 2, y: 88))
-
-    // A quiet straight arrow on the icons' centerline. Painted-pixel
-    // clearance is an equal 34pt on both sides, measured against each icon's
-    // VISUAL edge at this height (app icon case right edge x = 215.5, folder
-    // body left edge x = 431 + 5 = 436), with the 1.25pt round-cap overhang
-    // accounted for.
-    let arrowColor = NSColor(white: 1, alpha: 0.32)
-    let arrowY = appIconCenter.y
-    let arrowStart: CGFloat = 250.75
-    let arrowEnd: CGFloat = 400.75
-    // Shaft and chevron stroked as ONE path in ONE operation: with the
-    // translucent stroke color, separate strokes would double the alpha
-    // where they overlap at the vertex and render a brighter blob on the tip.
-    let arrowPath = CGMutablePath()
-    arrowPath.move(to: CGPoint(x: arrowStart, y: arrowY))
-    arrowPath.addLine(to: CGPoint(x: arrowEnd, y: arrowY))
-    arrowPath.move(to: CGPoint(x: arrowEnd - 11, y: arrowY - 9))
-    arrowPath.addLine(to: CGPoint(x: arrowEnd, y: arrowY))
-    arrowPath.addLine(to: CGPoint(x: arrowEnd - 11, y: arrowY + 9))
-    context.setStrokeColor(arrowColor.cgColor)
-    context.setLineWidth(2.5)
-    context.setLineCap(.round)
-    context.setLineJoin(.round)
-    context.addPath(arrowPath)
-    context.strokePath()
-
-    // Helper caption under the arrow
-    drawText("Drag to install", font: .systemFont(ofSize: 12, weight: .medium), color: NSColor(white: 1, alpha: 0.40), center: CGPoint(x: canvasW / 2, y: 246))
+    drawText("Install Ensembyte", font: .systemFont(ofSize: 28, weight: .semibold), color: ink(0xfaf9ff),
+             center: CGPoint(x: 330, y: 42), tracking: -0.7)
+    drawText("Drag the app to the Applications folder.", font: .systemFont(ofSize: 14, weight: .regular),
+             color: ink(0xc3bed6), center: CGPoint(x: 330, y: 72), tracking: -0.08)
 }
+
+// MARK: - Export
 
 func render(scale: CGFloat, height: CGFloat = canvasH, drawExtras: ((CGContext) -> Void)? = nil) -> NSBitmapImageRep {
     let pixelW = Int(canvasW * scale)
@@ -147,22 +185,19 @@ func writePNG(_ rep: NSBitmapImageRep, to url: URL) throws {
 try writePNG(render(scale: 1, height: canvasH + exportBleed), to: outputDir.appendingPathComponent("\(outputStem).png"))
 try writePNG(render(scale: 2, height: canvasH + exportBleed), to: outputDir.appendingPathComponent("\(outputStem)@2x.png"))
 
-// Preview composite: what the mounted window should look like, with icons and
-// Finder-style labels at the exact .DS_Store positions.
-func drawIcon(_ image: NSImage?, center: CGPoint, label: String, in context: CGContext) {
+// প্রিভিউতে কেবল আইকন দেখাও। ফাইলের নাম Finder-এর নিজস্ব।
+func drawIcon(_ image: NSImage?, center: CGPoint) {
     let rect = CGRect(x: center.x - iconSize / 2, y: center.y - iconSize / 2, width: iconSize, height: iconSize)
     image?.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-    drawText(label, font: .systemFont(ofSize: 12), color: textPrimary, center: CGPoint(x: center.x, y: center.y + iconSize / 2 + 12))
 }
-// The preview's app icon: an optional third argument names an .icns, else the installed Ensembyte's.
 let previewIconPath = CommandLine.arguments.dropFirst(2).first { $0.hasSuffix(".icns") }
 let appIcon = previewIconPath.flatMap { NSImage(contentsOfFile: $0) }
     ?? NSImage(contentsOfFile: "/Applications/Ensembyte.app/Contents/Resources/AppIcon.icns")
     ?? NSWorkspace.shared.icon(forFile: "/Applications/Ensembyte.app")
 let applicationsIcon = NSWorkspace.shared.icon(forFile: "/Applications")
-let preview = render(scale: 2) { context in
-    drawIcon(appIcon, center: appIconCenter, label: wordmark, in: context)
-    drawIcon(applicationsIcon, center: applicationsIconCenter, label: "Applications", in: context)
+let preview = render(scale: 2) { _ in
+    drawIcon(appIcon, center: appIconCenter)
+    drawIcon(applicationsIcon, center: applicationsIconCenter)
 }
 try writePNG(preview, to: outputDir.appendingPathComponent("preview-mock.png"))
 print("Rendered installer background + preview into \(outputDir.path)")

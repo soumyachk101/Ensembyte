@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses provider sessions, EffortScale, lifecycle gates, DiskWriter, and workspace services.
- * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, replaces the account session on automatic failover, dispatches project-scoped manual handoffs with attachments, forwards auto-merge verification requirements into Hydra head report turns, and scopes Mission Control actions to the displayed goal.
- * [POS]: Binds native effort at launch and dispatch. Restricts guided effort to ordinary outbound prompts. Delegates event admission to lifecycle gates.
+ * [INPUT]: Uses provider sessions, account-scoped failures on dispatch, completion and exit, EffortScale, lifecycle gates, DiskWriter, and workspace services.
+ * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, retains checkpoint controls, scopes account visits to one request and commits only fully merged queued work on automatic failover, dispatches project-scoped manual handoffs with attachments, forwards auto-merge verification requirements into Hydra head report turns, and scopes Mission Control actions to the displayed goal.
+ * [POS]: Rechecks the credential revision before session reuse and dispatch. Binds native effort at launch and dispatch. Restricts guided effort to ordinary outbound prompts. Delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -689,6 +689,7 @@ final class ThreadRuntime {
         /// restarts it and the policy in force is the one the session was made with.
         var antiSlopEnabled: Bool
         var accountID: UUID?
+        var credentialRevision: UUID?
     }
 
     init(threadID: UUID, app: AppModel) {
@@ -1064,13 +1065,6 @@ final class ThreadRuntime {
         return texts.joined(separator: " | ")
     }
 
-    func consumeFollowUpsAfterHandoff() {
-        guard !followUps.isEmpty else { return }
-        followUps.removeAll()
-        saveRevision += 1
-        saveNow()
-    }
-
     var hasSentPrompts: Bool {
         entries.contains { entry in
             if case .user(let message) = entry.item.content { return !message.isFromHydra }
@@ -1112,7 +1106,11 @@ final class ThreadRuntime {
             }
             return
         }
-        Task { await startTurn(text: outgoing, attachments: attachments, explicitGraphFollowUp: true) }
+        let completedTurn = !hasHandoffDraft && turns.last?.status == .completed ? turns.last?.id : nil
+        Task {
+            await startTurn(text: outgoing, attachments: attachments, explicitGraphFollowUp: true,
+                            newRequestAfter: completedTurn)
+        }
     }
 
     var hasWarmSession: Bool {
@@ -1218,7 +1216,7 @@ final class ThreadRuntime {
         guard state.auth != .signedOut,
               !state.isLimitReached,
               !state.isExhausted,
-              !state.lastUsageReadFailed,
+              !state.checkFailed,
               !app.autoContinue.isAccountLimited(active.id),
               !handoffVisitedAccountIDs.contains(active.id) else {
             return nil
@@ -1549,7 +1547,7 @@ final class ThreadRuntime {
     /// An interrupted turn keeps its queued follow-ups until a new send.
     private func flushFollowUpsIfIdle() {
         guard phase == .idle, !holdsFollowUpsForRecovery, !isRecoveringProviderTurn,
-              !followUpFlushScheduled, nextAutomaticFollowUpIndex != nil,
+              !followUpFlushScheduled, nextAutomaticFollowUpIndex != nil, !lastTurnHitLimit,
               thread?.lastStatus != .interrupted else { return }
         followUpFlushScheduled = true
         Task { await startQueuedFollowUpTurn() }
@@ -1559,7 +1557,7 @@ final class ThreadRuntime {
     /// heads' reports, or the user's own word) owns the queue now: its end drains it.
     private func startQueuedFollowUpTurn() async {
         followUpFlushScheduled = false
-        guard phase == .idle, !holdsFollowUpsForRecovery, !isRecoveringProviderTurn else { return }
+        guard phase == .idle, !holdsFollowUpsForRecovery, !isRecoveringProviderTurn, !lastTurnHitLimit else { return }
         // The queue drains exactly as after a completed turn: in order, skipping
         // prompts that emptied while queued.
         _ = drainFollowUps(after: .completed)
@@ -1681,7 +1679,8 @@ final class ThreadRuntime {
         hydraBrief: Bool = false, hydraTimeoutReport: Bool = false, continuationTurnID: UUID? = nil,
         explicitGraphFollowUp: Bool = false, queuedFollowUp: FollowUpPrompt? = nil,
         providerPromptOverride: String? = nil, isPausedResume: Bool = false,
-        handoff: ContinuationHandoffIntent? = nil
+        handoff: ContinuationHandoffIntent? = nil, mergedFollowUps: [FollowUpPrompt] = [],
+        newRequestAfter completedTurnID: UUID? = nil
     ) async {
         // A new turn must not race a provider-side archive. This wait occurs before
         // claiming the idle runtime, and the same session is restored before sending.
@@ -1745,7 +1744,10 @@ final class ThreadRuntime {
         }
         let inPlaceHandoff = persistedHandoffDraft.flatMap { $0.continuesInSourceThread ? $0 : nil }
         if let inPlaceHandoff {
-            guard canSendHandoffTurn(inPlaceHandoff) else {
+            guard canSendHandoffTurn(inPlaceHandoff), followUps == mergedFollowUps, followUpEdit == nil else {
+                if handoff != nil {
+                    appendNotice(.warning, "Your queued work changed. Review the unsent account handoff before continuing.")
+                }
                 if handoff == nil, draft.isEmpty { draft = ComposerDraft(text: text, attachments: attachments) }
                 return
             }
@@ -1773,6 +1775,12 @@ final class ThreadRuntime {
             if draft.isEmpty { draft = ComposerDraft(text: text, attachments: attachments) }
             app.showToast("The account continuation could not be saved for sending.")
             return
+        }
+        // কেবল সফল টার্নের পর সরাসরি পাঠানো অনুরোধে নতুন হিসাব শুরু হয়।
+        // বর্তমান অ্যাকাউন্ট রাখলে পুরনো বার্তার আইডি আর ফরওয়ার্ড করা প্রসঙ্গ সুরক্ষিত থাকে।
+        if let completedTurnID, turns.last?.id == completedTurnID, turns.last?.status == .completed,
+           inPlaceHandoff == nil, !handoffVisitedAccountIDs.isEmpty, let accountID = initialThread.providerAccountID {
+            handoffVisitedAccountIDs = [accountID]
         }
         turns.append(turn)
         saveRevision += 1
@@ -2029,6 +2037,11 @@ final class ThreadRuntime {
                     return
                 }
             }
+            guard self.session === session else { throw CancellationError() }
+            if thread.provider.acceptsAPIKey,
+               sessionSignature?.credentialRevision != app.providers.credentialRevision(for: thread.provider) {
+                throw ProviderError.failed("The API key changed before this message was sent. Review the account and send again.")
+            }
             updateTurn(turn.id) { $0.dispatchedToProvider = true }
             saveRevision += 1
             phase = .running
@@ -2061,9 +2074,7 @@ final class ThreadRuntime {
         } catch {
             guard currentTurnID == turn.id, terminalGate.reserveDelivery(turn.id) else { return }
             if finishTurnUpdatingCLI(error.localizedDescription, status: .failed, turnID: turn.id) { return }
-            if !(error is CancellationError), UsageLimitSignal.matches(error.localizedDescription), hydraAllowsAutomaticContinuation {
-                app.autoContinue.noteLimit(threadID, resetsAt: UsageLimitSignal.resetTime(in: error.localizedDescription))
-            }
+            if !(error is CancellationError) { observeAccountFailure(error.localizedDescription) }
             appendNotice(.error, error.localizedDescription)
             await finishTurn(status: .failed, turnID: turn.id)
         }
@@ -2156,8 +2167,14 @@ final class ThreadRuntime {
         let mayStartNewSession = allowNewSession && !legacyResume && recovery == nil
         let expectedSessionID = mayStartNewSession ? nil : resumeSessionID
         let launchEpoch = sessionEpoch
+        if thread.provider.acceptsAPIKey { await LoginEnvironment.load() }
+        guard sessionEpoch == launchEpoch else { throw CancellationError() }
+        let revision = app.providers.credentialRevision(for: thread.provider)
 
         func validateLaunchTarget() throws {
+            guard app.providers.credentialRevision(for: thread.provider) == revision else {
+                throw ProviderError.failed("The API key changed during setup. Review the account and send again.")
+            }
             guard !Task.isCancelled, let current = app.thread(threadID),
                   current.provider == thread.provider, current.projectID == thread.projectID,
                   current.worktreePath == thread.worktreePath, current.providerAccountID == thread.providerAccountID,
@@ -2217,7 +2234,8 @@ final class ThreadRuntime {
             launchInteraction: thread.provider == .antigravity || thread.provider == .omp ? thread.interactionMode : nil,
             hydra: hydra,
             antiSlopEnabled: app.settings.antiSlopEnabled,
-            accountID: account?.id
+            accountID: account?.id,
+            credentialRevision: revision
         )
         if recovery != nil, session?.isRunning == true {
             throw ProviderError.failed("Finish using the open provider session before recovering this turn.")
@@ -2308,11 +2326,14 @@ final class ThreadRuntime {
                     antiSlopEnabled: signature.antiSlopEnabled,
                     allowNewSession: mayStartNewSession
                 )
-                let created: any ProviderSession = switch thread.provider {
+                let created: OpenAICompatibleSession = switch thread.provider {
                 case .deepseek: DeepSeekSession(configuration: configuration)
                 case .meta: MetaSession(configuration: configuration)
                 case .zai: ZaiSession(configuration: configuration)
                 default: DeepSeekSession(configuration: configuration)
+                }
+                created.isCredentialCurrent = { [weak app, kind = thread.provider] in
+                    app?.providers.credentialRevision(for: kind) == revision
                 }
                 observe(created)
                 return created
@@ -2643,6 +2664,7 @@ final class ThreadRuntime {
         if error is SessionDeadlineError || error is URLError || error is CancellationError { return true }
         if case ProviderError.notInstalled = error { return true }
         let text = error.localizedDescription.lowercased()
+        if UsageLimitSignal.matches(text) || UsageLimitSignal.requiresSignIn(text) { return true }
         return ["timed out", "timeout", "network", "offline", "connection refused", "could not connect",
                 "unauthorized", "not authenticated", "sign in", "log in", "login", "401", "403",
                 "rate limit", "429", "usage limit", "overloaded"].contains { text.contains($0) }
@@ -3769,7 +3791,14 @@ final class ThreadRuntime {
         case .diff(let diff):
             if currentTurnID != nil { currentProviderDiff = diff }
         case .notice(let notice):
-            appendNotice(notice.level, notice.message)
+            if let limit = notice.limit, limit.threadID == threadID,
+               let checkpoint = continuationCheckpoint, checkpoint.id == limit.checkpointID,
+               checkpoint.state == .waiting, checkpoint.sourceTurnID == turns.last?.id {
+                append(TimelineItem(turnID: checkpoint.sourceTurnID, content: .notice(notice)))
+                scheduleSave()
+            } else {
+                appendNotice(notice.level, notice.message)
+            }
         case .usageLimit(let resetsAt):
             if hydraAllowsAutomaticContinuation {
                 app?.autoContinue.noteLimit(threadID, resetsAt: resetsAt)
@@ -3798,7 +3827,10 @@ final class ThreadRuntime {
                       isRunning: phase == .running), terminalGate.reserveDelivery(turnID) else { break }
             flushDeltas()
             if let error, finishTurnUpdatingCLI(error, status: status, turnID: turnID) { break }
-            if let error { appendNotice(.error, error) }
+            if let error {
+                if status == .failed { observeAccountFailure(error) }
+                appendNotice(.error, error)
+            }
             Task { await finishTurn(status: status, turnID: turnID) }
             if status == .completed { requestProviderTitle() }
         case .exited(let error):
@@ -3813,6 +3845,7 @@ final class ThreadRuntime {
             if let turnID = currentTurnID, terminalGate.reserveDelivery(turnID) {
                 let name = thread?.provider.displayName ?? "The agent"
                 if let error, finishTurnUpdatingCLI(error, status: .failed, turnID: turnID) { break }
+                if let error { observeAccountFailure(error) }
                 appendNotice(.error, error ?? "\(name) stopped unexpectedly.")
                 Task { await finishTurn(status: .failed, turnID: turnID) }
             }
@@ -5845,6 +5878,26 @@ final class ThreadRuntime {
 
     // MARK: - Persistence
 
+    private func observeAccountFailure(_ message: String) {
+        if UsageLimitSignal.requiresSignIn(message) {
+            if let accountID = thread?.providerAccountID, let account = app?.providers.accounts.account(accountID) {
+                app?.providers.refreshUsageIfNeeded(account, force: true)
+            }
+        } else if hydraAllowsAutomaticContinuation, UsageLimitSignal.explicitRefusal(message) {
+            app?.autoContinue.noteLimit(threadID, resetsAt: UsageLimitSignal.resetTime(in: message),
+                                        workspaceDepleted: UsageLimitSignal.workspaceDepleted(message))
+        }
+    }
+
+    /// প্রথম অনুরোধ প্রত্যাখ্যাত হলে এই স্থানীয় পরিচয় শুধু হস্তান্তরের জন্য। CLI-তে এটি দিয়ে resume চলে না।
+    var limitOwner: ContinuationCheckpoint.Owner? {
+        if let continuationOwner { return continuationOwner }
+        guard let thread, thread.providerSessionID == nil, let accountID = thread.providerAccountID,
+              turns.last?.dispatchedToProvider == true else { return nil }
+        return .init(provider: thread.provider, accountID: accountID,
+                     providerSessionID: "pre-session-\(threadID.uuidString.lowercased())", principal: thread.providerAccountPrincipal)
+    }
+
     var continuationOwner: ContinuationCheckpoint.Owner? {
         guard let thread, let sessionID = thread.providerSessionID, !sessionID.isEmpty,
               !thread.provider.supportsAccounts || thread.providerAccountID != nil else { return nil }
@@ -5880,7 +5933,7 @@ final class ThreadRuntime {
               thread.provider == intent.destinationProvider,
               let account = app.providers.accounts.account(intent.destinationAccountID),
               account.provider == thread.provider, app.providers.isLiveAccount(account) else { return false }
-        if continuationOwner == checkpoint.owner {
+        if limitOwner == checkpoint.owner {
             releaseSession(stop: true)
             app.updateThread(threadID) {
                 $0.providerAccountID = intent.destinationAccountID
@@ -5898,7 +5951,6 @@ final class ThreadRuntime {
         persistedHandoffDraft = intent
         handoffVisitedAccountIDs = intent.visitedAccountIDs
         if draft.isEmpty { draft.text = intent.draftText }
-        consumeFollowUpsAfterHandoff()
         return true
     }
 
@@ -5923,17 +5975,25 @@ final class ThreadRuntime {
         snapshot.head.turns.append(turn)
         snapshot.head.items.append(userItem)
         snapshot.head.itemPositions?[userItem.id] = (itemPositions.values.max() ?? 0) + 1
+        // ডিস্কে নতুন টার্ন আর তার সঙ্গে পাঠানো কিউ একসাথে বদলাই।
+        snapshot.head.followUps = []
         guard DiskWriter.shared.claimHandoffTurn(snapshot, consuming: intent) else { return false }
+        followUps.removeAll()
         acknowledgeSave(snapshot)
         persistedHandoffDraft = nil
         continuationCheckpoint = nil
         return true
     }
 
-    func sendHandoffTurnIfReady(attachments: [Attachment] = [], expected: ContinuationHandoffIntent? = nil) async {
+    func sendHandoffTurnIfReady(attachments: [Attachment] = [], expected: ContinuationHandoffIntent? = nil,
+                                mergedFollowUps: [FollowUpPrompt] = []) async {
         await ensureLoaded()
         guard let handoff = persistedHandoffDraft, expected == nil || expected == handoff,
               dispatchingHandoff != handoff, canSendHandoffTurn(handoff) else { return }
+        guard followUps == mergedFollowUps, followUpEdit == nil else {
+            appendNotice(.warning, "Review the queued work and unsent account handoff before continuing.")
+            return
+        }
         let outgoing = handoff.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !outgoing.isEmpty || !attachments.isEmpty else { return }
         dispatchingHandoff = handoff
@@ -5941,7 +6001,7 @@ final class ThreadRuntime {
         if !handoff.continuesInSourceThread || draft.text == handoff.draftText && draft.attachments.isEmpty {
             draft = ComposerDraft()
         }
-        await startTurn(text: outgoing, attachments: attachments, handoff: handoff)
+        await startTurn(text: outgoing, attachments: attachments, handoff: handoff, mergedFollowUps: mergedFollowUps)
     }
 
     private var hydraAllowsAutomaticContinuation: Bool {
@@ -6400,7 +6460,8 @@ extension ThreadRuntime {
                 launchInteraction: thread.provider == .antigravity || thread.provider == .omp ? thread.interactionMode : nil,
                 hydra: hydra,
                 antiSlopEnabled: app.settings.antiSlopEnabled,
-                accountID: account?.id
+                accountID: account?.id,
+                credentialRevision: app.providers.credentialRevision(for: thread.provider)
             )
         }
         observe(provider)

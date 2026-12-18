@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: চ্যাটের রানটাইম আর প্যানেলের অবস্থান।
+ * [OUTPUT]: চ্যাটের অ্যাকাউন্টের ব্যবহার ভাসমান প্যানেলে দেখায়।
+ * [POS]: UsagePanel-কে চ্যাটের মালিক জানায়।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
@@ -30,7 +36,7 @@ struct UsageFloatingPanel: View {
         Group {
             if hasSomething {
                 ScrollView(.vertical) {
-                    UsagePanel(usage: usage, provider: provider, headsProvider: headsProvider, fillsWidth: true)
+                    UsagePanel(usage: usage, provider: provider, headsProvider: headsProvider, accountID: runtime.thread?.providerAccountID, fillsWidth: true)
                         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { onContentHeight($0 + HydraPanel.stripHeight + 8) }
                         .padding(.top, HydraPanel.stripHeight)
                         .padding(.bottom, 8)

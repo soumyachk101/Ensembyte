@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Z.ai-এর কৃত্রিম মিটার আর নির্বাচিত কার্ডের সময়সীমা।
+ * [OUTPUT]: শুধু সঠিক সময়সীমা খালি হলেই reset নিশ্চিত হয়।
+ * [POS]: কোটার JSON থেকে নিশ্চিতকরণের সিদ্ধান্ত পর্যন্ত পরীক্ষা করে।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import XCTest
 @testable import Ensembyte
 
@@ -32,8 +38,7 @@ final class ZaiResetConfirmTests: XCTestCase {
     }
 
     func testAnyCreditWindowClearingConfirms() {
-        // One still-spent credit window does not block the confirm: a single cleared
-        // credit meter is enough, since a reset card clears the active one.
+        // নির্দিষ্ট কার্ড বাছাইয়ের আগের সাধারণ মিটার পরীক্ষা।
         let l = limits([("credit-0", 60), ("credit-1", 0), ("tools-0", 80)])
         XCTAssertTrue(ZaiAPI.isWindowCleared(l))
     }
@@ -51,5 +56,34 @@ final class ZaiResetConfirmTests: XCTestCase {
 
     func testEmptyWindows() {
         XCTAssertFalse(ZaiAPI.isWindowCleared(limits([])))
+    }
+
+    func testOnlySelectedPeriodConfirmsEvenIfMetersAreReordered() throws {
+        let meters = try XCTUnwrap(ZaiAPI.limits(from: ["data": ["limits": [
+            ["type": "CREDIT_LIMIT", "unit": 6, "number": 1, "percentage": 0],
+            ["type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 72],
+            ["type": "TIME_LIMIT", "percentage": 0],
+        ]]]))
+        XCTAssertTrue(ZaiAPI.isWindowCleared(meters, resetType: "WEEK"))
+        XCTAssertFalse(ZaiAPI.isWindowCleared(meters, resetType: "FIVE_HOUR"))
+        XCTAssertFalse(ZaiAPI.isWindowCleared(meters, resetType: "OTHER"))
+
+        let short = try XCTUnwrap(ZaiAPI.limits(from: ["data": ["limits": [
+            ["type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 0],
+            ["type": "CREDIT_LIMIT", "unit": 4, "number": 7, "percentage": 80],
+        ]]]))
+        XCTAssertTrue(ZaiAPI.isWindowCleared(short, resetType: "FIVE_HOUR"))
+        XCTAssertFalse(ZaiAPI.isWindowCleared(short, resetType: "WEEK"))
+    }
+
+    func testAmbiguousOrUnspecifiedPeriodCannotConfirmReset() throws {
+        let meters = try XCTUnwrap(ZaiAPI.limits(from: ["data": ["limits": [
+            ["type": "CREDIT_LIMIT", "percentage": 0],
+            ["type": "CREDIT_LIMIT", "unit": 6, "number": 1, "percentage": 0],
+            ["type": "CREDIT_LIMIT", "unit": 4, "number": 7, "percentage": 65],
+            ["type": "TIME_LIMIT", "unit": 3, "number": 5, "percentage": 0],
+        ]]]))
+        XCTAssertFalse(ZaiAPI.isWindowCleared(meters, resetType: "FIVE_HOUR"))
+        XCTAssertFalse(ZaiAPI.isWindowCleared(meters, resetType: "WEEK"))
     }
 }

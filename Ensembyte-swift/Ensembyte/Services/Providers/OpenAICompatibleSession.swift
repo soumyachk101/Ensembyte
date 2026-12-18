@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses provider configuration, permission events, Shell, NativeFileTools, and SSELineBuffer.
- * [OUTPUT]: Streams OpenAI-compatible sessions with bounded error bodies, SSE lines, and stream accumulators, and dispatches approved native tools.
- * [POS]: Owns provider tool approval. NativeFileTools enforces filesystem scope and redacts denials.
+ * [INPUT]: প্রোভাইডারের মডেল তালিকা, HTTP আর SSE উত্তর, প্রজেক্টের ফাইল আর টুল অনুমতি।
+ * [OUTPUT]: প্রতি অনুরোধে সেশনের চাবি যাচাই, সীমাবদ্ধ স্ট্রিম, অনুমোদিত টুল আর কী মুছে দেওয়া ত্রুটির বার্তা।
+ * [POS]: DeepSeek, Meta আর Z.ai-এর কোড আর ত্রুটির কারণ একসঙ্গে পড়ে। ফাইলের সীমা NativeFileTools যাচাই করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -41,6 +41,14 @@ class OpenAICompatibleSession: ProviderSession {
     var onEvent: ((ProviderEvent) -> Void)?
 
     let configuration: SessionConfiguration
+    var isCredentialCurrent: @MainActor () -> Bool = { true }
+
+    func requireCurrentCredential() throws {
+        guard isCredentialCurrent() else {
+            throw ProviderError.failed("The API key changed. Review the account in Settings and send again.")
+        }
+    }
+
     private let fileTools: NativeFileTools
     /// Root AGENTS.md/CLAUDE.md, injected into the system prompt and refreshed when
     /// they change so a resumed turn carries rules edited since the last one.
@@ -344,6 +352,30 @@ class OpenAICompatibleSession: ProviderSession {
     private var workingDirectory: String { configuration.workingDirectory.path }
     private var apiKey: String { (configuration.apiKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    nonisolated static func validateKey(_ value: String, modelsURL: URL, session: URLSession) async -> ProviderStatus.Auth {
+        let key = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return .signedOut }
+        var request = URLRequest(url: modelsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse else { return .unknown }
+        if http.statusCode == 401 { return .signedOut }
+        guard let json = JSONValue.parse(data) else { return .unknown }
+        if let error = json["error"], !error.isNull {
+            return keyRejected(providerMessage(error), statusCode: http.statusCode) ? .signedOut : .unknown
+        }
+        guard http.statusCode == 200, let models = json["data"]?.array,
+              models.allSatisfy({ $0["id"]?.string?.isEmpty == false }) else { return .unknown }
+        return .signedIn(nil)
+    }
+
+    nonisolated static func keyRejected(_ message: String, statusCode: Int) -> Bool {
+        let text = message.lowercased()
+        return statusCode == 401 || text.contains("invalid_api_key") || text.contains("authentication_error")
+            || text.contains("invalid api key") || text.contains("incorrect api key") || text.contains("token expired")
+    }
+
     // MARK: - Lifecycle
 
     func start() async throws -> String {
@@ -442,9 +474,6 @@ class OpenAICompatibleSession: ProviderSession {
                 condenseHistory()
                 let round = try await streamOneRound(model: currentModel, effort: input.effort)
                 reportUsage(round)
-                if round.statusCode == 401 || (round.rawError?.localizedCaseInsensitiveContains("invalid") == true && round.rawError?.localizedCaseInsensitiveContains("key") == true) {
-                    throw ProviderError.failed("\(config.title) rejected the API key. Check it in Settings → Providers → \(config.title).")
-                }
                 if let error = round.rawError, !error.isEmpty {
                     throw ProviderError.failed(friendlyError(error, statusCode: round.statusCode))
                 }
@@ -721,6 +750,7 @@ class OpenAICompatibleSession: ProviderSession {
 
         let bytes: URLSession.AsyncBytes
         let response: URLResponse
+        try requireCurrentCredential()
         do {
             (bytes, response) = try await URLSession.shared.bytes(for: request)
         } catch is CancellationError {
@@ -788,7 +818,7 @@ class OpenAICompatibleSession: ProviderSession {
             case .tokenUsage(let value):
                 tokenUsage = value
             case .streamError(let message):
-                streamError = message
+                streamError = redactKey(message)
             case .transportError(let error):
                 if let streamError, !streamError.isEmpty {
                     throw ProviderError.failed(friendlyError(streamError, statusCode: statusCode))
@@ -863,7 +893,7 @@ class OpenAICompatibleSession: ProviderSession {
                 if data == "[DONE]" { return true }
                 guard let json = JSONValue.parse(String(data)) else { return false }
                 if let err = json["error"], !err.isNull {
-                    await coalescer.emitStreamError(err["message"]?.string ?? err.displayText)
+                    await coalescer.emitStreamError(providerMessage(err))
                     return false
                 }
                 if let u = json["usage"], !u.isNull {
@@ -919,13 +949,25 @@ class OpenAICompatibleSession: ProviderSession {
         }
     }
 
-    private func errorMessage(fromBody body: String, statusCode: Int) -> String {
+    // একই HTTP স্ট্যাটাসে প্রোভাইডার একাধিক কারণ জানায়। SSE আর HTTP দুটোতেই কোডটি রাখি।
+    nonisolated private static func providerMessage(_ error: JSONValue) -> String {
+        let code = error["code"]?.displayText ?? error["type"]?.string
+        let message = error["message"]?.string ?? error.string ?? ""
+        guard let code, !code.isEmpty, !message.contains(code) else { return message }
+        return "[\(code)] \(message)"
+    }
+
+    private func redactKey(_ message: String) -> String {
+        apiKey.isEmpty ? message : message.replacingOccurrences(of: apiKey, with: "[redacted]")
+    }
+
+    func errorMessage(fromBody body: String, statusCode: Int) -> String {
         if let json = JSONValue.parse(body) {
-            let message = json["error"]?["message"]?.string ?? json["message"]?.string
-            if let message, !message.isEmpty { return message }
+            let message = Self.providerMessage(json["error"] ?? json)
+            if !message.isEmpty { return redactKey(message) }
         }
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { return String(trimmed.prefix(500)) }
+        if !trimmed.isEmpty { return String(redactKey(trimmed).prefix(500)) }
         return "\(config.title) returned status \(statusCode)."
     }
 

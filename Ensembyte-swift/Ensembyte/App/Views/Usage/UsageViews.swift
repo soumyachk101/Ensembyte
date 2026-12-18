@@ -1,17 +1,22 @@
+/**
+ * [INPUT]: চ্যাটের মালিক, প্রোভাইডার আর অ্যাকাউন্টের সর্বশেষ চেক।
+ * [OUTPUT]: ব্যবহারের সীমা, লগইন, আবার চেক করা আর পরিচয় আর workspace যাচাই করা reset।
+ * [POS]: চ্যাট আর সেটিংসে একই অ্যাকাউন্টের ফল আর কাজ একসঙ্গে রাখে।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 
-/// A provider's plan usage limits as the registry last read them: a header naming the plan,
-/// a row per rolling window, and a spinner or a note while they load or when none came back.
-/// The composer's usage popover and Settings, Providers both show limits through this view,
-/// so the two can never disagree. Refreshing is the caller's call: this only renders.
 struct PlanLimitsView: View {
     @Environment(AppModel.self) private var model
     let provider: ProviderKind
+    var boundAccountID: UUID? = nil
 
     var body: some View {
         let registry = model.providers
-        let limits = registry.planLimits[provider]
-        let isLoading = registry.loadingLimits.contains(provider)
+        let account = registry.usageAccount(for: provider, boundAccountID: boundAccountID)
+        let state = account.map { registry.accountState($0.id) }
+        let limits = provider.supportsAccounts ? state?.limits : registry.planLimits[provider]
+        let isLoading = state?.isChecking ?? registry.loadingLimits.contains(provider)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text(verbatim: limits?.planName.map { "Plan usage limits · \($0)" } ?? "Plan usage limits")
@@ -22,7 +27,28 @@ struct PlanLimitsView: View {
                     ProgressView().controlSize(.mini)
                 }
             }
-            if let limits {
+            if let account, registry.accounts.accounts(for: provider).count > 1 {
+                Text(verbatim: account.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1).truncationMode(.middle)
+                    .padding(.top, 4)
+            }
+            if let account, let state, state.needsSignIn || state.checkFailed {
+                HStack {
+                    Text(state.needsSignIn ? "Sign in again to this account." : "Couldn’t verify current usage.")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Button(state.needsSignIn ? "Sign in" : "Retry") {
+                        if state.needsSignIn { model.openLogin(for: account) }
+                        else { registry.refreshUsageIfNeeded(account, force: true) }
+                    }
+                    .disabled(isLoading || state.isWaitingForSignIn)
+                    .controlSize(.small)
+                }
+                .padding(.top, 10)
+            } else if provider.supportsAccounts && account == nil {
+                Text("This chat’s account is unavailable.").padding(.top, 8)
+            } else if let limits {
                 ForEach(limits.windows) { window in
                     LimitRow(window: window)
                         .padding(.top, 14)
@@ -34,39 +60,17 @@ struct PlanLimitsView: View {
                         Divider()
                             .padding(.top, 14)
                     }
-                    BankedResetsView(provider: provider, credits: credits)
+                    BankedResetsView(provider: provider, accountID: account?.id, credits: credits, binding: limits.resetBinding)
+                        .id(limits.resetBinding)
+                        .id(account?.id)
                         .padding(.top, 14)
                 }
-                // A read that filled no windows carries the provider's own words instead of
-                // silence: an expired login must never look like an unchanged number. The note
-                // sits at the foot of the block, small and quiet, with the one tap that fixes
-                // it beside it.
                 if let problem = limits.problem {
-                    if provider.isAPIKeyBased {
-                        HStack(alignment: .center, spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(Chrome.warning)
-                            Text(verbatim: problem)
-                                .font(.system(size: 11))
-                                .foregroundStyle(Chrome.secondaryText)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 8)
-                        }
-                        .padding(.top, 14)
-                    } else {
-                        HStack(spacing: 8) {
-                            Text(verbatim: "Click here to login again")
-                                .font(.system(size: 12))
-                                .foregroundStyle(Chrome.secondaryText)
-                            Spacer(minLength: 8)
-                            Button("Login") { Workspace.openTerminal(running: provider.loginCommand) }
-                                .buttonStyle(.glass)
-                                .controlSize(.small)
-                        }
-                        .padding(.top, 14)
-                    }
+                    Label(problem, systemImage: "exclamationmark.triangle")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Chrome.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 12)
                 }
             } else if !isLoading {
                 Text(verbatim: "\(provider.displayName) did not report plan limits.")
@@ -74,6 +78,10 @@ struct PlanLimitsView: View {
                     .foregroundStyle(Chrome.secondaryText)
                     .padding(.top, 8)
             }
+        }
+        .task(id: account?.id) {
+            if let account { registry.refreshUsageIfNeeded(account) }
+            else if !provider.supportsAccounts { registry.refreshPlanLimits(provider) }
         }
         .animation(Chrome.panelSlide, value: limits)
     }
@@ -197,14 +205,13 @@ fileprivate struct BankedResetRowModel: Identifiable {
     var credit: PlanLimits.ResetCredit?
 }
 
-/// A provider's banked resets (Codex's reset credits, Z.ai's reset cards): a one-line header
-/// with how many the account holds, then a row per reset with a button to spend it. Spending
-/// goes through the registry so the bars refresh in the same pass; a line under the header
-/// carries the outcome for a few seconds before it reads the count again.
+/// প্রতিটি স্বতন্ত্র reset আর আইডি ছাড়া ব্যবহারের একটিমাত্র বোতাম দেখায়।
 private struct BankedResetsView: View {
     @Environment(AppModel.self) private var model
     let provider: ProviderKind
+    let accountID: UUID?
     let credits: PlanLimits.ResetCredits
+    let binding: PlanLimits.ResetBinding
 
     fileprivate enum Phase: Equatable {
         case idle
@@ -217,13 +224,11 @@ private struct BankedResetsView: View {
     @State private var phase: Phase = .idle
     @State private var settle: Task<Void, Never>?
 
-    private var rows: [BankedResetRowModel] {
-        let listed = credits.credits.map { BankedResetRowModel(id: $0.id, credit: $0) }
-        let unlisted = (0..<max(0, credits.availableCount - listed.count)).map { BankedResetRowModel(id: "unlisted-\($0)", credit: nil) }
-        return listed + unlisted
-    }
-
     var body: some View {
+        let choices = credits.choices(at: .now)
+        let rows = choices.filter { binding.canSpend(provider, id: $0?.id) }.map { credit in
+            BankedResetRowModel(id: credit.map { "credit-" + $0.id } ?? "unlisted", credit: credit)
+        }
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Text(verbatim: "Banked resets")
@@ -236,6 +241,12 @@ private struct BankedResetsView: View {
             }
             // One line to a screen reader too, "Banked resets, 2 available".
             .accessibilityElement(children: .combine)
+            if choices.count != rows.count {
+                Text("Refresh usage to verify the account before using a reset.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Chrome.secondaryText)
+                    .padding(.top, 6)
+            }
             statusLine
             ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                 BankedResetRow(
@@ -295,7 +306,8 @@ private struct BankedResetsView: View {
         settle?.cancel()
         settle = Task {
             do {
-                let outcome = try await model.providers.consumeResetCredit(provider, row.credit?.id)
+                try Task.checkCancellation()
+                let outcome = try await model.providers.consumeResetCredit(provider, row.credit?.id, accountID: accountID, displayed: binding)
                 phase = .done(outcome)
             } catch {
                 phase = .failed(error.localizedDescription)
@@ -322,7 +334,7 @@ private struct BankedResetRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: row.credit?.title ?? (several ? "Reset \(index + 1)" : "Reset"))
+                Text(verbatim: row.credit?.title ?? (several && row.credit != nil ? "Reset \(index + 1)" : "Reset"))
                     .font(.system(size: 13))
                     .foregroundStyle(Chrome.primaryText)
                     .lineLimit(1)

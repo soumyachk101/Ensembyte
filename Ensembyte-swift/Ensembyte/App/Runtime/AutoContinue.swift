@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses account-bound limit events, persisted thread checkpoints, live provider account status, active Hydra state, and a clock.
- * [OUTPUT]: Continues automatic account switches on the originating thread, creates separate threads for manual handoffs, and reconciles pending switches and same-account waits.
+ * [INPUT]: Uses account and workspace limit events, persisted thread checkpoints, live provider account status, active Hydra state, and a clock.
+ * [OUTPUT]: Continues automatic account switches on the originating thread, creates separate threads for manual handoffs, holds incomplete queued work, and schedules waits after all blocking windows reset.
  * [POS]: Owns continuation timers, automatic failover selection, manual continuation, and handoff consent in the app runtime.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -37,6 +37,8 @@ final class AutoContinue {
         let owner: ContinuationCheckpoint.Owner
         let sourceTurnID: UUID
         let reset: Date?
+        let workspaceDepleted: Bool
+        let queued: [FollowUpPrompt]
     }
 
     @ObservationIgnored private weak var app: AppModel?
@@ -75,7 +77,7 @@ final class AutoContinue {
               !hasActiveHydraTeam(threadID),
               let runtime = app.existingRuntime(for: threadID),
               runtime.turns.last?.id == note.sourceTurnID,
-              note.owner == runtime.continuationOwner else { return false }
+              note.owner == runtime.limitOwner else { return false }
         if case .claimed = runtime.continuationCheckpoint?.state { return false }
         return true
     }
@@ -91,13 +93,14 @@ final class AutoContinue {
         return app.runningHydraHeads(of: threadID) > 0 || app.hydraHasPendingLanding(threadID)
     }
 
-    func noteLimit(_ threadID: UUID, resetsAt: Date?) {
-        guard let runtime = app?.existingRuntime(for: threadID), let owner = runtime.continuationOwner,
+    func noteLimit(_ threadID: UUID, resetsAt: Date?, workspaceDepleted: Bool = false) {
+        guard let runtime = app?.existingRuntime(for: threadID), let owner = runtime.limitOwner,
               let turnID = runtime.continuationSourceTurnID else { return }
         let reset = resetsAt.flatMap { $0 > now() ? $0 : nil }
-        if let existing = noted[threadID], existing.owner == owner, existing.sourceTurnID == turnID,
-           existing.reset != nil, reset == nil { return }
-        noted[threadID] = LimitSignal(owner: owner, sourceTurnID: turnID, reset: reset)
+        let previous = noted[threadID].flatMap { $0.owner == owner && $0.sourceTurnID == turnID ? $0 : nil }
+        let depleted = workspaceDepleted || previous?.workspaceDepleted == true
+        noted[threadID] = LimitSignal(owner: owner, sourceTurnID: turnID, reset: depleted ? nil : previous?.reset ?? reset,
+                                       workspaceDepleted: depleted, queued: previous?.queued ?? runtime.followUps)
     }
 
     func turnFinished(_ threadID: UUID, status: TurnStatus, continues: Bool) -> Bool {
@@ -106,7 +109,7 @@ final class AutoContinue {
               status == .failed, !continues, let thread = app.thread(threadID),
               !thread.isHydraHead, !thread.isArchived, !hasActiveHydraTeam(threadID),
               let runtime = app.existingRuntime(for: threadID),
-              runtime.turns.last?.id == note.sourceTurnID, note.owner == runtime.continuationOwner else { return false }
+              runtime.turns.last?.id == note.sourceTurnID, note.owner == runtime.limitOwner else { return false }
         if case .claimed = runtime.continuationCheckpoint?.state { return false }
         if let accountID = note.owner.accountID, let principal = note.owner.principal {
             knownPrincipals[accountID] = principal
@@ -114,9 +117,8 @@ final class AutoContinue {
         outcomes[threadID] = nil
         begin(threadID) { [weak self, weak runtime] token in
             guard let self, let runtime else { return }
-            let reset: Date?
-            if let reported = note.reset { reset = reported } else { reset = await self.readResetTime(note.owner) }
-            guard self.isCurrent(threadID, token), let app = self.app, runtime.continuationOwner == note.owner,
+            var reset = note.reset
+            guard self.isCurrent(threadID, token), let app = self.app, runtime.limitOwner == note.owner,
                   runtime.turns.last?.id == note.sourceTurnID, !runtime.isRunning else { return }
             if app.settings.autoSwitchAccountOnLimit, note.owner.provider.supportsAccounts,
                let sourceAccountID = note.owner.accountID {
@@ -127,9 +129,10 @@ final class AutoContinue {
                     return
                 }
                 guard self.isCurrent(threadID, token), let currentApp = self.app,
-                      runtime.continuationOwner == note.owner,
+                      runtime.limitOwner == note.owner,
                       runtime.turns.last?.id == note.sourceTurnID, !runtime.isRunning else { return }
-                if !currentApp.settings.autoContinueAfterLimit {
+                let hasHeldQueue = !runtime.followUps.isEmpty || !note.queued.isEmpty
+                if hasHeldQueue || !currentApp.settings.autoContinueAfterLimit {
                     let checkpoint = ContinuationCheckpoint(
                         id: UUID(), sourceTurnID: note.sourceTurnID, provider: note.owner.provider,
                         accountID: note.owner.accountID, providerSessionID: note.owner.providerSessionID,
@@ -141,18 +144,30 @@ final class AutoContinue {
                         self.showRecovery(threadID, checkpoint: checkpoint, message: "The continuation wait could not be saved.")
                         return
                     }
-                    self.notice(threadID, .warning,
-                                "Usage limit reached. No other signed-in account has headroom for automatic switching; this session needs manual continuation.",
-                                checkpoint: checkpoint)
+                    let message = hasHeldQueue
+                        ? "Usage limit reached. Review your queued work before continuing. Nothing queued was sent to another account."
+                        : "Usage limit reached. No other signed-in account has headroom for automatic switching; this session needs manual continuation."
+                    self.notice(threadID, .warning, message, checkpoint: checkpoint)
                     self.notifyUsageLimit(threadID)
                     return
                 }
             }
             guard self.app?.settings.autoContinueAfterLimit == true else { return }
+            if reset == nil, !note.workspaceDepleted, runtime.continuationOwner != nil {
+                if app.settings.autoSwitchAccountOnLimit, let id = note.owner.accountID {
+                    let state = app.providers.accountState(id)
+                    if !state.checkFailed { reset = self.resetTime(in: state.limits) }
+                } else {
+                    reset = await self.readResetTime(note.owner)
+                }
+                guard self.isCurrent(threadID, token), runtime.limitOwner == note.owner,
+                      runtime.turns.last?.id == note.sourceTurnID, !runtime.isRunning,
+                      app.settings.autoContinueAfterLimit else { return }
+            }
             if let sourceAccountID = note.owner.accountID, reset != nil || !PlanLimitsReader.exposesLimits(note.owner.provider) {
                 self.accountCooldowns.markLimited(sourceAccountID, resetsAt: reset, now: self.now(), margin: Self.margin)
             }
-            let supportsResume = note.owner.accountID != nil && note.owner.principal != nil && note.owner.provider == .codex
+            let supportsResume = runtime.continuationOwner != nil && note.owner.accountID != nil && note.owner.principal != nil && note.owner.provider == .codex
             let deadline = supportsResume ? reset.map { max($0.addingTimeInterval(Self.margin), self.now().addingTimeInterval(5)) } : nil
             let checkpoint = ContinuationCheckpoint(
                 id: UUID(), sourceTurnID: note.sourceTurnID, provider: note.owner.provider, accountID: note.owner.accountID,
@@ -280,10 +295,7 @@ final class AutoContinue {
     ) async -> (allowed: Bool, principal: ProviderAccountPrincipal?) {
         let principal: ProviderAccountPrincipal?
         let hadExecutable: Bool
-        if let cached = knownPrincipals[account.id] {
-            principal = cached
-            hadExecutable = false
-        } else if let executable = app.providers.executable(for: .codex) {
+        if let executable = app.providers.executable(for: .codex) {
             hadExecutable = true
             let env = app.providers.environment(for: .codex, account: account)
             principal = await app.providers.continuationPrincipal(
@@ -367,7 +379,7 @@ final class AutoContinue {
         guard isCurrent(threadID, token), let app = self.app, app.settings.autoSwitchAccountOnLimit,
               let currentThread = app.thread(threadID), !currentThread.isHydraHead, !currentThread.isArchived,
               !hasActiveHydraTeam(threadID), currentThread.projectID == thread.projectID,
-              runtime.continuationOwner == note.owner, runtime.turns.last?.id == note.sourceTurnID,
+              runtime.limitOwner == note.owner, runtime.turns.last?.id == note.sourceTurnID,
               !runtime.isRunning, runtime.continuationCheckpoint?.approvedHandoff == nil else { return false }
         if case .claimed = runtime.continuationCheckpoint?.state { return false }
 
@@ -393,6 +405,13 @@ final class AutoContinue {
         }
 
         var rejectedIDs = Set(priorVisited).union([sourceAccountID])
+        let sourceLimits = app.providers.accountState(sourceAccountID).limits
+        if note.workspaceDepleted || sourceLimits?.workspaceCreditsDepleted == true,
+           let workspace = sourceLimits?.workspace {
+            for account in providerAccounts where app.providers.accountState(account.id).limits?.workspace == workspace {
+                rejectedIDs.insert(account.id)
+            }
+        }
         var selectedFallback: ProviderAccount?
         var selectedPrincipal: ProviderAccountPrincipal?
         let workDirectory = URL(fileURLWithPath: currentThread.worktreePath ?? project.path, isDirectory: true)
@@ -401,7 +420,8 @@ final class AutoContinue {
             let loopNow = now()
             let candidates: [AutoSwitchCandidate] = providerAccounts.map { account in
                 let state = app.providers.accountState(account.id)
-                if account.id != sourceAccountID, !state.isLimitReached {
+                if account.id != sourceAccountID, !state.isLimitReached, !state.checkFailed,
+                   provider != .codex || state.limits?.ordinaryUsageAllowed == true {
                     accountCooldowns.clearIfRecovered(
                         account.id,
                         peakPercent: state.peakPercent,
@@ -415,8 +435,8 @@ final class AutoContinue {
                     peakPercent: state.peakPercent,
                     usageObservedAt: state.usageObservedAt,
                     exhausted: exhausted,
-                    lastUsageReadFailed: state.lastUsageReadFailed,
-                    principal: knownPrincipals[account.id],
+                    lastUsageReadFailed: state.checkFailed,
+                    principal: nil,
                     reservedCount: pendingSwitchReservations[account.id]?.count ?? 0,
                     limitReached: state.isLimitReached
                 )
@@ -449,7 +469,7 @@ final class AutoContinue {
                       let checkedApp = self.app,
                       checkedApp.settings.autoSwitchAccountOnLimit,
                       checkedApp.thread(threadID)?.isArchived == false,
-                      runtime.continuationOwner == note.owner,
+                      runtime.limitOwner == note.owner,
                       runtime.turns.last?.id == note.sourceTurnID,
                       !runtime.isRunning else {
                     return false
@@ -466,7 +486,9 @@ final class AutoContinue {
 
         guard let fallback = selectedFallback,
               app.providers.isLiveAccount(fallback),
-              app.providers.accountState(fallback.id).auth != .signedOut else {
+              case .signedIn = app.providers.accountState(fallback.id).auth,
+              !app.providers.accountState(fallback.id).checkFailed,
+              !app.providers.accountState(fallback.id).isExhausted else {
             return false
         }
 
@@ -478,6 +500,8 @@ final class AutoContinue {
             }
         }
 
+        guard runtime.followUps == note.queued, runtime.followUpEdit == nil,
+              note.queued.allSatisfy({ $0.attachments.isEmpty }) else { return false }
         let existingCheckpoint = runtime.continuationCheckpoint
         let baseCheckpoint: ContinuationCheckpoint
         if let existing = existingCheckpoint,
@@ -530,12 +554,13 @@ final class AutoContinue {
             }
             return false
         }
+        guard let handoff = runtime.continuationCheckpoint?.approvedHandoff else { return true }
         reservationTransferredToTurn = true
         let sourceID = threadID
         let fallbackID = fallback.id
         Task { @MainActor [weak self] in
             defer { self?.releaseSwitchAccount(fallbackID, sourceThreadID: sourceID) }
-            await runtime.sendHandoffTurnIfReady()
+            await runtime.sendHandoffTurnIfReady(expected: handoff, mergedFollowUps: note.queued)
         }
         return true
     }
@@ -571,7 +596,7 @@ final class AutoContinue {
         guard destState.auth != .signedOut,
               !destState.isLimitReached,
               !destState.isExhausted,
-              !destState.lastUsageReadFailed,
+              !destState.checkFailed,
               !isAccountLimited(destination.id) else { return nil }
 
         activeHandoffThreadIDs.insert(threadID)
@@ -594,7 +619,7 @@ final class AutoContinue {
             guard liveDestState.auth != .signedOut,
                   !liveDestState.isLimitReached,
                   !liveDestState.isExhausted,
-                  !liveDestState.lastUsageReadFailed,
+                  !liveDestState.checkFailed,
                   !self.isAccountLimited(liveDestination.id) else { return nil }
 
             var selectedPrincipal: ProviderAccountPrincipal?
@@ -718,9 +743,10 @@ final class AutoContinue {
             unmergedFiles: unmergedFiles,
             excluding: secrets
         )
+        let queuedText = destinationThreadID == threadID ? runtime.autoSwitchFollowUpsText : nil
         let remaining = AutoSwitchDraftBuilder.remainingWork(
             completedTools: completedTools,
-            followUpText: runtime.autoSwitchFollowUpsText,
+            followUpText: queuedText,
             unmergedFiles: unmergedFiles,
             excluding: secrets
         )
@@ -749,6 +775,11 @@ final class AutoContinue {
             return nil
         }
 
+        // পুরো কিউ একই বার্তায় না থাকলে মূল চ্যাটেই রেখে দিই।
+        if proposed.continuesInSourceThread, !runtime.followUps.isEmpty {
+            guard let queuedText, remaining.hasSuffix(" Queued follow-up requests: \(queuedText)"),
+                  proposed.draftText.contains("\n\nRemaining work: \(remaining)\n\nSource Git state:") else { return nil }
+        }
         var approved = baseCheckpoint
         guard let intent = approved.approveHandoff(proposed, expectedOwner: baseCheckpoint.owner),
               await runtime.writeContinuation(approved, replacing: existingCheckpoint),
@@ -767,7 +798,6 @@ final class AutoContinue {
             }
             return nil
         }
-        if !intent.continuesInSourceThread { runtime.consumeFollowUpsAfterHandoff() }
         notice(threadID, .info, noticeMessage, checkpoint: runtime.continuationCheckpoint ?? committed)
         if playSwitchedSound {
             let played = app.playSoundCue(.accountSwitched)
@@ -861,7 +891,7 @@ final class AutoContinue {
         let exposesLimits = PlanLimitsReader.exposesLimits(destAccount.provider)
         let usageHealthy: Bool
         if exposesLimits {
-            if state.lastUsageReadFailed || state.isLimitReached || accountCooldowns.isLimited(destAccount.id, at: currentNow) {
+            if state.checkFailed || state.isLimitReached || accountCooldowns.isLimited(destAccount.id, at: currentNow) {
                 usageHealthy = false
             } else if let observed = state.usageObservedAt,
                       currentNow.timeIntervalSince(observed) <= AutoSwitchPolicy.maxUsageAge,
@@ -926,7 +956,7 @@ final class AutoContinue {
             begin(id) { [weak self, weak runtime] token in
                 guard let self, let runtime else { return }
                 var checkpoint = restored
-                if restored.state == .waiting, restored.waitDeadline == nil,
+                if restored.state == .waiting, restored.waitDeadline == nil, runtime.followUps.isEmpty,
                    runtime.continuationOwner == restored.owner, app.settings.autoContinueAfterLimit,
                    restored.principal != nil, restored.provider == .codex,
                    let reset = await self.readResetTime(restored.owner) {
@@ -1032,10 +1062,15 @@ final class AutoContinue {
               let executable = app.providers.executable(for: owner.provider) else { return nil }
         let environment = app.providers.environment(for: owner.provider, account: account)
         let limits = await PlanLimitsReader.read(owner.provider, executable: executable, environment: environment)
+        return resetTime(in: limits)
+    }
+
+    private func resetTime(in limits: PlanLimits?) -> Date? {
+        guard limits?.workspaceCreditsDepleted != true else { return nil }
         let date = now()
         return limits?.windows
             .filter { $0.percent.isFinite && $0.percent >= 95 && ($0.resetsAt ?? .distantPast) > date }
-            .max { $0.percent < $1.percent }?.resetsAt
+            .compactMap(\.resetsAt).max()
     }
 
     private func showRecovery(_ id: UUID, checkpoint: ContinuationCheckpoint, message: String) {

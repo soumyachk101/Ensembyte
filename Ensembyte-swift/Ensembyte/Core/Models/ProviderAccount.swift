@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses provider config-home conventions and CryptoKit hashing.
- * [OUTPUT]: Defines account slots, their selection book, and opaque login principals.
- * [POS]: Keeps provider login identity distinct from the account slot that owns the config home.
+ * [INPUT]: CLI-এর নিজস্ব হোমের নিয়ম আর CryptoKit।
+ * [OUTPUT]: অ্যাকাউন্টের স্লট, নির্বাচিত স্লট, ব্যক্তিগত ফাইল আর লগইনের পরিচয়।
+ * [POS]: হোমের স্থায়ী পরিচয় আর বর্তমান ব্যবহারকারীর পরিচয় আলাদা রাখে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import CryptoKit
@@ -145,13 +145,16 @@ extension ProviderKind {
         return (LoginEnvironment.homeDirectory as NSString).appendingPathComponent(folder)
     }
 
-    /// Entries of the default home an account keeps to itself: the login and what is keyed
-    /// to it. Everything else (sessions, settings, skills, plugins) is linked from the
-    /// default home, so a thread resumes and a setting applies whichever account runs it.
+    /// লগইন, প্রক্রিয়ার সংযোগ আর লক প্রতিটি হোমের নিজস্ব।
     var accountPrivateEntries: Set<String> {
         switch self {
-        case .claude: [".credentials.json", ".claude.json", ".claude.json.lock", "backups"]
-        case .codex: ["auth.json"]
+        case .claude: [".credentials.json", ".credentials.json.lock", ".claude.json", ".claude.json.lock", "backups"]
+        case .codex: [
+            "auth.json", "auth.json.lock", "auth.lock", "app-server-control", "app-server-daemon",
+            "ipc", ".tmp", "tmp", "installation_id", "mcp-oauth-locks",
+            ".codex-global-state.json", ".codex-global-state.json.bak", ".codex-global-state.sqlite",
+            ".codex-global-state.sqlite-wal", ".codex-global-state.sqlite-shm",
+        ]
         case .grok: ["auth.json", "auth.json.lock"]
         default: []
         }

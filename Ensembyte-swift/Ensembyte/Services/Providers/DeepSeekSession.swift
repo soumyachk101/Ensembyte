@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: DeepSeek-এর মডেল, reasoning effort আর HTTP উত্তর।
+ * [OUTPUT]: চ্যাটের অনুরোধ, লগইন, ব্যালান্স আর রেট লিমিটের বার্তা।
+ * [POS]: OpenAICompatibleSession থেকে DeepSeek-এর কারণ বেছে দেখায়।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// Native DeepSeek agent: talks to https://api.deepseek.com/chat/completions
@@ -41,7 +47,11 @@ final class DeepSeekSession: OpenAICompatibleSession {
 
     override func friendlyError(_ message: String, statusCode: Int) -> String {
         let lower = message.lowercased()
-        if lower.contains("balance") || lower.contains("insufficient") {
+        if Self.keyRejected(message, statusCode: statusCode) {
+            return "DeepSeek rejected the API key. Check it in Settings → Providers → DeepSeek."
+        }
+        if statusCode == 402 || lower.contains("insufficient balance") || lower.contains("insufficient_balance")
+            || lower.contains("insufficient_quota") || lower.contains("out of credits") {
             return "DeepSeek has no balance left. Top up at platform.deepseek.com, then try again."
         }
         if statusCode == 429 || lower.contains("rate limit") {

@@ -1,6 +1,6 @@
 /**
- * [INPUT]: Uses AutoSwitchPolicy, AccountCooldownTracker, AutoSwitchDraftBuilder, AutoContinue, AppModel, ThreadRuntime, and local multi-account Codex fixtures.
- * [OUTPUT]: Verifies fallback selection, cooldowns, hop/ping-pong prevention, secret sanitization, settings persistence, same-thread transcript and sidebar continuity, and idempotent handoff recovery.
+ * [INPUT]: Uses AutoSwitchPolicy, AccountCooldownTracker, AutoSwitchDraftBuilder, AutoContinue, AppModel, ThreadRuntime, and isolated multi-account Codex, Claude and Grok CLI fixtures.
+ * [OUTPUT]: Verifies fallback selection, cooldowns, per-request hop limits, replay and ping-pong prevention, secret sanitization, settings persistence, same-thread transcript and sidebar continuity, checkpoint controls, multi-window reset timing, and lossless queued work across account handoffs.
  * [POS]: Covers unit and integration invariants for automatic account switching on provider usage limits.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -441,6 +441,67 @@ final class AutoSwitchAccountTests: XCTestCase {
     }
 
     @MainActor
+    func testClaudeAndGrokResumeInSameThreadWithOneReplacementSend() async throws {
+        for provider in [ProviderKind.claude, .grok] {
+            let fixture = try MultiAccountFixture(accountSpecs: [("source", 100), ("next", 12)], provider: provider)
+            defer { fixture.cleanUp() }
+            let app = fixture.app
+            app.settings.autoSwitchAccountOnLimit = false
+            app.settings.autoContinueAfterLimit = false
+            let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+            let threads = app.threads.map(\.id)
+            app.updateThread(runtime.threadID) {
+                $0.providerSessionID = "fixture-source"
+                $0.hasCustomTitle = true
+            }
+            // Claude-এর Keychain বা OAuth পড়ার দরকার নেই। Grok কোনো usage window দেয় না।
+            let engine = AutoContinue(app: app, refreshAccounts: { kind in
+                XCTAssertEqual(kind, provider)
+                for (index, account) in fixture.accounts.enumerated() {
+                    let registry = app.providers
+                    guard let auth = registry.beginAccountRead(account, kind: .auth) else { return XCTFail() }
+                    registry.recordAccountAuth(.signedIn("user-\(index)@example.test"), from: auth)
+                    if provider == .claude, let usage = registry.beginAccountRead(account, kind: .usage) {
+                        let window = PlanLimits.Window(id: "session", title: "Session", percent: index == 0 ? 100 : 12, resetsAt: nil)
+                        registry.recordAccountUsage(PlanLimits(planName: nil, windows: [window]), from: usage)
+                    }
+                }
+            })
+            runtime.rehearseTurn("Finish the migration")
+            let sourceTurn = try XCTUnwrap(runtime.turns.last?.id)
+            XCTAssertEqual(runtime.limitOwner?.accountID, fixture.accounts[0].id)
+            app.settings.autoSwitchAccountOnLimit = true
+            engine.noteLimit(runtime.threadID, resetsAt: nil)
+            XCTAssertTrue(engine.shouldInterceptFailedTurnForLimit(runtime.threadID), provider.rawValue)
+            app.settings.autoSwitchAccountOnLimit = false
+            runtime.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached"))
+            let stopped = await fixture.eventually { !runtime.isRunning }
+            XCTAssertTrue(stopped)
+            app.settings.autoSwitchAccountOnLimit = true
+            XCTAssertTrue(engine.turnFinished(runtime.threadID, status: .failed, continues: false))
+            let completed = await fixture.eventually {
+                !runtime.isRunning && runtime.turns.count == 2 && runtime.turns.last?.status == .completed
+            }
+            XCTAssertTrue(completed, provider.rawValue)
+            await engine.reconcile([runtime.threadID])
+            XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+            XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+            XCTAssertEqual(app.thread(runtime.threadID)?.providerAccountID, fixture.accounts[1].id)
+            XCTAssertEqual(app.threads.map(\.id), threads)
+            XCTAssertEqual(runtime.turns.first?.id, sourceTurn)
+            XCTAssertEqual(runtime.handoffVisitedAccountIDs, [fixture.accounts[0].id])
+            let saved = await Storage.readDocument(runtime.threadID)
+            let document = try XCTUnwrap(saved?.document)
+            let replies = document.items.filter {
+                if case .assistant(let message) = $0.content { return message.text == "Migration complete" }
+                return false
+            }
+            XCTAssertEqual(replies.count, 1)
+            XCTAssertEqual(replies.first?.turnID, runtime.turns.last?.id)
+        }
+    }
+
+    @MainActor
     func testChainedSecondLimitSwitchesToThirdAccountWithoutPingPongBackToFirst() async throws {
         // Account 0 resets usage dynamically back to 5% on refresh, yet MUST NOT be revisited in the same chain!
         let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 10), ("95", 25)])
@@ -552,6 +613,165 @@ final class AutoSwitchAccountTests: XCTestCase {
     }
 
     @MainActor
+    func testWaitNoticeKeepsItsTurnAndCancellationIDAcrossSave() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("a", 100)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = false
+        app.settings.autoContinueAfterLimit = true
+        let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Keep the wait cancellable")
+        session.onEvent?(.usageLimit(resetsAt: Date.now.addingTimeInterval(900)))
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached"))
+        let scheduled = await fixture.eventually { app.autoContinue.resumesAt[runtime.threadID] != nil }
+        XCTAssertTrue(scheduled)
+        let checkpoint = try XCTUnwrap(runtime.continuationCheckpoint)
+        let linked = runtime.entries.filter { entry in
+            guard case .notice(let notice) = entry.item.content else { return false }
+            return notice.limit == LimitNotice(threadID: runtime.threadID, checkpointID: checkpoint.id)
+        }
+        XCTAssertEqual(linked.count, 1)
+        XCTAssertEqual(linked.first?.turnID, checkpoint.sourceTurnID)
+        XCTAssertFalse(runtime.entries.contains { runtime.isLatestLimitNoticeEntry($0.id) })
+        runtime.saveNow()
+        let saved = await Storage.readDocument(runtime.threadID)
+        XCTAssertTrue(saved?.document.items.contains { item in
+            guard item.turnID == checkpoint.sourceTurnID, case .notice(let notice) = item.content else { return false }
+            return notice.limit?.checkpointID == checkpoint.id
+        } == true)
+        let cancelled = await app.autoContinue.cancelWait(runtime.threadID, checkpointID: checkpoint.id)
+        XCTAssertTrue(cancelled)
+        XCTAssertNil(app.autoContinue.resumesAt[runtime.threadID])
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+    }
+
+    @MainActor
+    func testContinuationWaitsForLastBlockingWindowButNotUnusedWindows() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("a", 100)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = false
+        app.settings.autoContinueAfterLimit = true
+        let home = URL(fileURLWithPath: try XCTUnwrap(fixture.accounts[0].home))
+        let requested = Int(Date.now.timeIntervalSince1970) + 1800
+        for (secondary, deadline) in [(100, requested + 7200), (10, requested)] {
+            let response = """
+            {"rateLimits":{"primary":{"usedPercent":100,"resetsAt":\(requested)},"secondary":{"usedPercent":\(secondary),"resetsAt":\(requested + 7200)}}}
+            """
+            try Data(response.utf8).write(to: home.appending(path: ".fixture-windows"))
+            let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+            let session = try await runtime.codexSessionForVoice()
+            fixture.persistSession(session, runtime: runtime)
+            runtime.rehearseTurn("Resume when the account is ready")
+            session.onEvent?(.usageLimit(resetsAt: nil))
+            runtime.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached"))
+            let scheduled = await fixture.eventually { app.autoContinue.resumesAt[runtime.threadID] != nil }
+            XCTAssertTrue(scheduled)
+            XCTAssertEqual(app.autoContinue.resumesAt[runtime.threadID], Date(timeIntervalSince1970: Double(deadline) + AutoContinue.margin))
+            _ = await app.autoContinue.cancelWait(runtime.threadID)
+        }
+    }
+
+    @MainActor
+    func testUnmergedQueuedWorkStaysOnSourceAndNeverGoesToAnotherAccount() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("a", 100), ("b", 5)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = true
+        app.settings.autoContinueAfterLimit = true
+        let file = fixture.projectURL.appending(path: "notes.txt")
+        try Data("private".utf8).write(to: file)
+        let attachment = Attachment(name: "notes.txt", path: file.path, mimeType: "text/plain")
+        for (text, attachments): (String, [Attachment]) in [
+            ("", [attachment]), ("Inspect these notes", [attachment]),
+            (String(repeating: "x", count: 801), []), ("Review /tmp/omitted.txt", []), ("ok", [])
+        ] {
+            let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+            let session = try await runtime.codexSessionForVoice()
+            fixture.persistSession(session, runtime: runtime)
+            runtime.rehearseTurn("Check the migration")
+            runtime.enqueueFollowUp(text: text, attachments: attachments)
+            let queued = runtime.followUps
+            session.onEvent?(.usageLimit(resetsAt: Date.now.addingTimeInterval(900)))
+            runtime.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached"))
+            let stopped = await fixture.eventually {
+                !runtime.isRunning && (!app.autoContinue.hasPendingWork(for: runtime.threadID)
+                    || app.autoContinue.resumesAt[runtime.threadID] != nil)
+            }
+            XCTAssertTrue(stopped)
+            XCTAssertEqual(runtime.thread?.providerAccountID, fixture.accounts[0].id)
+            XCTAssertEqual(runtime.followUps, queued)
+            XCTAssertNil(app.autoContinue.resumesAt[runtime.threadID])
+            XCTAssertTrue(runtime.entries.contains { entry in
+                if case .notice(let note) = entry.item.content { return note.message.localizedCaseInsensitiveContains("queued") }
+                return false
+            })
+            runtime.saveNow()
+            let saved = await Storage.readDocument(runtime.threadID)
+            XCTAssertEqual(saved?.document.followUps.map(\.id), queued.map(\.id))
+        }
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
+    }
+
+    @MainActor
+    func testQueuedEditDuringUsageSweepIsNotConsumedOrForwarded() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("a", 100), ("b", 5)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = true
+        app.settings.autoContinueAfterLimit = false
+        let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Check the migration")
+        runtime.enqueueFollowUp(text: "First request", attachments: [])
+        let id = try XCTUnwrap(runtime.followUps.first?.id)
+        let home = URL(fileURLWithPath: try XCTUnwrap(fixture.accounts[1].home))
+        let hold = home.appending(path: ".hold-usage-read")
+        try Data().write(to: hold)
+        defer { try? FileManager.default.removeItem(at: hold) }
+        session.onEvent?(.usageLimit(resetsAt: nil))
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached"))
+        let began = await fixture.eventually { FileManager.default.fileExists(atPath: home.appending(path: ".usage-read-started").path) }
+        XCTAssertTrue(began)
+        runtime.updateFollowUp(id, text: "Changed while switching", attachments: [])
+        try FileManager.default.removeItem(at: hold)
+        let finished = await fixture.eventually { !runtime.isRunning && !app.autoContinue.hasPendingWork(for: runtime.threadID) }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(runtime.thread?.providerAccountID, fixture.accounts[0].id)
+        XCTAssertEqual(runtime.followUps.map(\.text), ["Changed while switching"])
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
+    }
+
+    @MainActor
+    func testManualHandoffLeavesQueuedItemsOnOriginalThread() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("a", 100), ("b", 5)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = false
+        app.settings.autoContinueAfterLimit = true
+        let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Review the current change")
+        runtime.enqueueFollowUp(text: "Keep this separate", attachments: [])
+        let queued = runtime.followUps
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Your workspace is out of credits."))
+        let idle = await fixture.eventually { !runtime.isRunning && !app.autoContinue.hasPendingWork(for: runtime.threadID) }
+        XCTAssertTrue(idle)
+        let destination = await app.autoContinue.continueStoppedThread(runtime.threadID, on: fixture.accounts[1].id)
+        let target = app.runtime(for: try XCTUnwrap(destination))
+        let finished = await fixture.eventually { target.turns.count == 1 && !target.isRunning }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(runtime.followUps, queued)
+        XCTAssertFalse(target.sentPrompts.joined().contains("Keep this separate"))
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+    }
+
+    @MainActor
     func testAutoSwitchSkipsHydraHeadAndDeletePreservesSharedWorktree() async throws {
         let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 15)])
         defer { fixture.cleanUp() }
@@ -636,6 +856,69 @@ final class AutoSwitchAccountTests: XCTestCase {
     func testReconcilePendingSameThreadSwitchStartsReplacementOnce() async throws {
         let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 12)])
         defer { fixture.cleanUp() }
+        _ = try await recoverSameThreadSwitch(fixture, visited: [fixture.accounts[0].id])
+    }
+
+    @MainActor
+    func testOnlyANewComposerSendCanReuseRecoveredAccountAfterHopCap() async throws {
+        for queued in [true, false] {
+            let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 12)])
+            defer { fixture.cleanUp() }
+
+            let visited = (1..<AutoSwitchPolicy.maxHopCount).map { _ in UUID() } + [fixture.accounts[0].id]
+            let runtime = try await recoverSameThreadSwitch(fixture, visited: visited)
+            try fixture.setUsagePercent(accountIndex: 0, percent: 2)
+            try fixture.setUsagePercent(accountIndex: 1, percent: 100)
+            let home = URL(fileURLWithPath: try XCTUnwrap(fixture.accounts[1].home))
+            try Data("reject\n".utf8).write(to: home.appending(path: ".fixture-scenario"))
+            if queued {
+                runtime.enqueueFollowUp(text: "Queued follow-up", attachments: [])
+            } else {
+                runtime.draft.text = "Start an independent task"
+                runtime.send()
+            }
+            let settled = await fixture.eventually {
+                !runtime.isRunning && runtime.turns.count >= 3 && (
+                    runtime.continuationCheckpoint?.state == .waiting || runtime.turns.last?.status == .completed
+                )
+            }
+            XCTAssertTrue(settled)
+            XCTAssertEqual(runtime.turns.count, queued ? 3 : 4)
+            XCTAssertEqual(runtime.turns.last?.status, queued ? .failed : .completed)
+            XCTAssertEqual(fixture.app.thread(runtime.threadID)?.providerAccountID, fixture.accounts[queued ? 1 : 0].id)
+            XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), queued ? 0 : 1)
+            XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 2)
+            let persisted = await Storage.readDocument(runtime.threadID)
+            XCTAssertEqual(persisted?.document.handoffVisitedAccountIDs, queued ? visited : [fixture.accounts[1].id])
+        }
+    }
+
+    @MainActor
+    func testFreshComposerSendPreservesBothRepliesWhenProviderReusesAnItemID() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 12)])
+        defer { fixture.cleanUp() }
+        let runtime = try await recoverSameThreadSwitch(fixture, visited: [fixture.accounts[0].id])
+        let home = URL(fileURLWithPath: try XCTUnwrap(fixture.accounts[1].home))
+        try Data("reuse-item\n".utf8).write(to: home.appending(path: ".fixture-scenario"))
+        runtime.draft.text = "Write another reply"
+        runtime.send()
+        let completed = await fixture.eventually {
+            !runtime.isRunning && runtime.turns.count == 3 && runtime.turns.last?.status == .completed
+        }
+        XCTAssertTrue(completed)
+        let persisted = await Storage.readDocument(runtime.threadID)
+        let document = try XCTUnwrap(persisted?.document)
+        let replies = document.items.filter {
+            if case .assistant(let message) = $0.content { return message.text == "Reply from account 82" }
+            return false
+        }
+        XCTAssertEqual(replies.compactMap(\.turnID), Array(runtime.turns.suffix(2).map(\.id)))
+        XCTAssertEqual(Set(replies.map(\.id)).count, 2)
+        XCTAssertEqual(document.handoffVisitedAccountIDs, [fixture.accounts[1].id])
+    }
+
+    @MainActor
+    private func recoverSameThreadSwitch(_ fixture: MultiAccountFixture, visited: [UUID]) async throws -> ThreadRuntime {
         fixture.app.settings.autoSwitchAccountOnLimit = false
         fixture.app.settings.autoContinueAfterLimit = false
         let origin = try await fixture.makeRuntime(account: fixture.accounts[0])
@@ -654,7 +937,7 @@ final class AutoSwitchAccountTests: XCTestCase {
         let intent = try XCTUnwrap(ContinuationHandoffIntent(
             sourceThreadID: origin.threadID, sourceCheckpointID: checkpoint.id, destinationThreadID: origin.threadID,
             destinationAccountID: fixture.accounts[1].id, destinationProvider: .codex, draftText: "Recover this turn",
-            autoStart: true, visitedAccountIDs: [fixture.accounts[0].id]
+            autoStart: true, visitedAccountIDs: visited
         ))
         XCTAssertNotNil(checkpoint.approveHandoff(intent, expectedOwner: owner))
         let saved = await origin.writeContinuation(checkpoint, replacing: nil)
@@ -669,6 +952,8 @@ final class AutoSwitchAccountTests: XCTestCase {
         XCTAssertEqual(origin.turns.first?.id, sourceTurn)
         XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
         XCTAssertEqual(fixture.app.threads.map(\.id), threadIDs)
+        XCTAssertEqual(origin.handoffVisitedAccountIDs, visited)
+        return origin
     }
 
     func testSelectFallbackRejectsStaleUsageProbeFailuresAndDuplicateIdentities() {
@@ -1788,8 +2073,9 @@ final class AutoSwitchAccountTests: XCTestCase {
     // MARK: - Multi-Account Subprocess Fixture
 
     @MainActor
-    private final class MultiAccountFixture {
+    final class MultiAccountFixture {
         private let workspace: TemporaryTestWorkspace
+        private let provider: ProviderKind
         let app: AppModel
         let accounts: [ProviderAccount]
         let project: Project
@@ -1801,7 +2087,7 @@ final class AutoSwitchAccountTests: XCTestCase {
         private let previousNotifications: Bool
         private let previousProjectID: UUID?
 
-        init(accountSpecs: [(tag: String, usagePercent: Int)]) throws {
+        init(accountSpecs: [(tag: String, usagePercent: Int)], provider: ProviderKind = .codex) throws {
             let files = FileManager.default
             let environment = ProcessInfo.processInfo.environment
             guard EnsembyteApp.isUnitTestHost, let home = environment["CFFIXED_USER_HOME"],
@@ -1811,20 +2097,22 @@ final class AutoSwitchAccountTests: XCTestCase {
                 throw XCTSkip("Multi-account tests require the isolated Swift test home.")
             }
 
+            self.provider = provider
+            let homeVariable = try XCTUnwrap(provider.accountHomeVariable)
             let workspace = try TemporaryTestWorkspace()
             if !files.fileExists(atPath: Storage.libraryURL.path) {
                 try LibraryStore(root: Storage.root).save(Library())
             }
             let app = AppModel()
             let store = app.providers.accounts
-            let previousAccountID = store.activeAccount(for: .codex)?.id
+            let previousAccountID = store.activeAccount(for: provider)?.id
             var added: [ProviderAccount] = []
             let executable: URL
             do {
-                executable = try workspace.writeCLI(Self.cli)
+                executable = try workspace.writeCLI(provider == .codex ? Self.cli : Self.replacementCLI)
                 let emptyHome = workspace.directory.appending(path: "empty-account-home").path
                 for (tag, usagePercent) in accountSpecs {
-                    let account = try XCTUnwrap(store.addAccount(.codex, environment: ["CODEX_HOME": emptyHome]))
+                    let account = try XCTUnwrap(store.addAccount(provider, environment: [homeVariable: emptyHome]))
                     added.append(account)
                     let homeURL = URL(fileURLWithPath: try XCTUnwrap(account.home))
                     try Data("\(tag)\n".utf8).write(to: homeURL.appending(path: ".fixture-owner"))
@@ -1840,13 +2128,13 @@ final class AutoSwitchAccountTests: XCTestCase {
             self.app = app
             self.accounts = added
             self.previousAccountID = previousAccountID
-            previousBinaryPath = app.settings.binaryPath(for: .codex)
+            previousBinaryPath = app.settings.binaryPath(for: provider)
             previousAutoContinue = app.settings.autoContinueAfterLimit
             previousAutoSwitch = app.settings.autoSwitchAccountOnLimit
             previousNotifications = app.settings.notifyWhenFinished
             previousProjectID = app.settings.lastProjectID
             project = app.addProject(at: workspace.directory)
-            app.settings.setBinaryPath(executable.path, for: .codex)
+            app.settings.setBinaryPath(executable.path, for: provider)
             app.settings.notifyWhenFinished = false
             store.select(added[0].id)
         }
@@ -1855,11 +2143,12 @@ final class AutoSwitchAccountTests: XCTestCase {
             app.providers.accounts.select(account.id)
             let thread = try XCTUnwrap(app.newThread(in: project, workspace: .local))
             app.updateThread(thread.id) {
-                $0.provider = .codex
+                $0.provider = account.provider
                 $0.model = "fixture-model"
                 $0.hydraEnabled = false
-                $0.providerAccountID = account.id
             }
+            // প্রোভাইডার বদলালে AppModel পুরনো অ্যাকাউন্ট সরায়। নতুনটি তারপর বাঁধি।
+            app.updateThread(thread.id) { $0.providerAccountID = account.id }
             let runtime = app.runtime(for: thread.id)
             await runtime.ensureLoaded()
             return runtime
@@ -1898,13 +2187,46 @@ final class AutoSwitchAccountTests: XCTestCase {
             app.removeProject(project)
             if let previousAccountID { app.providers.accounts.select(previousAccountID) }
             for account in accounts { app.providers.accounts.remove(account.id) }
-            app.settings.setBinaryPath(previousBinaryPath, for: .codex)
+            app.settings.setBinaryPath(previousBinaryPath, for: provider)
             app.settings.autoContinueAfterLimit = previousAutoContinue
             app.settings.autoSwitchAccountOnLimit = previousAutoSwitch
             app.settings.notifyWhenFinished = previousNotifications
             app.settings.lastProjectID = previousProjectID
             workspace.cleanUp()
         }
+
+        private static let replacementCLI = #"""
+        #!/bin/sh
+        case "$1" in
+            --help|--version) exit 0 ;;
+            -p) home="$CLAUDE_CONFIG_DIR" ;;
+            *) home="$GROK_HOME" ;;
+        esac
+        IFS= read -r owner < "${home:?}/.fixture-owner" || exit 2
+        [ "$owner" = next ] || exit 3
+        while IFS= read -r request; do
+            case "$request" in
+                *'"type":"control_request"'*)
+                    id=$(printf '%s\n' "$request" | /usr/bin/sed -nE 's/.*"request_id":"([^"]+)".*/\1/p')
+                    printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{}}}\n' "$id"
+                    continue ;;
+                *'"type":"user"'*)
+                    printf 'sent\n' >> "$home/.fixture-sends"
+                    printf '{"type":"assistant","message":{"id":"answer","content":[{"type":"text","text":"Migration complete"}]}}\n'
+                    printf '{"type":"result","subtype":"success","is_error":false}\n'
+                    continue ;;
+                *'"method":"initialize"'*) result='{"protocolVersion":1,"agentCapabilities":{}}' ;;
+                *'"method":"session/new"'*) result='{"sessionId":"fixture-next"}' ;;
+                *'"method":"session/prompt"'*)
+                    printf 'sent\n' >> "$home/.fixture-sends"
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-next","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Migration complete"}}}}\n'
+                    result='{"stopReason":"end_turn"}' ;;
+                *) result='{}' ;;
+            esac
+            id=$(printf '%s\n' "$request" | /usr/bin/sed -nE 's/.*"id":([[:digit:]]+)[,}].*/\1/p')
+            [ -n "$id" ] && printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+        done
+        """#
 
         private static let cli = #"""
         #!/bin/sh
@@ -1918,6 +2240,8 @@ final class AutoSwitchAccountTests: XCTestCase {
         percent=$(cat "$CODEX_HOME/.fixture-usage" 2>/dev/null || echo "0")
         limit_flag=$(cat "$CODEX_HOME/.fixture-limit-reached" 2>/dev/null || echo "0")
         fail_principal=$(cat "$CODEX_HOME/.fixture-fail-principal" 2>/dev/null || echo "0")
+        scenario=$(cat "$CODEX_HOME/.fixture-scenario" 2>/dev/null || echo normal)
+        workspace=$(cat "$CODEX_HOME/.fixture-workspace-id" 2>/dev/null || echo "team-$account")
         while IFS= read -r request; do
             completes=false
             case "$request" in
@@ -1936,30 +2260,54 @@ final class AutoSwitchAccountTests: XCTestCase {
                         result=$(printf '{"account":{"type":"chatgpt"},"userId":"%s"}' "$subject")
                     fi ;;
                 *'"method":"account/rateLimits/read"'*)
+                    printf 'read\n' >> "$CODEX_HOME/.fixture-reads"
                     if [ -f "$CODEX_HOME/.hold-usage-read" ]; then
                         touch "$CODEX_HOME/.usage-read-started"
                         while [ -f "$CODEX_HOME/.hold-usage-read" ]; do sleep 0.02; done
                     fi
-                    if [ "$limit_flag" = "1" ]; then
+                    if [ -f "$CODEX_HOME/.fixture-windows" ]; then
+                        result=$(cat "$CODEX_HOME/.fixture-windows")
+                    elif [ "$scenario" = "revoked" ]; then
+                        id=$(printf '%s\n' "$request" | /usr/bin/sed -nE 's/.*"id":([[:digit:]]+)[,}].*/\1/p')
+                        printf '{"id":%s,"error":{"code":-32000,"message":"Your refresh token was revoked. Please log out and sign in again."}}\n' "$id"
+                        continue
+                    elif [ "$scenario" = "unknown" ]; then
+                        result=$(printf '{"ordinaryUsageAllowed":null,"rateLimits":{"primary":{"usedPercent":%s}}}' "$percent")
+                    elif [ "$limit_flag" = "1" ]; then
                         result=$(printf '{"ordinaryUsageAllowed":false,"rateLimits":{"planType":"team","rateLimitReachedType":"workspace_member_credits_depleted","primary":{"usedPercent":%s,"windowDurationMins":300,"resetsAt":1800003600}}}' "$percent")
                     else
-                        result=$(printf '{"ordinaryUsageAllowed":true,"rateLimits":{"planType":"team","primary":{"usedPercent":%s,"windowDurationMins":300,"resetsAt":1800003600}}}' "$percent")
+                        result=$(printf '{"accountId":"%s","ordinaryUsageAllowed":true,"rateLimits":{"planType":"team","primary":{"usedPercent":%s,"windowDurationMins":300,"resetsAt":1800003600}}}' "$workspace" "$percent")
                     fi ;;
                 *'"method":"turn/start"'*)
                     printf 'sent\n' >> "$CODEX_HOME/.fixture-sends"
-                    result=$(printf '{"turn":{"id":"fixture-turn-%s"}}' "$account")
+                    scenario=$(cat "$CODEX_HOME/.fixture-scenario" 2>/dev/null || echo normal)
+                    turn="$account"
+                    if [ "$scenario" = "reuse-item" ]; then turn="$account-next"; fi
+                    result=$(printf '{"turn":{"id":"fixture-turn-%s"}}' "$turn")
                     completes=true ;;
                 *) exit 5 ;;
             esac
             request_id=$(printf '%s\n' "$request" | /usr/bin/sed -nE 's/.*"id":([[:digit:]]+)[,}].*/\1/p')
             [ -n "$request_id" ] || exit 6
+            if [ "$completes" = true ] && [ "$scenario" = "nested-reject" ]; then
+                printf '{"id":%s,"error":{"code":-32000,"message":"Request failed","data":{"message":"Your workspace is out of credits."}}}\n' "$request_id"
+                continue
+            fi
+            if [ "$completes" = true ] && [ "$scenario" = "reject" ]; then
+                printf '{"id":%s,"error":{"code":-32000,"message":"Your workspace is out of credits. Ask your workspace owner to refill."}}\n' "$request_id"
+                continue
+            fi
             if [ "$completes" = true ]; then
-                printf '{"method":"turn/started","params":{"threadId":"fixture-s-%s","turn":{"id":"fixture-turn-%s"}}}\n' "$account" "$account"
+                printf '{"method":"turn/started","params":{"threadId":"fixture-s-%s","turn":{"id":"fixture-turn-%s"}}}\n' "$account" "$turn"
             fi
             printf '{"id":%s,"result":%s}\n' "$request_id" "$result"
+            if [ "$completes" = true ] && [ "$scenario" = "structured" ]; then
+                printf '{"method":"turn/completed","params":{"threadId":"fixture-s-%s","turn":{"id":"fixture-turn-%s","status":"failed","error":{"message":"Allowance unavailable","codexErrorInfo":"usageLimitExceeded"}}}}\n' "$account" "$turn"
+                continue
+            fi
             if [ "$completes" = true ]; then
                 printf '{"method":"item/completed","params":{"threadId":"fixture-s-%s","item":{"id":"reply-%s","type":"agentMessage","text":"Reply from account %s"}}}\n' "$account" "$account" "$account"
-                printf '{"method":"turn/completed","params":{"threadId":"fixture-s-%s","turn":{"id":"fixture-turn-%s","status":"completed"}}}\n' "$account" "$account"
+                printf '{"method":"turn/completed","params":{"threadId":"fixture-s-%s","turn":{"id":"fixture-turn-%s","status":"completed"}}}\n' "$account" "$turn"
             fi
         done
         """#

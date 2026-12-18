@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: omp usage-এর অ্যাকাউন্ট, সময় আর কোটার হিসাব।
+ * [OUTPUT]: সময়সীমার মধ্যে পাওয়া বৈধ ব্যবহার আর রিসেটের সময়।
+ * [POS]: একই প্রোভাইডারের একাধিক অ্যাকাউন্টের মিটার আলাদা রাখে।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// The subscription windows omp itself reports (`omp usage --json`) for every account it is
@@ -42,8 +48,10 @@ enum OmpPlanLimits {
         for (index, report) in (payload["reports"]?.array ?? []).enumerated() {
             guard let provider = report["provider"]?.string,
                   let limits = report["limits"]?.array, !limits.isEmpty else { continue }
-            if let fetched = report["fetchedAt"]?.double,
-               now.timeIntervalSince(Date(timeIntervalSince1970: fetched / 1_000)) > maxReportAge { continue }
+            if let timestamp = report["fetchedAt"] {
+                guard let fetched = date(milliseconds: timestamp),
+                      (0...maxReportAge).contains(now.timeIntervalSince(fetched)) else { continue }
+            }
             let metadata = report["metadata"]
             let email = metadata?["email"]?.string?.nilIfEmpty
             let account = email ?? metadata?["accountId"]?.string?.nilIfEmpty ?? String(index)
@@ -77,27 +85,31 @@ enum OmpPlanLimits {
     private nonisolated static func window(from limit: JSONValue, id: String, prefix: String, now: Date) -> PlanLimits.Window? {
         let amount = limit["amount"]
         let unit = amount?["unit"]?.string ?? "unknown"
-        let used = amount?["used"]?.double
-        let max = amount?["limit"]?.double
-        // omp's own resolveUsedFraction order.
+        func counter(_ key: String) -> Double? {
+            guard let value = amount?[key]?.double, value >= 0, value < Double(Int.max) else { return nil }
+            return value
+        }
+        let used = counter("used")
+        let maximum = counter("limit").flatMap { $0 > 0 ? $0 : nil }
         let fraction: Double
-        if let value = amount?["usedFraction"]?.double {
+        if limit["status"]?.string == "exhausted" {
+            fraction = 1
+        } else if let value = counter("usedFraction") {
             fraction = value
-        } else if let used, let max, max > 0 {
-            fraction = used / max
+        } else if let used, let maximum {
+            fraction = used / maximum
         } else if unit == "percent", let used {
             fraction = used / 100
-        } else if let remaining = amount?["remainingFraction"]?.double {
+        } else if let remaining = counter("remainingFraction"), remaining <= 1 {
             fraction = 1 - remaining
-        } else if limit["status"]?.string == "exhausted" {
-            fraction = 1
         } else {
             return nil
         }
+        guard fraction.isFinite else { return nil }
 
         let window = limit["window"]
-        var title = window?["durationMs"]?.double
-            .map { PlanLimitsReader.windowTitle(minutes: Int($0 / 60_000)) }
+        let minutes = window?["durationMs"]?.double.flatMap { Int(exactly: ($0 / 60_000).rounded(.down)) }
+        var title = minutes.flatMap { $0 > 0 ? PlanLimitsReader.windowTitle(minutes: $0) : nil }
             ?? limit["label"]?.string.map { $0.hasPrefix(prefix + " ") ? String($0.dropFirst(prefix.count + 1)) : $0 } ?? "Usage limit"
         let scope = limit["scope"]
         if let extra = (scope?["tier"]?.string ?? scope?["modelId"]?.string)?.nilIfEmpty,
@@ -106,18 +118,18 @@ enum OmpPlanLimits {
         }
 
         var detail: [String] = []
-        if unit != "percent", unit != "unknown", let used, let max {
+        if unit != "percent", unit != "unknown", let used, let maximum {
             detail.append(unit == "usd"
-                ? String(format: "$%.2f / $%.2f", used, max)
-                : "\(number(used)) / \(number(max)) \(unit)")
+                ? String(format: "$%.2f / $%.2f", used, maximum)
+                : "\(number(used)) / \(number(maximum)) \(unit)")
         }
         if let notes = limit["notes"]?.array?.compactMap(\.string).filter({ !$0.isEmpty }), !notes.isEmpty { detail.append(contentsOf: notes) }
 
-        let resetsAt = window?["resetsAt"]?.double.map { Date(timeIntervalSince1970: $0 / 1_000) }
+        let resetsAt = date(milliseconds: window?["resetsAt"])
         return PlanLimits.Window(
             id: id,
             title: "\(prefix) · \(title)",
-            percent: Swift.min(Swift.max(fraction, 0), 1) * 100,
+            percent: min(fraction, 1) * 100,
             resetsAt: resetsAt.flatMap { $0 > now ? $0 : nil },
             detail: detail.isEmpty ? nil : detail.joined(separator: " · ")
         )
@@ -135,7 +147,14 @@ enum OmpPlanLimits {
         }
     }
 
+    private nonisolated static func date(milliseconds: JSONValue?) -> Date? {
+        guard let value = milliseconds?.double, value > 0,
+              value / 1_000 <= Date.distantFuture.timeIntervalSince1970 else { return nil }
+        return Date(timeIntervalSince1970: value / 1_000)
+    }
+
     private nonisolated static func number(_ value: Double) -> String {
-        value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value)
+        if let integer = Int(exactly: value) { return String(integer) }
+        return String(format: "%.1f", value)
     }
 }

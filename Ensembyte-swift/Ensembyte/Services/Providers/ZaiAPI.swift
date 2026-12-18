@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: API কী, URLSession আর প্রোভাইডারের JSON উত্তর।
+ * [OUTPUT]: মডেল তালিকা, লগইনের অবস্থা, ব্যবহার আর reset কার্ড।
+ * [POS]: GLM-এর মিটার পড়ে। কার্ডের নিজস্ব সময়সীমা খালি হলে reset নিশ্চিত করে।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// Minimal OpenAI-compatible HTTP client for api.z.ai (GLM Coding Plan).
@@ -16,22 +22,14 @@ enum ZaiAPI {
     static let contextWindow = 1_000_000
     static let maxOutputTokens = 128_000
 
-    /// True when the key lists models successfully.
-    static func validate(apiKey: String) async -> Bool {
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return false }
-        var request = URLRequest(url: modelsURL, timeoutInterval: 15)
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (_, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse else { return false }
-        return http.statusCode == 200
+    static func validate(apiKey: String, session: URLSession = .shared) async -> ProviderStatus.Auth {
+        await OpenAICompatibleSession.validateKey(apiKey, modelsURL: modelsURL, session: session)
     }
 
     static func listModels(apiKey: String) async throws -> [ModelOption] {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return [] }
-        var request = URLRequest(url: modelsURL, timeoutInterval: 15)
+        var request = URLRequest(url: modelsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -74,7 +72,7 @@ enum ZaiAPI {
     static func planLimits(apiKey: String) async -> PlanLimits? {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return nil }
-        var request = URLRequest(url: quotaURL, timeoutInterval: 15)
+        var request = URLRequest(url: quotaURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
@@ -94,28 +92,33 @@ enum ZaiAPI {
         var toolsIndex = 0
         for entry in entries {
             let type = entry["type"]?.string ?? ""
-            let usage = entry["usage"]?.double ?? 0
-            let current = entry["currentValue"]?.double ?? 0
-            var percent: Double
-            if let reported = entry["percentage"]?.double {
-                percent = reported
-            } else if usage > 0 {
-                percent = current / usage * 100
+            let usage = ProviderCredits.number(entry["usage"])
+            let current = ProviderCredits.number(entry["currentValue"])
+            let counts: (used: Double, cap: Double)?
+            if let current, current >= 0, let usage, usage > 0 {
+                counts = (current, usage)
             } else {
-                percent = 0
+                counts = nil
             }
-            percent = min(max(percent, 0), 100)
-            let resetsAt = entry["nextResetTime"]?.double.map { Date(timeIntervalSince1970: $0 / 1_000) }
+            let reported = ProviderCredits.number(entry["percentage"]) ?? counts.map { $0.used / $0.cap * 100 }
+            guard let reported, reported.isFinite, reported >= 0 else { continue }
+            let percent = min(reported, 100)
+            let resetsAt = ProviderCredits.number(entry["nextResetTime"]).flatMap {
+                $0 > 0 ? Date(timeIntervalSince1970: $0 / 1_000) : nil
+            }
             switch type {
             case "CREDIT_LIMIT", "TOKENS_LIMIT":
                 let unit = entry["unit"]?.int
-                let number = entry["number"]?.double ?? 0
-                let minutes: Int? = switch unit {
-                case 3: number > 0 ? Int(number * 60) : nil
-                case 4: number > 0 ? Int(number * 1_440) : nil
-                case 6: number > 0 ? Int(number * 10_080) : nil
-                case 5: number > 0 ? Int(number * 43_200) : nil
+                let minutesPerUnit: Double? = switch unit {
+                case 3: 60
+                case 4: 1_440
+                case 6: 10_080
+                case 5: 43_200
                 default: nil
+                }
+                let minutes: Int? = minutesPerUnit.flatMap { factor in
+                    guard let number = ProviderCredits.number(entry["number"]), number > 0 else { return nil }
+                    return Int(exactly: number * factor)
                 }
                 let title: String
                 if let minutes {
@@ -125,12 +128,14 @@ enum ZaiAPI {
                 } else {
                     title = "Weekly"
                 }
+                // API-এর দেওয়া সময়সীমাই প্রমাণ। প্রদর্শনের নাম আর তালিকার ক্রম বদলাতে পারে।
+                let id = minutes.map { "credit-\($0)-\(creditIndex)" } ?? "credit-\(creditIndex)"
                 windows.append(PlanLimits.Window(
-                    id: "credit-\(creditIndex)",
+                    id: id,
                     title: title,
                     percent: percent,
                     resetsAt: resetsAt,
-                    detail: "\(formatCount(current)) of \(formatCount(usage)) credits"
+                    detail: counts.map { "\(formatCount($0.used)) of \(formatCount($0.cap)) credits" }
                 ))
                 creditIndex += 1
             case "TIME_LIMIT":
@@ -139,7 +144,7 @@ enum ZaiAPI {
                     title: "Monthly · MCP tools",
                     percent: percent,
                     resetsAt: resetsAt,
-                    detail: "\(formatCount(current)) of \(formatCount(usage)) calls"
+                    detail: counts.map { "\(formatCount($0.used)) of \(formatCount($0.cap)) calls" }
                 ))
                 toolsIndex += 1
             default:
@@ -153,7 +158,7 @@ enum ZaiAPI {
     /// The reset cards the account holds, one row per card: the 5-hour ones first, then
     /// the weekly ones. Nil when the list cannot be read, so the section stays hidden.
     static func resetCredits(apiKey: String) async -> PlanLimits.ResetCredits? {
-        var request = URLRequest(url: resetListURL, timeoutInterval: 15)
+        var request = URLRequest(url: resetListURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
@@ -175,10 +180,14 @@ enum ZaiAPI {
         return PlanLimits.ResetCredits(availableCount: credits.count, credits: credits)
     }
 
+    private static let resetMinutes = ["FIVE_HOUR": 300, "WEEK": 10_080]
+
     /// Spends one card. The id is the `type:recordId` pair `resetCredits` built.
     static func consumeResetCredit(apiKey: String, creditID: String) async throws -> PlanLimits.ResetOutcome {
         let parts = creditID.split(separator: ":", maxSplits: 1).map(String.init)
-        guard parts.count == 2, let record = Int(parts[1]) else { throw ResetCreditError.unknownOutcome }
+        guard parts.count == 2, resetMinutes[parts[0]] != nil, let record = Int(parts[1]) else {
+            throw ResetCreditError.unknownOutcome
+        }
         var request = URLRequest(url: resetUseURL, timeoutInterval: 20)
         request.httpMethod = "POST"
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -198,14 +207,11 @@ enum ZaiAPI {
         }
         // The meters lag the reset: re-read and confirm the window actually cleared instead of
         // a fixed sleep, so the UI is not handed a stale "reset" before the meter moved.
-        return await confirmReset(apiKey: apiKey)
+        return await confirmReset(apiKey: apiKey, resetType: parts[0])
     }
 
-    /// Bounded re-read-and-confirm after a spent card: the meters lag the reset, so poll
-    /// the window a few times with a short delay until it reflects the cleared state. Returns
-    /// `.reset` only once a meter confirms; if it still has not confirmed by the cap it
-    /// reports `.pending` (the not-yet-confirmed state) rather than a false success.
-    static func confirmReset(apiKey: String) async -> PlanLimits.ResetOutcome {
+    // কার্ড নেওয়ার পর মিটার দেরিতে বদলাতে পারে। সিদ্ধান্ত না পাওয়া পর্যন্ত অপেক্ষা করি।
+    static func confirmReset(apiKey: String, resetType: String? = nil) async -> PlanLimits.ResetOutcome {
         let maxAttempts = 6
         let delaySeconds: Double = 2
         for attempt in 0..<maxAttempts {
@@ -214,15 +220,23 @@ enum ZaiAPI {
                 if Task.isCancelled { break }
             }
             guard let limits = await ZaiAPI.planLimits(apiKey: apiKey) else { continue }
-            if ZaiAPI.isWindowCleared(limits) { return .reset }
+            if let resetType {
+                if isWindowCleared(limits, resetType: resetType) { return .reset }
+            } else if isWindowCleared(limits) {
+                return .reset
+            }
         }
         return .pending
     }
 
-    /// Whether any credit meter in `limits` reflects a cleared window. Both card types
-    /// ("FIVE_HOUR", "WEEK") clear the credit-based windows ("credit-0"/"credit-1"); the MCP
-    /// tool-call windows ("tools-") are separate and untouched by a reset card. A confirmed
-    /// reset reads at/near zero.
+    static func isWindowCleared(_ limits: PlanLimits, resetType: String) -> Bool {
+        guard let minutes = resetMinutes[resetType] else { return false }
+        let matching = limits.windows.filter { $0.id.hasPrefix("credit-\(minutes)-") }
+        guard matching.count == 1, let meter = matching.first else { return false }
+        return isCleared(meter.percent)
+    }
+
+    // যেকোনো মিটারের সাধারণ অবস্থা। নির্দিষ্ট কার্ডের জন্য সময়সীমাও যাচাই করতে হয়।
     static func isWindowCleared(_ limits: PlanLimits) -> Bool {
         limits.windows.contains { window in
             window.id.hasPrefix("credit-") && ZaiAPI.isCleared(window.percent)
@@ -231,7 +245,7 @@ enum ZaiAPI {
 
     /// A cleared meter reads at or near zero.
     static func isCleared(_ percent: Double) -> Bool {
-        percent <= 0.01
+        (0...0.01).contains(percent)
     }
 
     /// Z.ai writes its card expiries as naive `yyyy-MM-dd HH:mm:ss` in the operator's zone.

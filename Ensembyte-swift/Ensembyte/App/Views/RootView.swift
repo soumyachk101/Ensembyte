@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses the app library state, selected workspace, runtime registry, recovery actions, and active Debug fixture.
+ * [INPUT]: Uses the app library state, selected workspace, runtime registry, recovery actions, active Debug fixture and provider login targets.
  * [OUTPUT]: Presents the workspace, recovery status, and global feedback. Prebuilds hidden chat hosts only for existing runtimes and reports host lifecycle events to the displayed Debug fixture.
  * [POS]: Keeps library recovery and the floating/inset Liquid Glass orphaned Hydra checkpoint banner accessible over the workspace.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -1027,7 +1027,10 @@ private struct ProviderStatusRow: View {
                 if provider.isAPIKeyBased {
                     OpenProvidersSettingsButton()
                 } else {
-                    Button("Login") { Workspace.openTerminal(running: provider.loginCommand) }
+                    Button("Login") {
+                        if let account = model.providers.accounts.activeAccount(for: provider) { model.openLogin(for: account) }
+                        else { Workspace.openTerminal(running: provider.loginCommand) }
+                    }
                         .buttonStyle(.glass)
                 }
             } else {

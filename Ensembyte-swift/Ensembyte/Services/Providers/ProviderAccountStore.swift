@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses the provider account book, local storage, and CLI config homes.
- * [OUTPUT]: Resolves session owners, strips conflicting shell auth overrides on isolated accounts, checks principal probe scope, and maintains the account book and CLI homes.
- * [POS]: Gives each provider default a stable slot and keeps account selection separate from session ownership.
+ * [INPUT]: অ্যাকাউন্টের তালিকা, CLI-এর হোম আর লগইন পরিবেশ।
+ * [OUTPUT]: সেশনের মালিক বাছে। নিজের হোমের লক, IPC লিংক আর লগআউটের সীমানা যাচাই করে।
+ * [POS]: সেশন আর টার্মিনালের জন্য অ্যাকাউন্টের নিজস্ব লগইন আলাদা রাখে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import CryptoKit
@@ -117,6 +117,8 @@ final class ProviderAccountStore {
                 "CODEX_API_KEY",
                 "OPENAI_BASE_URL",
             ]
+        case .grok:
+            return ["XAI_API_KEY", "GROK_API_KEY"]
         default:
             return []
         }
@@ -184,7 +186,12 @@ final class ProviderAccountStore {
     func noteIdentity(_ id: UUID, email: String?, plan: String?) {
         guard let index = book.accounts.firstIndex(where: { $0.id == id }) else { return }
         var account = book.accounts[index]
-        if let email, !email.isEmpty { account.email = email }
+        if let email, !email.isEmpty {
+            if AutoSwitchPolicy.normalizedEmail(email) != AutoSwitchPolicy.normalizedEmail(account.email) {
+                account.plan = nil
+            }
+            account.email = email
+        }
         if let plan, !plan.isEmpty { account.plan = plan }
         guard account != book.accounts[index] else { return }
         book.accounts[index] = account
@@ -200,7 +207,7 @@ final class ProviderAccountStore {
         save()
         // Only a home the app made is deleted. `removeItem` unlinks the shared entries'
         // symlinks; it never follows them into the default home.
-        if home.hasPrefix(Self.homesDirectory.path + "/") {
+        if Self.ownsHome(of: account) {
             try? FileManager.default.removeItem(atPath: home)
         }
     }
@@ -220,14 +227,31 @@ final class ProviderAccountStore {
 
     // MARK: - Homes
 
+    // লগআউট আর ফাইল মোছার আগে হোমের মালিকানা মিলিয়ে নাও।
+    nonisolated static func ownsHome(of account: ProviderAccount) -> Bool {
+        let parent = homesDirectory.appending(path: account.provider.rawValue)
+        let expected = parent.appending(path: account.id.uuidString)
+        guard account.provider.supportsAccounts, account.home == expected.path else { return false }
+        return [parent, expected].allSatisfy {
+            (try? FileManager.default.destinationOfSymbolicLink(atPath: $0.path)) == nil
+        }
+    }
+
     /// Links the default home's shared entries into the account's home, and gives a new
     /// Claude home a copy of the default `.claude.json` without the login in it, so its MCP
     /// servers and project trust come along while the account stays its own.
     nonisolated static func prepareHome(of account: ProviderAccount, environment: [String: String]) {
         guard let home = account.home, let source = account.provider.defaultAccountHome(in: environment) else { return }
         let manager = FileManager.default
-        guard manager.fileExists(atPath: home) else { return }
+        guard manager.fileExists(atPath: home), home != source else { return }
         let skip = account.provider.accountPrivateEntries
+        // আগের সংস্করণের তৈরি লিংকটুকুই বাদ দাও। আসল ফাইল আর অন্য লিংক অক্ষত থাকে।
+        guard ownsHome(of: account) else { return }
+        for name in skip {
+            let link = (home as NSString).appendingPathComponent(name)
+            guard (try? manager.destinationOfSymbolicLink(atPath: link)) == (source as NSString).appendingPathComponent(name) else { continue }
+            try? manager.removeItem(atPath: link)
+        }
         let entries = (try? manager.contentsOfDirectory(atPath: source)) ?? []
         for entry in entries where !skip.contains(entry) {
             let link = (home as NSString).appendingPathComponent(entry)

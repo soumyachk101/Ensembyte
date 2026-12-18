@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses account rows, headroom lookup, and open-thread limit state from AppModel and ProviderRegistry.
- * [OUTPUT]: Renders account selection, one-click switch-and-continue actions for stopped chats, freshness, reset times, and recent history.
+ * [OUTPUT]: Renders default account selection, verified usage and login recovery, one-click switch-and-continue actions for stopped chats, freshness, reset times, and recent history.
  * [POS]: Adds account controls to the native plan usage panel.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -45,7 +45,7 @@ struct UsageAccountSwitcher: View {
                    registry.accountState(activeID).auth != .signedOut,
                    !registry.accountState(activeID).isLimitReached,
                    !registry.accountState(activeID).isExhausted,
-                   !registry.accountState(activeID).lastUsageReadFailed,
+                   !registry.accountState(activeID).checkFailed,
                    !model.autoContinue.isAccountLimited(activeID) {
                     Button {
                         continuing = true
@@ -141,8 +141,7 @@ private struct UsageAccountRow: View {
 
     var body: some View {
         let state = model.providers.accountState(account.id)
-        let signedOut = state.auth == .signedOut
-        let canSwitch = !isActive && !signedOut
+        let canSwitch = !isActive && !state.needsSignIn && !state.isWaitingForSignIn
         HStack(spacing: 6) {
             switchButton(state, canSwitch: canSwitch)
             Button {
@@ -190,14 +189,18 @@ private struct UsageAccountRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 if isActive {
-                    Text(verbatim: "In use")
+                    Text(verbatim: "Default")
                         .foregroundStyle(Chrome.accent)
                         .fixedSize()
                 }
                 Spacer(minLength: 8)
-                if state.auth == .signedOut, state.authObservedAt != nil {
-                    Text("Signed out")
-                        .foregroundStyle(Chrome.secondaryText)
+                if state.needsSignIn {
+                    Text("Sign in").foregroundStyle(Chrome.warning)
+                } else if state.checkFailed {
+                    Text("Unverified").foregroundStyle(Chrome.secondaryText)
+                } else if state.isLimitReached {
+                    Text(state.limits?.workspaceCreditsDepleted == true ? "Out of credits" : "Limit reached")
+                        .foregroundStyle(Chrome.warning)
                 } else if state.auth == .unknown, state.limits?.windows.isEmpty != false {
                     Text("Unknown")
                         .foregroundStyle(Chrome.secondaryText)
@@ -232,11 +235,8 @@ private struct UsageAccountRow: View {
             Text("Usage read \(observationTime(state.usageObservedAt))")
             if state.isWaitingForSignIn {
                 Text("Waiting for sign-in…")
-            } else if state.auth == .signedOut {
-                Button("Sign in") {
-                    Workspace.openTerminal(running: ProviderRegistry.loginCommand(for: account))
-                    model.providers.watchSignIn(account)
-                }
+            } else if state.needsSignIn {
+                Button("Sign in") { model.openLogin(for: account) }
                 .buttonStyle(.glass)
                 .controlSize(.small)
             }

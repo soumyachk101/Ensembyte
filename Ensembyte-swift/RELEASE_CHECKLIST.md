@@ -19,7 +19,7 @@ Use one clean Swift checkout at one full commit SHA for [issue #79](https://gith
 | Python and OpenSSL versions | |
 | Marketing version, bundle build number, and proposed `vX.Y.Z` tag | |
 
-The committed project baseline is Apple silicon `arm64`, minimum macOS 26.0, Swift 6, and app version `1.1.31` build `15`. Use Xcode 26.6 or later with the macOS SDK 26 or later, Python 3.9 or later, and OpenSSL 3 for signing fixtures. The [security support policy](SECURITY.md#supported-versions) lists `1.1.x` and `1.0.x` as supported. Use the pinned project's marketing version for the intended tag. Check the destination for an existing tag and release before production qualification. If that version already points to another SHA, select a new version through the release workflow and qualify its new SHA. A fixture-only dry run can use the existing version when the receipt records that it is already published.
+The committed project baseline is Apple silicon `arm64`, minimum macOS 26.0, Swift 6, and app version `1.1.32` build `16`. Use Xcode 26.6 or later with the macOS SDK 26 or later, Python 3.9 or later, and OpenSSL 3 for signing fixtures. The [security support policy](SECURITY.md#supported-versions) lists `1.1.x` and `1.0.x` as supported. Use the pinned project's marketing version for the intended tag. Check the destination for an existing tag and release before production qualification. If that version already points to another SHA, select a new version through the release workflow and qualify its new SHA. A fixture-only dry run can use the existing version when the receipt records that it is already published.
 
 ## Native and hosted evidence
 
@@ -136,7 +136,7 @@ Use the isolated suite above. Attach the relevant test cases from `Test.xcresult
 | Fixture | Expected evidence | Result and link |
 | --- | --- | --- |
 | `ReleaseManifestTests` and `ReleaseUpdatePipelineTests` happy path | Correct signed bytes and DMG pass, then staging runs and temporary files are removed. | |
-| `ReleaseDiscoveryTests` and metadata fetch failures | Missing or mismatched sidecars disable inline install. If either fetch fails after discovery, the pipeline stops and cleans partial files. | |
+| `ReleaseDiscoveryTests` and metadata fetch failures | The signed path requires both canonical sidecars. Existing digest-only releases can use a valid published SHA-256. If a selected sidecar fetch fails, the pipeline stops and cleans partial files. Always publish both signed sidecars for new releases. | |
 | `ReleaseManifestTests` and `ReleaseUpdatePipelineTests` rejection cases | Expired or invalid windows, wrong key, altered manifest or signature, wrong asset binding, and changed DMG bytes including equal-size changes fail closed. Pipeline failures stop before staging. | |
 | `ReleaseManifestTests` and `ReleaseRollbackTests` | Stale updates fail the installed-version floor. A failed replacement after the original moves restores it, preserves recovery files and workspace, and cleans staging. | |
 

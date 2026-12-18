@@ -1,28 +1,47 @@
 /**
- * [INPUT]: Uses Foundation string matching, regex patterns, and calendar timezone resolution.
- * [OUTPUT]: Detects usage, quota, and workspace credit depletion errors and parses provider reset timestamps.
- * [POS]: Normalized provider limit-detection boundary shared across CLI sessions, runtime events, and chat timeline UI.
+ * [INPUT]: CLI বার্তা আর Codex ত্রুটির কোড।
+ * [OUTPUT]: কোটা, workspace ক্রেডিট আর বাতিল লগইন আলাদা করে। রিসেটের সময় পড়ে।
+ * [POS]: সেশন আর রানটাইমে ব্যর্থ অনুরোধের কারণ চিহ্নিত করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
 
 /// A provider saying the account's usage limit is spent, and when it comes back.
 enum UsageLimitSignal {
-    /// Whether an error message is the provider refusing to work until a usage limit resets.
-    /// The first group is how Claude and Codex say it; the rest is what omp relays from
-    /// Anthropic (an account's rate or spend limit, long-context credits), Google (an
-    /// exhausted quota) and OpenAI-compatible providers.
+    /// কোটা শেষের প্রমাণ চাই। ফাইল, টুল বা অনুরোধের আকারের সীমায় অ্যাকাউন্ট বদলাবে না।
     static func matches(_ text: String) -> Bool {
+        let lower = text.lowercased().replacingOccurrences(of: "_", with: " ")
+        guard !requiresSignIn(lower) else { return false }
+        let signals = [
+            "usage limit reached", "usage limit exceeded", "usage limit has been reached",
+            "usage limit has been exceeded", "usage limit exhausted", "rate limit exceeded",
+            "rate limit reached", "account's rate limit has been exceeded", "account's rate limit was exceeded",
+            "quota exceeded", "quota exhausted", "quota will reset", "resource exhausted",
+            "insufficient quota", "exceeded your current quota", "exceeded your quota",
+            "hit your limit", "hit your weekly limit", "hit your daily limit", "hit your session limit",
+            "hit a usage limit", "hit the usage limit", "hit your usage limit", "reached your usage limit", "exceeded your usage limit",
+            "reached your credit limit", "reached your workspace credit limit", "workspace credit limit reached",
+            "out of extra usage", "usage credits are required", "exhausted your capacity",
+            "out of credits", "credits depleted", "insufficient credits", "credit balance is too low",
+            "spend limit reached", "spend limit exceeded", "reached your spend limit",
+            "reached your weekly limit", "reached your daily limit", "reached your session limit"
+        ]
+        return signals.contains(where: lower.contains)
+    }
+
+    static func explicitRefusal(_ text: String) -> Bool { matches(text) }
+
+    static func workspaceDepleted(_ text: String) -> Bool {
         let lower = text.lowercased()
-        return lower.contains("usage limit") || lower.contains("hit your limit") || lower.contains("usage_limit")
-            || lower.contains("limit reached") || lower.contains("out of extra usage")
-            || lower.contains("account's rate limit") || lower.contains("spend limit")
-            || lower.contains("usage credits are required") || lower.contains("quota will reset")
-            || lower.contains("exhausted your capacity") || lower.contains("resource_exhausted")
-            || lower.contains("resource exhausted") || lower.contains("insufficient_quota")
-            || lower.contains("out of credits") || lower.contains("workspace credit limit")
-            || lower.contains("credits depleted") || lower.contains("reached your credit limit")
-            || lower.contains("exceeded your current quota")
+        return lower.contains("workspace is out of credits") || lower.contains("workspace_owner_credits_depleted")
+            || lower.contains("workspace credits depleted") || lower.contains("workspace has run out of credits")
+    }
+
+    static func requiresSignIn(_ text: String) -> Bool {
+        let lower = text.lowercased().replacingOccurrences(of: "_", with: " ")
+        return lower.contains("token expired") || lower.contains("token has expired")
+            || lower.contains("refresh token") && ["revoked", "expired", "already been used", "reused", "invalidated"]
+                .contains(where: lower.contains)
     }
 
     /// The reset time an error message carries, when it does: a Unix timestamp after a bar

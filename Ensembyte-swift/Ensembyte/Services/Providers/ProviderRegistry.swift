@@ -1,9 +1,10 @@
 /**
- * [INPUT]: Uses provider settings, account environments, CLI and API readers, and the isolated Debug profile.
- * [OUTPUT]: Provides provider status, model catalogs with a Codex Astra fallback, limits, balances, monotonic selection sequences, and account observations.
- * [POS]: Projects the selected account's observations into provider-wide views.
+ * [INPUT]: প্রোভাইডারের সেটিংস, CLI, API আর অ্যাকাউন্টের নিজস্ব পরিবেশ।
+ * [OUTPUT]: ইনস্টলেশনের অবস্থা, মডেল, ব্যবহার আর নির্দিষ্ট অ্যাকাউন্টে reset।
+ * [POS]: অ্যাকাউন্টের তথ্য ProviderRegistry+Accounts থেকে নেয়। চাবি বদলালে আগের API-এর তথ্য আর চলতি চেক বাতিল করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import CryptoKit
 import Foundation
 
 struct ProviderStatus: Equatable, Sendable {
@@ -51,6 +52,11 @@ final class ProviderRegistry {
     private(set) var loadingCatalogs: Set<ProviderKind> = []
 
     @ObservationIgnored let settings: any ProviderSettings
+    @ObservationIgnored private let meterReads: ProviderMeterReads
+    @ObservationIgnored private var credentialIDs: [ProviderKind: SHA256.Digest] = [:]
+    @ObservationIgnored private var credentialRevisions: [ProviderKind: UUID] = [:]
+    @ObservationIgnored private var statusReads: [ProviderKind: UUID] = [:]
+    @ObservationIgnored private var catalogReads: [ProviderKind: UUID] = [:]
     /// Every provider's logins and which one new sessions start on.
     let accounts = ProviderAccountStore()
     @ObservationIgnored private let cacheKey = "providerModelCatalogs"
@@ -90,11 +96,7 @@ final class ProviderRegistry {
     /// The banked reset being spent right now: its credit id, or "codex" for one the app-server listed only by count.
     private(set) var redeemingReset: String?
     @ObservationIgnored private var limitsFetchedAt: [ProviderKind: Date] = [:]
-    private enum LimitsReadScope: Equatable {
-        case provider
-        case account(UUID)
-    }
-    @ObservationIgnored private var forcedLimitReads: [ProviderKind: LimitsReadScope] = [:]
+    @ObservationIgnored private var forcedLimitReads: Set<ProviderKind> = []
     @ObservationIgnored private var limitsReadGeneration: [ProviderKind: UUID] = [:]
 
     struct ManualAccountSelection: Equatable, Sendable {
@@ -114,16 +116,15 @@ final class ProviderRegistry {
     @ObservationIgnored var removingAccounts: Set<UUID> = []
     /// Sign-ins started from the Accounts section, watched until the login lands.
     @ObservationIgnored var accountSignInWatches: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored var loadingAccounts: Set<ProviderKind> = []
+    @ObservationIgnored var accountRefreshes: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var authRefreshes: [UUID: Task<ProviderStatus.Auth?, Never>] = [:]
     @ObservationIgnored var accountsFetchedAt: [ProviderKind: Date] = [:]
 
     /// Pay-as-you-go balances (DeepSeek's credit), shown where subscriptions show their windows.
     private(set) var credits: [ProviderKind: ProviderCredits] = [:]
     private(set) var loadingCredits: Set<ProviderKind> = []
     @ObservationIgnored private var creditsFetchedAt: [ProviderKind: Date] = [:]
-    /// Per-provider generation of the in-flight credits read, the credits half of the limits
-    /// one: a read the watchdog has superseded publishes nothing (see `publishCredits`).
-    @ObservationIgnored private var creditsReadGeneration: [ProviderKind: Int] = [:]
+    @ObservationIgnored private var creditsReadGeneration: [ProviderKind: UUID] = [:]
     /// A forced credits read that arrived while one is out, remembered and drained when it
     /// lands rather than dropped (the limits `forcedLimitReads` on the balance side).
     @ObservationIgnored private var forcedCreditsReads: Set<ProviderKind> = []
@@ -250,15 +251,16 @@ final class ProviderRegistry {
     /// The opencode ACP catalogue, probed once per launch and shared by Zen and Go.
     @ObservationIgnored private var openCodeCatalogTask: Task<[ModelOption]?, Never>?
 
-    init(settings: any ProviderSettings, accountObservationNow: @escaping @MainActor () -> Date = { .now }) {
+    init(settings: any ProviderSettings, meterReads: ProviderMeterReads = .init(), accountObservationNow: @escaping @MainActor () -> Date = { .now }) {
         self.settings = settings
+        self.meterReads = meterReads
         self.accountObservationNow = accountObservationNow
         recentCommands = (CaptureRun.defaults ?? .standard).dictionary(forKey: "recentSlashCommands") as? [String: [String]] ?? [:]
         if !CaptureRun.isEnabled,
            let data = UserDefaults.standard.data(forKey: cacheKey),
            let cached = try? JSONDecoder().decode([String: [ModelOption]].self, from: data) {
             for (key, list) in cached {
-                guard let provider = ProviderKind(rawValue: key) else { continue }
+                guard let provider = ProviderKind(rawValue: key), !provider.acceptsAPIKey else { continue }
                 // A list cached before the scales were ordered may still run high to low
                 // (Grok's did); the slider reads them low to high, so they are put right here.
                 catalogs[provider] = Self.openCodeModels(list, for: provider).map { option in
@@ -292,7 +294,7 @@ final class ProviderRegistry {
            let data = UserDefaults.standard.data(forKey: catalogDatesKey),
            let raw = try? JSONDecoder().decode([String: Double].self, from: data) {
             for (key, seconds) in raw {
-                if let provider = ProviderKind(rawValue: key) { catalogFetchedAt[provider] = Date(timeIntervalSince1970: seconds) }
+                if let provider = ProviderKind(rawValue: key), !provider.acceptsAPIKey { catalogFetchedAt[provider] = Date(timeIntervalSince1970: seconds) }
             }
         }
         if Self.isStaleClaudeSeed(catalogs[.claude] ?? []) { catalogs[.claude] = Self.claudeSeed }
@@ -439,9 +441,9 @@ final class ProviderRegistry {
         isRefreshing = true
         defer { isRefreshing = false }
         await refreshAll()
-        // Credits were already re-read when the key proved itself in `refreshAPIProvider`.
-        for provider in ProviderKind.allCases where status(provider).auth != .signedOut {
+        for provider in ProviderKind.allCases where !provider.isAPIKeyBased && status(provider).auth != .signedOut {
             refreshPlanLimits(provider, force: true)
+            refreshCredits(provider, force: true)
         }
         // Every installed provider, the ACP ones included: OpenCode, Cursor, Grok and Devin
         // report their models from a session of their own, and a list of the others left
@@ -495,14 +497,24 @@ final class ProviderRegistry {
     }
 
     func refresh(_ provider: ProviderKind) async {
+        let key = currentCredential(provider)
+        let read = UUID()
+        statusReads[provider] = read
+        defer {
+            if statusReads[provider] == read {
+                statuses[provider]?.isChecking = false
+                statusReads[provider] = nil
+            }
+        }
         var status = statuses[provider] ?? ProviderStatus()
         status.isChecking = true
         statuses[provider] = status
         if provider.isAPIKeyBased {
-            await refreshAPIProvider(provider)
+            await refreshAPIProvider(provider, key: key, read: read)
             return
         }
         await LoginEnvironment.load()
+        guard statusReads[provider] == read else { return }
         guard let executable = executable(for: provider) else {
             // One transient PATH or executable miss must not flip a signed-in provider to
             // "not installed": write the row back with its last-known binary, version and
@@ -513,70 +525,100 @@ final class ProviderRegistry {
             return
         }
         let account = accounts.activeAccount(for: provider)
-        let accountRead = account.flatMap { beginAccountRead($0, kind: .auth) }
         let environment = environment(for: provider, account: account)
         // Both probes spawn the CLI. One after the other rather than together: the pair
         // was two processes per provider at the same moment, on top of every other
         // provider being checked alongside.
         let version = await Self.version(executable, environment)
+        guard statusReads[provider] == read, !Task.isCancelled else { return }
         if provider.supportsAccounts {
-            if let accountRead, isCurrentAccountRead(accountRead), !Task.isCancelled {
-                let auth = await Self.auth(provider, executable, environment)
-                recordAccountAuth(auth, from: accountRead, environment: environment)
-                discardAccountRead(accountRead)
+            if let account, !Task.isCancelled {
+                _ = await readAccountAuth(account, executable: executable, environment: environment)
             }
+            guard statusReads[provider] == read else { return }
             statuses[provider] = ProviderStatus(executable: executable, version: version)
         } else {
             let auth = await Self.auth(provider, executable, environment)
-            statuses[provider] = ProviderStatus(executable: executable, version: version, auth: auth)
+            guard currentCredential(provider) == key, statusReads[provider] == read, !Task.isCancelled else { return }
+            if auth == .signedOut || (auth != .unknown && status.auth != .unknown && status.auth != auth) {
+                clearMeters(provider)
+            }
+            statuses[provider] = ProviderStatus(executable: executable, version: version ?? status.version,
+                                               auth: auth == .unknown ? status.auth : auth)
         }
     }
 
-    /// API-key providers have no binary: presence (and validity) of the key is the install state.
-    private func refreshAPIProvider(_ provider: ProviderKind) async {
-        let apiKey = settings.apiKey(for: provider)
-        guard !apiKey.isEmpty else {
+    private func refreshAPIProvider(_ provider: ProviderKind, key: String, read: UUID) async {
+        guard !key.isEmpty else {
+            clearMeters(provider)
             statuses[provider] = ProviderStatus(auth: .signedOut)
             return
         }
-        if provider == .deepseek {
-            let valid = await DeepSeekAPI.validate(apiKey: apiKey)
-            statuses[provider] = ProviderStatus(
-                version: "API",
-                auth: valid ? .signedIn(nil) : .signedOut,
-                apiKeyConfigured: true
-            )
-            // The key just proved itself, so read the balance behind it right away: the
-            // usage panel has it from launch, and a rejected key must not leave a stale one.
-            if valid {
-                refreshCredits(.deepseek, force: true)
-            } else {
-                credits[.deepseek] = nil
-                creditsFetchedAt[.deepseek] = nil
-            }
-        } else if provider == .meta {
-            let valid = await MetaAPI.validate(apiKey: apiKey)
-            statuses[provider] = ProviderStatus(
-                version: "API",
-                auth: valid ? .signedIn(nil) : .signedOut,
-                apiKeyConfigured: true
-            )
-        } else if provider == .zai {
-            let valid = await ZaiAPI.validate(apiKey: apiKey)
-            statuses[provider] = ProviderStatus(
-                version: "API",
-                auth: valid ? .signedIn(nil) : .signedOut,
-                apiKeyConfigured: true
-            )
-            if valid {
-                refreshPlanLimits(.zai, force: true)
-            } else {
-                unscopedPlanLimits[.zai] = nil
-                limitsFetchedAt[.zai] = nil
-            }
-        } else {
-            statuses[provider] = ProviderStatus(auth: .signedIn(nil), apiKeyConfigured: true)
+        let auth = await meterReads.validate(provider, key)
+        guard currentCredential(provider) == key, statusReads[provider] == read, !Task.isCancelled else { return }
+        let previous = statuses[provider]?.auth ?? .unknown
+        statuses[provider] = ProviderStatus(version: "API", auth: auth == .unknown ? previous : auth, apiKeyConfigured: true)
+        if case .signedIn = auth {
+            refreshCredits(provider, force: true)
+            refreshPlanLimits(provider, force: true)
+        } else if auth == .signedOut {
+            clearMeters(provider)
         }
+    }
+
+    // চাবি বদলালেই পুরোনো অনুরোধের ফল আর অপেক্ষমাণ রিফ্রেশ বাতিল হয়।
+    func credentialsChanged(_ provider: ProviderKind) {
+        _ = currentCredential(provider)
+    }
+
+    func credentialRevision(for provider: ProviderKind) -> UUID? {
+        _ = currentCredential(provider)
+        return credentialRevisions[provider]
+    }
+
+    private func currentCredential(_ provider: ProviderKind) -> String {
+        guard provider.acceptsAPIKey else { return "" }
+        let configured = settings.apiKey(for: provider)
+        let storedLogin = provider == .commandcode && configured.isEmpty
+        let key = storedLogin ? CommandCodeAPI.apiKey(environment: environment(for: provider)) ?? "" : configured
+        let id = SHA256.hash(data: Data("\(storedLogin)\u{0}\(key)".utf8))
+        let previous = credentialIDs.updateValue(id, forKey: provider)
+        if previous != id { credentialRevisions[provider] = UUID() }
+        if let previous, previous != id {
+            clearMeters(provider)
+            statusReads[provider] = nil
+            statuses[provider]?.auth = .unknown
+            statuses[provider]?.isChecking = false
+            if provider.isAPIKeyBased { statuses[provider]?.apiKeyConfigured = !key.isEmpty }
+            catalogReads[provider] = nil
+            loadingCatalogs.remove(provider)
+            attemptedCatalogs.remove(provider)
+            catalogFetchedAt[provider] = nil
+            let seed: [ModelOption]
+            switch provider {
+            case .deepseek: seed = Self.deepseekSeed
+            case .meta: seed = Self.metaSeed
+            case .zai: seed = Self.zaiSeed
+            case .commandcode: seed = Self.commandcodeSeed
+            default: return key
+            }
+            updateCatalog(seed, for: provider)
+            storeCatalogDates()
+        }
+        return key
+    }
+
+    private func clearMeters(_ provider: ProviderKind) {
+        creditsReadGeneration[provider] = nil
+        forcedCreditsReads.remove(provider)
+        loadingCredits.remove(provider)
+        credits[provider] = nil
+        creditsFetchedAt[provider] = nil
+        limitsReadGeneration[provider] = nil
+        forcedLimitReads.remove(provider)
+        loadingLimits.remove(provider)
+        unscopedPlanLimits[provider] = nil
+        limitsFetchedAt[provider] = nil
     }
 
     // MARK: - Models
@@ -727,10 +769,19 @@ final class ProviderRegistry {
         #if DEBUG
         guard InteractiveBenchmarkProfile.current == nil else { return }
         #endif
+        let key = currentCredential(provider)
         guard !loadingCatalogs.contains(provider) else { return }
         guard force || !attemptedCatalogs.contains(provider) else { return }
+        let read = UUID()
+        catalogReads[provider] = read
+        defer {
+            if catalogReads[provider] == read {
+                catalogReads[provider] = nil
+                loadingCatalogs.remove(provider)
+            }
+        }
         if provider.isAPIKeyBased {
-            await loadAPICatalog(provider, force: force)
+            await loadAPICatalog(provider, key: key, read: read)
             return
         }
         // Copilot's seed is only its Auto row, and Command Code's a handful of its seventy
@@ -748,9 +799,9 @@ final class ProviderRegistry {
         let stale = catalogFetchedAt[provider].map { Date.now.timeIntervalSince($0) > Self.catalogFreshness } ?? !(models(for: provider).isEmpty)
         guard force || seeded || stale || models(for: provider).isEmpty else { return }
         loadingCatalogs.insert(provider)
-        defer { loadingCatalogs.remove(provider) }
         await LoginEnvironment.load()
-        guard let executable = executable(for: provider) else { return }
+        let accountID = accounts.activeAccount(for: provider)?.id
+        guard catalogReads[provider] == read, let executable = executable(for: provider) else { return }
         let environment = environment(for: provider)
         let raw: [ModelOption]? = switch provider {
         case .claude: await loadClaudeCatalog(executable: executable, environment: environment)
@@ -764,6 +815,8 @@ final class ProviderRegistry {
         case .opencode, .opencodeGo: await openCodeCatalog(force: force, executable: executable, environment: environment)
         case .deepseek, .meta, .zai: nil
         }
+        guard currentCredential(provider) == key, catalogReads[provider] == read,
+              accounts.activeAccount(for: provider)?.id == accountID, !Task.isCancelled else { return }
         let list = raw.map { Self.openCodeModels($0, for: provider) }
         if let list, !list.isEmpty {
             updateCatalog(list, for: provider)
@@ -836,7 +889,7 @@ final class ProviderRegistry {
         return try? await ClaudeSession.handshake(executable: executable, directory: directory, environment: environment).models
     }
 
-    private func loadAPICatalog(_ provider: ProviderKind, force: Bool) async {
+    private func loadAPICatalog(_ provider: ProviderKind, key apiKey: String, read: UUID) async {
         // The seed keeps API providers usable offline; a live fetch only refines it.
         let seed: [ModelOption]? = switch provider {
         case .deepseek: Self.deepseekSeed
@@ -847,17 +900,16 @@ final class ProviderRegistry {
         guard let seed else { return }
         if models(for: provider).isEmpty { updateCatalog(seed, for: provider) }
         loadingCatalogs.insert(provider)
-        defer { loadingCatalogs.remove(provider) }
-        let apiKey = settings.apiKey(for: provider)
         guard !apiKey.isEmpty else { return }
-        attemptedCatalogs.insert(provider)
         let list: [ModelOption]? = switch provider {
         case .deepseek: try? await DeepSeekAPI.listModels(apiKey: apiKey)
         case .meta: try? await MetaAPI.listModels(apiKey: apiKey)
         case .zai: try? await ZaiAPI.listModels(apiKey: apiKey)
         default: nil
         }
+        guard currentCredential(provider) == apiKey, catalogReads[provider] == read, !Task.isCancelled else { return }
         if let list, !list.isEmpty {
+            attemptedCatalogs.insert(provider)
             updateCatalog(list, for: provider)
             catalogFetchedAt[provider] = .now
             storeCatalogDates()
@@ -877,17 +929,19 @@ final class ProviderRegistry {
     /// The read runs on its own task, so closing the popover that asked for it cannot cancel it.
     func refreshPlanLimits(_ provider: ProviderKind, force: Bool = false) {
         guard PlanLimitsReader.exposesLimits(provider) else { return }
-        let account = accounts.activeAccount(for: provider)
-        if loadingLimits.contains(provider) {
-            if force { forcedLimitReads[provider] = limitsReadScope(account) }
+        if let account = accounts.activeAccount(for: provider) {
+            refreshUsageIfNeeded(account, force: force)
             return
         }
-        let now = provider.supportsAccounts ? accountObservationNow() : Date.now
-        if !force, let fetched = planLimitsObservedAt(for: provider), now.timeIntervalSince(fetched) < 60 { return }
-        let accountRead = account.flatMap { beginAccountRead($0, kind: .usage) }
-        if provider.supportsAccounts, accountRead == nil { return }
-        let apiKey = provider.isAPIKeyBased ? settings.apiKey(for: provider) : nil
-        if apiKey?.isEmpty == true {
+        let key = currentCredential(provider)
+        if loadingLimits.contains(provider) {
+            if force { forcedLimitReads.insert(provider) }
+            return
+        }
+        if !force, let fetched = limitsFetchedAt[provider], Date.now.timeIntervalSince(fetched) < 60 { return }
+        let apiKey = provider.isAPIKeyBased ? key : nil
+        if apiKey?.isEmpty == true || (provider == .commandcode && key.isEmpty) {
+            limitsFetchedAt[provider] = nil
             unscopedPlanLimits[provider] = nil
             return
         }
@@ -897,32 +951,24 @@ final class ProviderRegistry {
         limitsReadGeneration[provider] = generation
         let watchdog = Task {
             do { try await Task.sleep(for: .seconds(25)) } catch { return }
-            if let accountRead { discardAccountRead(accountRead) }
-            finishLimitsRead(provider, generation: generation, retire: accountRead != nil)
+            finishLimitsRead(provider, generation: generation)
         }
         Task {
-            defer {
-                watchdog.cancel()
-                if let accountRead { discardAccountRead(accountRead) }
-                finishLimitsRead(provider, generation: generation)
-            }
+            defer { watchdog.cancel() }
             let limits: PlanLimits?
             if let apiKey {
-                limits = await PlanLimitsReader.read(provider, apiKey: apiKey)
+                limits = await meterReads.limits(provider, apiKey)
             } else {
                 await LoginEnvironment.load()
-                guard limitsReadGeneration[provider] == generation, let executable = executable(for: provider),
-                      accountRead.map(isCurrentAccountRead) ?? true else { return }
-                let environment = environment(for: provider, account: account)
-                limits = await PlanLimitsReader.read(provider, executable: executable, environment: environment)
+                guard limitsReadGeneration[provider] == generation else { return }
+                if let executable = executable(for: provider) {
+                    limits = await PlanLimitsReader.read(provider, executable: executable, environment: environment(for: provider))
+                } else {
+                    limits = nil
+                }
             }
-            guard limitsReadGeneration[provider] == generation else { return }
-            if let accountRead {
-                recordAccountUsage(limits, from: accountRead)
-            } else if let limits {
-                unscopedPlanLimits[provider] = limits
-                limitsFetchedAt[provider] = .now
-            }
+            guard currentCredential(provider) == key else { return }
+            finishLimitsRead(provider, generation: generation, limits: limits)
         }
     }
 
@@ -933,32 +979,46 @@ final class ProviderRegistry {
         return limitsFetchedAt[provider]
     }
 
-    private func limitsReadScope(_ account: ProviderAccount?) -> LimitsReadScope {
-        account.map { .account($0.id) } ?? .provider
-    }
-
-    private func finishLimitsRead(_ provider: ProviderKind, generation: UUID, retire: Bool = true) {
+    private func finishLimitsRead(_ provider: ProviderKind, generation: UUID, limits: PlanLimits? = nil) {
         guard limitsReadGeneration[provider] == generation else { return }
-        if retire { limitsReadGeneration[provider] = nil }
+        var observation = limits
+        if provider == .zai { observation?.resetKeyRevision = credentialRevisions[provider] }
+        unscopedPlanLimits[provider] = observation
+        limitsFetchedAt[provider] = observation == nil ? nil : .now
+        limitsReadGeneration[provider] = nil
         loadingLimits.remove(provider)
-        if let pending = forcedLimitReads.removeValue(forKey: provider),
-           pending == limitsReadScope(accounts.activeAccount(for: provider)) {
+        if forcedLimitReads.remove(provider) != nil {
             refreshPlanLimits(provider, force: true)
         }
     }
 
     /// Spends one of a provider's banked resets and re-reads its limits so the bars show the cleared window. Codex through its app-server, Z.ai through its reset-card endpoint.
-    func consumeResetCredit(_ provider: ProviderKind, _ creditID: String?) async throws -> PlanLimits.ResetOutcome {
+    func consumeResetCredit(_ provider: ProviderKind, _ creditID: String?, accountID: UUID?,
+                            displayed: PlanLimits.ResetBinding? = nil) async throws -> PlanLimits.ResetOutcome {
+        guard let displayed, displayed.canSpend(provider, id: creditID) else {
+            throw ResetCreditError.rejected("Refresh this account before using a reset.")
+        }
+        guard redeemingReset == nil else { throw ResetCreditError.rejected("Another reset is in progress.") }
         redeemingReset = creditID ?? provider.rawValue
         defer { redeemingReset = nil }
         switch provider {
         case .codex:
-            guard let account = accounts.activeAccount(for: .codex) else { throw ResetCreditError.codexUnavailable }
             await LoginEnvironment.load()
             guard let executable = executable(for: .codex) else { throw ResetCreditError.codexUnavailable }
-            guard isLiveAccount(account) else { throw CancellationError() }
+            guard let accountID, let account = usageAccount(for: .codex, boundAccountID: accountID) else {
+                throw ResetCreditError.rejected("The account for this reset is unavailable.")
+            }
+            let state = accountState(account.id)
+            guard case .signedIn = state.auth, !state.checkFailed, !state.isWaitingForSignIn,
+                  state.limits?.resetBinding == displayed,
+                  state.limits?.resetCredits?.canUse(creditID, at: .now) == true else {
+                throw ResetCreditError.rejected("Refresh this account before using a reset.")
+            }
             let environment = environment(for: .codex, account: account)
-            let outcome = try await CodexSession.consumeResetCredit(executable: executable, environment: environment, creditID: creditID)
+            let outcome = try await CodexSession.consumeResetCredit(
+                executable: executable, environment: environment, creditID: creditID,
+                expectedOwner: displayed.owner, expectedWorkspace: displayed.workspace
+            )
             if let read = beginAccountRead(account, kind: .usage) {
                 let limits = await PlanLimitsReader.read(.codex, executable: executable, environment: environment)
                 recordAccountUsage(limits, from: read)
@@ -966,14 +1026,16 @@ final class ProviderRegistry {
             }
             return outcome
         case .zai:
-            let apiKey = settings.apiKey(for: .zai)
+            let apiKey = currentCredential(.zai)
             guard !apiKey.isEmpty, let creditID else { throw ResetCreditError.unknownOutcome }
-            let outcome = try await ZaiAPI.consumeResetCredit(apiKey: apiKey, creditID: creditID)
-            if let limits = await ZaiAPI.planLimits(apiKey: apiKey) {
-                unscopedPlanLimits[.zai] = limits
-                limitsFetchedAt[.zai] = .now
-                if let generation = limitsReadGeneration[.zai] { finishLimitsRead(.zai, generation: generation) }
+            guard unscopedPlanLimits[.zai]?.resetBinding == displayed,
+                  unscopedPlanLimits[.zai]?.resetCredits?.canUse(creditID, at: .now) == true else {
+                throw ResetCreditError.rejected("Refresh this account before using a reset.")
             }
+            let outcome = try await ZaiAPI.consumeResetCredit(apiKey: apiKey, creditID: creditID)
+            guard credentialRevision(for: .zai) == displayed.revision else { return outcome }
+            clearMeters(.zai)
+            refreshPlanLimits(.zai, force: true)
             return outcome
         default:
             throw ResetCreditError.unknownOutcome
@@ -985,49 +1047,35 @@ final class ProviderRegistry {
     /// the popover that asked for it cannot cancel it.
     func refreshCredits(_ provider: ProviderKind, force: Bool = false) {
         guard CreditsReader.exposesCredits(provider) else { return }
+        let apiKey = currentCredential(provider)
         guard !loadingCredits.contains(provider) else { if force { forcedCreditsReads.insert(provider) }; return }
-        // Command Code's key is the CLI's own login unless Settings holds one.
-        let apiKey = provider == .commandcode
-            ? (CommandCodeAPI.apiKey(environment: environment(for: .commandcode)) ?? "")
-            : settings.apiKey(for: provider)
         guard !apiKey.isEmpty else {
             credits[provider] = nil
             return
         }
         if !force, let fetched = creditsFetchedAt[provider], Date.now.timeIntervalSince(fetched) < 60 { return }
         loadingCredits.insert(provider)
-        let generation = startCreditsRead(for: provider)
-        let watchdog = Task { try? await Task.sleep(for: .seconds(25)); loadingCredits.remove(provider); drainForcedCreditsRead(provider) }
+        let generation = UUID()
+        creditsReadGeneration[provider] = generation
+        let watchdog = Task {
+            do { try await Task.sleep(for: .seconds(25)) } catch { return }
+            finishCreditsRead(provider, generation: generation)
+        }
         Task {
-            defer { watchdog.cancel(); loadingCredits.remove(provider); drainForcedCreditsRead(provider) }
-            let balance = await CreditsReader.read(provider, apiKey: apiKey)
-            guard let balance else { return }
-            // A read the watchdog already superseded publishes nothing, so a slow pre-spend
-            // balance cannot write itself over the newer one.
-            publishCredits(balance, for: provider, generation: generation)
+            defer { watchdog.cancel() }
+            let balance = await meterReads.credits(provider, apiKey)
+            guard currentCredential(provider) == apiKey else { return }
+            finishCreditsRead(provider, generation: generation, balance: balance)
         }
     }
 
-    /// Bumps the provider's credits-read generation and returns the new value to capture:
-    /// each new read supersedes the one before it, so a superseded read's write is dropped
-    /// by `publishCredits` rather than landing after the watchdog cleared the slot.
-    private func startCreditsRead(for provider: ProviderKind) -> Int {
-        let generation = (creditsReadGeneration[provider] ?? 0) + 1
-        creditsReadGeneration[provider] = generation
-        return generation
-    }
-
-    /// Writes a finished read's balance only if no newer read has superseded it.
-    private func publishCredits(_ balance: ProviderCredits, for provider: ProviderKind, generation: Int) {
+    private func finishCreditsRead(_ provider: ProviderKind, generation: UUID, balance: ProviderCredits? = nil) {
         guard creditsReadGeneration[provider] == generation else { return }
         credits[provider] = balance
-        creditsFetchedAt[provider] = .now
-    }
-
-    /// Runs a forced credits read that had to wait because a read was already out for this provider.
-    private func drainForcedCreditsRead(_ provider: ProviderKind) {
-        guard forcedCreditsReads.remove(provider) != nil else { return }
-        refreshCredits(provider, force: true)
+        creditsFetchedAt[provider] = balance == nil ? nil : .now
+        creditsReadGeneration[provider] = nil
+        loadingCredits.remove(provider)
+        if forcedCreditsReads.remove(provider) != nil { refreshCredits(provider, force: true) }
     }
 
     /// A turn just spent tokens, so the cached balance is older than the spend. The next
@@ -1035,14 +1083,22 @@ final class ProviderRegistry {
     func invalidateCredits(_ provider: ProviderKind) {
         guard CreditsReader.exposesCredits(provider) else { return }
         creditsFetchedAt[provider] = nil
+        if let generation = creditsReadGeneration[provider] {
+            forcedCreditsReads.insert(provider)
+            finishCreditsRead(provider, generation: generation)
+        }
     }
 
     /// A turn just spent credits, so the cached plan windows are older than the spend.
     /// The next look reads the API again instead of handing back the numbers from
     /// before the turn.
     func invalidatePlanLimits(_ provider: ProviderKind) {
-        guard provider.isAPIKeyBased, PlanLimitsReader.exposesLimits(provider) else { return }
+        guard !provider.supportsAccounts, PlanLimitsReader.exposesLimits(provider) else { return }
         limitsFetchedAt[provider] = nil
+        if let generation = limitsReadGeneration[provider] {
+            forcedLimitReads.insert(provider)
+            finishLimitsRead(provider, generation: generation)
+        }
     }
 
     func updateCatalog(_ list: [ModelOption], for provider: ProviderKind) {
@@ -1122,97 +1178,6 @@ final class ProviderRegistry {
         let text = TextCleanup.stripANSI(result.output + result.errorOutput)
         if let match = text.firstMatch(of: #/\d+\.\d+(?:\.\d+)?(?:[-.][0-9A-Za-z]+)?/#) {
             return String(match.output)
-        }
-        return nil
-    }
-
-    static func auth(_ provider: ProviderKind, _ executable: URL, _ environment: [String: String]) async -> ProviderStatus.Auth {
-        switch provider {
-        case .codex:
-            guard let result = try? await Shell.run(executable, ["login", "status"], environment: environment, timeout: 20) else {
-                return .unknown
-            }
-            let text = result.output + result.errorOutput
-            return result.succeeded && text.localizedCaseInsensitiveContains("logged in")
-                && !text.localizedCaseInsensitiveContains("not logged in") ? .signedIn(nil) : .signedOut
-        case .claude:
-            guard let result = try? await Shell.run(executable, ["auth", "status"], environment: environment, timeout: 20),
-                  let json = JSONValue.parse(result.stdout) else { return .unknown }
-            return json["loggedIn"]?.bool == true ? .signedIn(json["email"]?.string) : .signedOut
-        case .cursor:
-            guard let result = try? await Shell.run(executable, ["status"], environment: environment, timeout: 20) else {
-                return .unknown
-            }
-            let text = TextCleanup.stripANSI(result.output + result.errorOutput)
-            if let match = text.firstMatch(of: #/Logged in as (\S+)/#) { return .signedIn(String(match.output.1)) }
-            return text.localizedCaseInsensitiveContains("not logged in") ? .signedOut : .unknown
-        case .devin:
-            guard let result = try? await Shell.run(executable, ["auth", "status"], environment: environment, timeout: 20) else {
-                return .unknown
-            }
-            let text = TextCleanup.stripANSI(result.output + result.errorOutput)
-            if text.localizedCaseInsensitiveContains("not logged in") { return .signedOut }
-            guard text.localizedCaseInsensitiveContains("logged in") else { return .unknown }
-            return .signedIn(Self.devinAccount(from: text))
-        case .antigravity:
-            return await AntigravitySession.authStatus(executable: executable, environment: environment)
-        case .copilot:
-            return await CopilotSession.authStatus(executable: executable, environment: environment)
-        case .commandcode:
-            return await CommandCodeAPI.authStatus(executable: executable, environment: environment)
-        case .pi:
-            return await PiCLI.authStatus(executable: executable, environment: environment)
-        case .omp:
-            return await OmpCLI.authStatus(executable: executable, environment: environment)
-        case .opencode, .opencodeGo:
-            guard let result = try? await Shell.run(executable, ["auth", "list"], environment: environment, timeout: 20) else { return .unknown }
-            let text = TextCleanup.stripANSI(result.output + result.errorOutput)
-            let credentialText = text.components(separatedBy: "\n").prefix { !$0.contains("Environment") }.joined(separator: "\n")
-            let credentials = credentialText.components(separatedBy: "\n").compactMap { line -> String? in
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                guard trimmed.hasPrefix("\u{25CF}") else { return nil }
-                var name = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
-                for suffix in [" api", " oauth"] where name.lowercased().hasSuffix(suffix) {
-                    name = String(name.dropLast(suffix.count))
-                }
-                return name.isEmpty ? nil : name
-            }
-            // Go carries its own credential in the one auth file; Zen is the bare "opencode" credential,
-            // not just whatever line happens to be first.
-            let name = provider == .opencodeGo
-                ? credentials.first { $0.localizedCaseInsensitiveContains("opencode go") }
-                : credentials.first { $0.localizedCaseInsensitiveCompare("opencode") == .orderedSame }
-            if let name { return .signedIn(name) }
-            return result.succeeded ? .signedOut : .unknown
-        case .grok:
-            let home = provider.defaultAccountHome(in: environment) ?? (LoginEnvironment.homeDirectory as NSString).appendingPathComponent(".grok")
-            let url = URL(fileURLWithPath: home).appendingPathComponent("auth.json")
-            guard let data = try? Data(contentsOf: url), let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                // An added account's home without a login yet is signed out, not unknown.
-                let isAccountHome = environment["GROK_HOME"].map { !$0.isEmpty } ?? false
-                return isAccountHome && !FileManager.default.fileExists(atPath: url.path) ? .signedOut : .unknown
-            }
-            guard !root.isEmpty else { return .signedOut }
-            let entries = root.values.compactMap { $0 as? [String: Any] }
-            if let email = entries.lazy.compactMap({ $0["email"] as? String }).first(where: { !$0.isEmpty }) {
-                return .signedIn(email)
-            }
-            if let name = entries.lazy.compactMap({ $0["first_name"] as? String }).first(where: { !$0.isEmpty }) {
-                return .signedIn(name)
-            }
-            return .signedIn(nil)
-        case .deepseek, .meta, .zai:
-            return .unknown
-        }
-    }
-
-    /// The `Name:` line of `devin auth status`, so Settings reads "Signed in as …".
-    private static func devinAccount(from text: String) -> String? {
-        for line in text.components(separatedBy: .newlines) {
-            let trimmed = line.trimmed
-            guard trimmed.lowercased().hasPrefix("name:") else { continue }
-            let name = trimmed.dropFirst("name:".count).trimmingCharacters(in: .whitespaces)
-            return name.isEmpty ? nil : name
         }
         return nil
     }

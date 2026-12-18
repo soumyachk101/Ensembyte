@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Meta-এর মডেল, reasoning effort আর HTTP উত্তর।
+ * [OUTPUT]: চ্যাটের অনুরোধ, লগইন, কোটা আর রেট লিমিটের বার্তা।
+ * [POS]: একই HTTP স্ট্যাটাসে কোটা আর সাময়িক বিলম্ব আলাদা করে।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// Native Meta agent (Muse Spark): talks to https://api.meta.ai/v1/chat/completions
@@ -50,11 +56,15 @@ final class MetaSession: OpenAICompatibleSession {
 
     override func friendlyError(_ message: String, statusCode: Int) -> String {
         let lower = message.lowercased()
-        if statusCode == 401 || (lower.contains("invalid") && lower.contains("key")) || lower.contains("invalid_api_key") || lower.contains("authentication_error") {
+        if Self.keyRejected(message, statusCode: statusCode) {
             return "Meta rejected the API key. Check it in Settings → Providers → Meta (MODEL_API_KEY from dev.meta.ai)."
         }
         if statusCode == 404 || lower.contains("model_not_found") || (lower.contains("model") && lower.contains("not exist")) {
             return "Meta no longer offers that model. Pick Muse Spark 1.3 in the model picker."
+        }
+        if statusCode == 402 || lower.contains("insufficient balance") || lower.contains("insufficient_balance")
+            || lower.contains("quota") || lower.contains("billing") || lower.contains("out of credits") {
+            return "Meta reported a billing or quota problem. Check your Model API balance at dev.meta.ai."
         }
         if statusCode == 429 || lower.contains("rate limit") || lower.contains("rate_limit_exceeded") {
             return "Meta is rate-limited right now. Wait a moment and try again."
@@ -64,9 +74,6 @@ final class MetaSession: OpenAICompatibleSession {
         }
         if lower.contains("reasoning_effort") && lower.contains("none") {
             return "Muse Spark always reasons; \"none\" is rejected. Pick Minimal or higher in the model picker."
-        }
-        if lower.contains("balance") || lower.contains("insufficient") || lower.contains("quota") || lower.contains("billing") {
-            return "Meta reported a billing/quota problem. Check your Model API balance at dev.meta.ai, then try again."
         }
         if lower.contains("context") && (lower.contains("length") || lower.contains("window") || lower.contains("token")) {
             return "The conversation no longer fits Meta's 1M-token context window. Start a new thread or compact first."

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses the Codex app-server protocol, stdio transport, and account identity.
- * [OUTPUT]: Streams Codex turns, binds approvals to their upstream turn, and reads interrupted turn history.
- * [POS]: Implements ProviderSession for Codex and verifies account and thread identity before recovery reads.
+ * [OUTPUT]: টার্ন, অনুমোদন, পুনরুদ্ধার, কোটা আর যাচাই করা মালিকের reset।
+ * [POS]: Codex-এর টার্ন চালায়। একই সংযোগে মালিক, workspace ও কার্ড মিলিয়ে reset খরচ করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -248,7 +248,21 @@ final class CodexSession: ProviderSession {
                 ],
             ]
         }
-        let result = try await Self.deadlineRequest(connection, "turn/start", .object(params), seconds: 90, mutating: true)
+        let result: JSONValue
+        do {
+            result = try await Self.deadlineRequest(connection, "turn/start", .object(params), seconds: 90, mutating: true)
+        } catch let error as RPCError {
+            if let data = error.data {
+                let detail = Self.errorMessage(data)
+                if UsageLimitSignal.workspaceDepleted(detail) {
+                    throw ProviderError.failed("This workspace is out of credits.")
+                }
+                if UsageLimitSignal.explicitRefusal(detail) {
+                    throw ProviderError.failed("Usage limit reached. \(error.message)")
+                }
+            }
+            throw error
+        }
         if self.connection === connection, !connection.isClosed, !isStopping, self.threadID == threadID,
            let id = result["turn"]?["id"]?.string, !id.isEmpty, turnID == nil, !settledTurns.contains(id) {
             turnID = id
@@ -689,109 +703,44 @@ final class CodexSession: ProviderSession {
             configure: { _ in }
         )
         defer { connection.close() }
-        let result: JSONValue
         do {
-            result = try await Self.deadlineRequest(connection, "account/rateLimits/read")
+            return try await readResetLimits(connection)
         } catch {
-            return PlanLimits(
-                planName: nil,
-                windows: [],
-                problem: Self.plainProblem(error)
-            )
-        }
-        return Self.parsePlanLimits(result)
-    }
-
-    nonisolated static func parsePlanLimits(_ result: JSONValue) -> PlanLimits? {
-        var snapshots: [JSONValue] = []
-        if let byID = result["rateLimitsByLimitId"]?.object, !byID.isEmpty {
-            snapshots = byID.keys.sorted().compactMap { byID[$0] }
-        } else if let snapshot = result["rateLimits"], !snapshot.isNull {
-            snapshots = [snapshot]
-        }
-        let ordinaryDisallowed = result["ordinaryUsageAllowed"]?.bool == false
-        var snapshotLimitReached = false
-        var plan: String?
-        var windows: [PlanLimits.Window] = []
-        for snapshot in snapshots {
-            plan = plan ?? snapshot["planType"]?.string
-            if let reachedType = snapshot["rateLimitReachedType"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !reachedType.isEmpty {
-                snapshotLimitReached = true
+            let message = error.localizedDescription
+            if UsageLimitSignal.requiresSignIn(message) {
+                return PlanLimits(planName: nil, windows: [], problem: "Sign in again to this Codex account.", requiresSignIn: true)
             }
-            if snapshot["spendControlReached"]?.bool == true {
-                snapshotLimitReached = true
-            }
-            let name = snapshots.count > 1 ? snapshot["limitName"]?.string : nil
-            for key in ["primary", "secondary"] {
-                guard let window = snapshot[key], let percent = window["usedPercent"]?.double else { continue }
-                var title = PlanLimitsReader.windowTitle(minutes: window["windowDurationMins"]?.int)
-                if let name { title += " · \(name)" }
-                windows.append(PlanLimits.Window(
-                    id: "\(snapshot["limitId"]?.string ?? "codex")-\(key)",
-                    title: title,
-                    percent: percent,
-                    resetsAt: window["resetsAt"]?.double.map { Date(timeIntervalSince1970: $0) }
-                ))
-            }
+            return PlanLimits(planName: nil, windows: [], problem: "Codex usage is unavailable. Try refreshing.",
+                              limitReached: UsageLimitSignal.matches(message), workspaceCreditsDepleted: UsageLimitSignal.workspaceDepleted(message))
         }
-        let limitReached = ordinaryDisallowed || snapshotLimitReached
-        let upsellDescription = result["rateLimitUpsell"]?["description"]?.string?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !windows.isEmpty else {
-            return PlanLimits(
-                planName: PlanLimitsReader.codexPlanName(plan),
-                windows: [],
-                problem: upsellDescription.flatMap { $0.isEmpty ? nil : $0 } ?? "Codex reported no usage windows for this account.",
-                limitReached: limitReached
-            )
-        }
-        return PlanLimits(
-            planName: PlanLimitsReader.codexPlanName(plan),
-            windows: windows,
-            resetCredits: parseResetCredits(result["rateLimitResetCredits"] ?? result["rate_limit_reset_credits"]),
-            limitReached: limitReached
-        )
     }
 
-    private static func plainProblem(_ error: Error) -> String {
-        let text = TextCleanup.singleLine(String(describing: error), limit: 300)
-        if text.contains("token_expired") || text.contains("401") {
-            return "Codex's stored login has expired. Run `codex login` in a terminal, then check again."
+    // খরচের সুযোগ না থাকলে বাড়তি RPC লাগে না। পরিচয় না পেলেও কোটা দেখা যায়।
+    private static func readResetLimits(_ connection: JSONRPCConnection) async throws -> PlanLimits? {
+        let result = try await deadlineRequest(connection, "account/rateLimits/read")
+        guard var limits = parsePlanLimits(result) else { return nil }
+        guard let credits = limits.resetCredits, credits.availableCount > 0,
+              !Task.isCancelled,
+              let status = try? await deadlineRequest(connection, "account/read", ["refreshToken": false], seconds: 5)
+        else { return limits }
+        if let workspace = result["accountId"], !workspace.isNull, limits.workspace == nil { return limits }
+        if let workspace = status["accountId"], !workspace.isNull {
+            guard let id = workspace.string, let principal = ProviderAccountPrincipal(provider: .codex, subject: id),
+                  principal == limits.workspace else { return limits }
         }
-        return text.isEmpty ? "Codex could not be asked for its usage." : text
+        limits.resetOwner = ProviderRegistry.codexContinuationPrincipal(fromAccountStatus: status)
+        return limits
     }
 
-    /// The banked resets in a rate-limits answer: a count, plus the credits it described that are still spendable.
-    nonisolated private static func parseResetCredits(_ raw: JSONValue?) -> PlanLimits.ResetCredits? {
-        guard let raw, let count = raw["availableCount"]?.int ?? raw["available_count"]?.int else { return nil }
-        let credits = (raw["credits"]?.array ?? []).compactMap { credit -> PlanLimits.ResetCredit? in
-            guard let id = credit["id"]?.string, !id.isEmpty else { return nil }
-            let status = credit["status"]?.string
-            guard status == nil || status == "available" || status == "unknown" else { return nil }
-            return PlanLimits.ResetCredit(
-                id: id,
-                title: credit["title"]?.string,
-                detail: credit["description"]?.string,
-                expiresAt: resetDate(credit["expiresAt"] ?? credit["expires_at"])
-            )
+    // পুরনো CLI workspace না জানালে একই মালিকের একই নির্দিষ্ট কার্ড মিলতে হবে।
+    static func consumeResetCredit(
+        executable: URL, environment: [String: String], creditID: String?,
+        expectedOwner: ProviderAccountPrincipal?, expectedWorkspace: ProviderAccountPrincipal?
+    ) async throws -> PlanLimits.ResetOutcome {
+        guard let expectedOwner, expectedWorkspace != nil || creditID?.trimmed.isEmpty == false else {
+            throw ResetCreditError.rejected("Refresh Codex usage to verify this account before using a reset.")
         }
-        return PlanLimits.ResetCredits(availableCount: max(0, count), credits: credits)
-    }
-
-    /// Epoch seconds or milliseconds (anything above 1e10 is milliseconds), or an ISO 8601 string.
-    nonisolated private static func resetDate(_ value: JSONValue?) -> Date? {
-        guard let value else { return nil }
-        if let number = value.double ?? value.string.flatMap(Double.init) {
-            guard number > 0 else { return nil }
-            return Date(timeIntervalSince1970: number > 10_000_000_000 ? number / 1_000 : number)
-        }
-        guard let text = value.string else { return nil }
-        return ISO8601.date(from: text)
-    }
-
-    /// Spends one of the account's banked resets. Without a credit id the app-server picks one.
-    static func consumeResetCredit(executable: URL, environment: [String: String], creditID: String?) async throws -> PlanLimits.ResetOutcome {
+        try Task.checkCancellation()
         let connection = try await connect(
             executable: executable,
             directory: FileManager.default.temporaryDirectory,
@@ -799,6 +748,12 @@ final class CodexSession: ProviderSession {
             configure: { _ in }
         )
         defer { connection.close() }
+        let current = try await readResetLimits(connection)
+        try Task.checkCancellation()
+        guard let current, current.resetOwner == expectedOwner, current.workspace == expectedWorkspace,
+              current.resetCredits?.canUse(creditID, at: .now) == true else {
+            throw ResetCreditError.rejected("Could not verify the Codex account and reset. Refresh usage and try again.")
+        }
         var params: [String: JSONValue] = ["idempotencyKey": .string(UUID().uuidString.lowercased())]
         if let creditID { params["creditId"] = .string(creditID) }
         let result = try await Self.deadlineRequest(connection, "account/rateLimitResetCredit/consume", .object(params))
@@ -1345,6 +1300,12 @@ final class CodexSession: ProviderSession {
     static func errorMessage(_ error: JSONValue?) -> String {
         guard let error else { return "Codex reported an error." }
         let raw = error["message"]?.string ?? error.displayText
+        let info = error["codexErrorInfo"]?.string ?? error["code"]?.string
+        if let info, ["usageLimitExceeded", "apiKeySpendLimitExceeded", "projectSpendLimitExceeded",
+                      "organizationSpendLimitExceeded", "gatewaySpendLimitExceeded"].contains(info),
+           !UsageLimitSignal.matches(raw) {
+            return "Usage limit reached. \(raw)"
+        }
         if let nested = JSONValue.parse(raw),
            let message = nested["error"]?["message"]?.string ?? nested["message"]?.string {
             return message

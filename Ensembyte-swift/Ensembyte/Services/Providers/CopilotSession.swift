@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Copilot CLI-এর JSON-RPC উত্তর আর থ্রেডের কনফিগারেশন।
+ * [OUTPUT]: চ্যাট ইভেন্ট, অনুমতির অনুরোধ, মডেল, লগইনের অবস্থা আর যাচাই করা কোটা।
+ * [POS]: রেজিস্ট্রির এককালীন চেক আর চলতি চ্যাটের জন্য পৃথক CLI সংযোগ চালায়।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// Drives the GitHub Copilot CLI (`copilot`) in headless server mode, the JSON-RPC
@@ -447,11 +453,14 @@ final class CopilotSession: ProviderSession {
         }
         defer { connection.close() }
         guard let result = try? await connection.request("account.getCurrentAuth", [:]) else { return .unknown }
-        guard let auth = result["authInfo"], !auth.isNull else { return .signedOut }
-        var account = auth["login"]?.string
-        // Signed in to GitHub without a Copilot plan: the turn would fail with HTTP 403.
-        if auth["copilotUser"]?["access_type_sku"]?.string == "no_access" {
-            account = (account ?? "GitHub") + " · no Copilot access"
+        guard let auth = result["authInfo"] else { return .unknown }
+        if auth.isNull { return .signedOut }
+        let login = auth["login"]?.string?.trimmed
+        let account = login?.isEmpty == false ? login : nil
+        let sku = auth["copilotUser"]?["access_type_sku"]?.string?.trimmed
+        if sku == "no_access" { return .signedIn((account ?? "GitHub") + " · no Copilot access") }
+        guard account != nil || sku?.isEmpty == false || auth["copilotUser"]?["copilot_plan"]?.string?.trimmed.isEmpty == false else {
+            return .unknown
         }
         return .signedIn(account)
     }
@@ -466,10 +475,16 @@ final class CopilotSession: ProviderSession {
         for (key, title) in titles {
             guard let snapshot = quota["quotaSnapshots"]?[key], !snapshot.isNull,
                   snapshot["isUnlimitedEntitlement"]?.bool != true,
-                  let entitlement = snapshot["entitlementRequests"]?.double, entitlement > 0 else { continue }
-            let remaining = snapshot["remainingPercentage"]?.double
-            let used = snapshot["usedRequests"]?.double ?? 0
-            let percent = remaining.map { max(0, min(100, 100 - $0)) } ?? min(100, used / entitlement * 100)
+                  let entitlement = snapshot["entitlementRequests"]?.double,
+                  entitlement.isFinite, entitlement > 0 else { continue }
+            let percent: Double
+            if let remaining = snapshot["remainingPercentage"]?.double, (0...100).contains(remaining) {
+                percent = 100 - remaining
+            } else if let used = snapshot["usedRequests"]?.double, used.isFinite, used >= 0 {
+                percent = min(1, used / entitlement) * 100
+            } else {
+                continue
+            }
             windows.append(PlanLimits.Window(
                 id: key,
                 title: title,

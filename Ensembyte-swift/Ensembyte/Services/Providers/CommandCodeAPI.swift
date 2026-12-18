@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Command Code CLI, আলাদা লগইন আর বিলিং API।
+ * [OUTPUT]: নির্বাচিত কী-এর লগইন, ব্যালান্স, ব্যবহারের সময়সীমা আর মডেল।
+ * [POS]: অন্য লগইনের নাম দেখায় না। অসম্পূর্ণ ব্যবহারকে শূন্য বলে না।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// The lightweight side of Command Code: where its login lives, the account's plan and
@@ -30,9 +36,13 @@ enum CommandCodeAPI {
 
     /// `~/.commandcode/auth.json`, as `cmd login` writes it: `apiKey`, `userId`, `userName`,
     /// `keyName`, `authenticatedAt`.
-    static func storedLogin(environment: [String: String]) -> StoredLogin? {
+    private static func loginFile(environment: [String: String]) -> URL {
         let home = environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? LoginEnvironment.homeDirectory
-        let file = URL(fileURLWithPath: home).appendingPathComponent(".commandcode/auth.json")
+        return URL(fileURLWithPath: home).appendingPathComponent(".commandcode/auth.json")
+    }
+
+    static func storedLogin(environment: [String: String]) -> StoredLogin? {
+        let file = loginFile(environment: environment)
         guard let data = try? Data(contentsOf: file), let json = JSONValue.parse(data),
               let key = json["apiKey"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return nil }
         return StoredLogin(apiKey: key, userName: json["userName"]?.string ?? json["name"]?.string)
@@ -50,20 +60,29 @@ enum CommandCodeAPI {
     /// `cmd status` checks the stored login against the API: "Authenticated as <name>" or
     /// "Not authenticated" (exit code 3). With no login stored at all the CLI is not asked.
     static func authStatus(executable: URL, environment: [String: String]) async -> ProviderStatus.Auth {
-        guard apiKey(environment: environment) != nil else { return .signedOut }
+        let override = environment["COMMAND_CODE_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let login = (override ?? "").isEmpty ? storedLogin(environment: environment) : nil
+        if (override ?? "").isEmpty, login == nil {
+            return FileManager.default.fileExists(atPath: loginFile(environment: environment).path) ? .unknown : .signedOut
+        }
         guard let result = try? await Shell.run(executable, ["status", "--no-auto-update"], environment: environment, timeout: 25) else {
             return .unknown
         }
-        let text = TextCleanup.stripANSI(result.output + result.errorOutput)
-        if let match = text.firstMatch(of: #/Authenticated as (\S+)/#) {
-            return .signedIn(String(match.output.1))
+        let lines = TextCleanup.stripANSI(result.output + "\n" + result.errorOutput)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        for line in lines {
+            let lower = line.lowercased()
+            if lower.hasPrefix("not authenticated") || lower.hasPrefix("not logged in") { return .signedOut }
         }
-        if result.status == 3 || text.localizedCaseInsensitiveContains("not authenticated")
-            || text.localizedCaseInsensitiveContains("not logged in") {
-            return .signedOut
-        }
-        if text.localizedCaseInsensitiveContains("authentication verified") {
-            return .signedIn(storedLogin(environment: environment)?.userName)
+        guard result.status == 0 else { return .unknown }
+        for line in lines {
+            if let match = line.firstMatch(of: #/^Authenticated as (\S+)/#) {
+                return .signedIn(String(match.output.1))
+            }
+            if line.lowercased().hasPrefix("authentication verified") {
+                return .signedIn(login?.userName)
+            }
         }
         return .unknown
     }
@@ -82,12 +101,16 @@ enum CommandCodeAPI {
         let credits = await creditsFetch
         let subscription = await subscriptionFetch
         guard let credits else { return nil }
+        return planLimits(from: credits, subscription: subscription)
+    }
+
+    static func planLimits(from credits: JSONValue, subscription: JSONValue?) -> PlanLimits? {
         var windows: [PlanLimits.Window] = []
         let limits = credits["windowLimits"] ?? .null
         for (key, title) in [("fiveHour", "5-hour limit"), ("weekly", "Weekly")] {
-            guard let window = limits[key], !window.isNull, let cap = window["cap"]?.double, cap > 0 else { continue }
-            let used = window["used"]?.double ?? 0
-            let resetAt = window["resetAt"]?.double.flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0 / 1_000) : nil }
+            guard let window = limits[key], let cap = ProviderCredits.number(window["cap"]), cap > 0,
+                  let used = ProviderCredits.number(window["used"]), used >= 0 else { continue }
+            let resetAt = ProviderCredits.number(window["resetAt"]).flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0 / 1_000) : nil }
             windows.append(PlanLimits.Window(
                 id: key,
                 title: "\(title) · \(ProviderCredits.money(cap, currency: "USD"))",
@@ -109,17 +132,26 @@ enum CommandCodeAPI {
     }
 
     static func credits(apiKey key: String) async -> ProviderCredits? {
-        guard let json = await fetch("/alpha/billing/credits", key: key),
-              let credits = json["credits"], !credits.isNull else { return nil }
-        let monthly = credits["monthlyCredits"]?.double ?? 0
-        let purchased = credits["purchasedCredits"]?.double ?? 0
-        let free = credits["freeCredits"]?.double ?? 0
+        guard let json = await fetch("/alpha/billing/credits", key: key) else { return nil }
+        return credits(from: json)
+    }
+
+    static func credits(from json: JSONValue) -> ProviderCredits? {
+        guard let credits = json["credits"]?.object else { return nil }
+        var amounts: [String: Double] = [:]
+        for field in ["monthlyCredits", "purchasedCredits", "freeCredits"] {
+            guard let raw = credits[field], !raw.isNull else { continue }
+            guard let value = ProviderCredits.number(raw) else { return nil }
+            amounts[field] = value
+        }
+        let total = amounts.values.reduce(0, +)
+        guard !amounts.isEmpty, total.isFinite else { return nil }
         return ProviderCredits(
-            total: monthly + purchased + free,
+            total: total,
             currency: "USD",
-            toppedUp: purchased,
-            granted: free,
-            monthly: monthly,
+            toppedUp: amounts["purchasedCredits"],
+            granted: amounts["freeCredits"],
+            monthly: amounts["monthlyCredits"],
             isUsable: credits["belowThreshold"]?.bool != true
         )
     }
@@ -166,7 +198,8 @@ enum CommandCodeAPI {
     }
 
     private static func fetch(_ path: String, key: String) async -> JSONValue? {
-        var request = URLRequest(url: baseURL.appendingPathComponent(path), timeoutInterval: 15)
+        guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        var request = URLRequest(url: baseURL.appendingPathComponent(path), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await URLSession.shared.data(for: request),

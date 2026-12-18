@@ -1,9 +1,20 @@
+/**
+ * [INPUT]: DeepSeek আর Command Code-এর ব্যালান্সের সংখ্যা।
+ * [OUTPUT]: সসীম অঙ্ক, মুদ্রা, ক্রেডিটের ভাগ আর ব্যবহারের অনুমতি।
+ * [POS]: CreditsReader প্রোভাইডারের উত্তর থেকে ব্যালান্স দেখায়।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
-/// A pay-as-you-go API provider's prepaid balance: the number its dashboard shows,
-/// where a subscription provider shows usage windows. DeepSeek is the only one read
-/// here so far — its key is billed per token out of this credit.
+/// DeepSeek আর Command Code-এর প্রিপেইড ব্যালান্স।
 struct ProviderCredits: Sendable, Equatable {
+    /// API-এর সংখ্যাটি অনুপস্থিত বা অবৈধ হলে শূন্য ধরে নেওয়া যায় না।
+    static func number(_ field: JSONValue?) -> Double? {
+        let value = field?.double ?? field?.string.flatMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard let value, value.isFinite else { return nil }
+        return value
+    }
+
     /// What is left to spend.
     var total: Double
     /// The account's currency as the provider reports it ("USD", "CNY"); empty when it reports none.

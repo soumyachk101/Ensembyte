@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Supplies exact entry versions and synthetic timeline rows.
- * [OUTPUT]: Checks grouping and outline reuse, minimap fallback markers, exact invalidation, idle eviction observation, and in-memory cost of a synthetic long transcript.
+ * [OUTPUT]: Checks grouping and outline reuse, minimap fallback markers, exact invalidation, idle eviction observation, and nonnegative memory growth of a synthetic long transcript.
  * [POS]: Protects the timeline cache and its scroll tracking consumer against stale transcript structure.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -328,6 +328,13 @@ final class TimelineBlockCacheTests: XCTestCase {
         XCTAssertEqual(updated, cold)
     }
 
+    func testResidentGrowthDoesNotWrapWhenTheOSReclaimsMemory() {
+        XCTAssertEqual(Self.residentGrowth(from: 98_304, to: 49_152), 0)
+        XCTAssertEqual(Self.residentGrowth(from: 1, to: 1), 0)
+        XCTAssertEqual(Self.residentGrowth(from: 1, to: 49_153), 49_152)
+        XCTAssertEqual(Self.residentGrowth(from: 0, to: .max), UInt64.max)
+    }
+
     /// The displayed 10,000-message RSS is hundreds of mebibytes. The decoded rows, grouped
     /// blocks, and minimap values are not that cost: this holds them without a SwiftUI host.
     func testSyntheticTranscriptModelStaysUnderTheRowBudget() {
@@ -337,7 +344,7 @@ final class TimelineBlockCacheTests: XCTestCase {
             entries, meta: TimelineMeta.build(entries), showReasoning: false, isRunning: false, hydraMergeID: nil
         )
         let ticks = TimelineMinimap.entries(for: blocks)
-        let growth = Self.residentBytes() &- before
+        let growth = Self.residentGrowth(from: before, to: Self.residentBytes())
         print("synthetic-transcript-model-growth-bytes=\(growth)")
         let hostBefore = Self.residentBytes()
         let window = NSWindow(
@@ -353,7 +360,7 @@ final class TimelineBlockCacheTests: XCTestCase {
         window.contentView = host
         window.layoutIfNeeded()
         host.layoutSubtreeIfNeeded()
-        let hostGrowth = Self.residentBytes() &- hostBefore
+        let hostGrowth = Self.residentGrowth(from: hostBefore, to: Self.residentBytes())
         window.orderOut(nil)
         print("synthetic-minimap-host-growth-bytes=\(hostGrowth) ticks=\(ticks.count)")
         XCTAssertEqual(entries.count, 10_000)
@@ -408,7 +415,7 @@ final class TimelineBlockCacheTests: XCTestCase {
         window.contentView = host
         window.layoutIfNeeded()
         host.layoutSubtreeIfNeeded()
-        let hostGrowth = Self.residentBytes() &- hostBefore
+        let hostGrowth = Self.residentGrowth(from: hostBefore, to: Self.residentBytes())
         window.orderOut(nil)
         print("minimap-rail-host-growth-bytes=\(hostGrowth) ticks=\(ticks.count)")
         XCTAssertEqual(ticks.count, 5_000)
@@ -417,6 +424,10 @@ final class TimelineBlockCacheTests: XCTestCase {
             "Minimap rail host grew by \(hostGrowth) bytes for \(ticks.count) ticks."
         )
         withExtendedLifetime((entries, blocks, ticks, host)) {}
+    }
+
+    private static func residentGrowth(from before: UInt64, to after: UInt64) -> UInt64 {
+        after > before ? after - before : 0
     }
 
     private static func residentBytes() -> UInt64 {

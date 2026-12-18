@@ -1,6 +1,6 @@
 # Ensembyte installer (DMG) window styling
 
-The Finder window users see when they open a Ensembyte DMG is styled by three
+The Finder window users see when they open an Ensembyte DMG is styled by three
 pre-baked assets in this directory. `scripts/package_dmg.sh` stages them
 into every release DMG; nothing here runs at release time.
 
@@ -27,6 +27,12 @@ The `.DS_Store` was baked against a throwaway volume, so the alias inside it
 carries that volume's creation date. Finder resolves background aliases by
 volume name + path, so it keeps working for every future DMG.
 
+The glass loop uses one closed path so its shadow has no visible end caps.
+The subtitle gives the drag instruction. Keep the crossing free of arrows.
+The artwork and preview omit filename labels and plates. Finder controls the
+live filenames below the draggable icons. Keep the preview separate from the
+TIFF so the package never contains duplicate icons.
+
 ## Changing the design
 
 1. Edit `generate_installer_background.swift` (all layout constants live at the
@@ -38,6 +44,7 @@ volume name + path, so it keeps working for every future DMG.
    tiffutil -cathidpicheck /tmp/dmg-art/installer-background.png \
        /tmp/dmg-art/installer-background@2x.png \
        -out release/dmg/installer-background.tiff
+   swift release/dmg/test_installer_background.swift release/dmg/installer-background.tiff /tmp/dmg-art/preview-mock.png
    ```
 
 2. Only if geometry changed (window size, icon positions, icon size, or any

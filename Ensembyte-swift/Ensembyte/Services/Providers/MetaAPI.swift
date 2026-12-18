@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: API কী, URLSession আর প্রোভাইডারের JSON উত্তর।
+ * [OUTPUT]: মডেল তালিকা, লগইনের অবস্থা আর সমর্থিত reasoning effort।
+ * [POS]: Meta-এর মডেল আর অনুমতির তথ্য দেয়। ব্যালান্স অনুমান করে না।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// Minimal OpenAI-compatible HTTP client for api.meta.ai.
@@ -21,22 +27,14 @@ enum MetaAPI {
     static let contextWindow = 1_048_576
     static let maxOutputTokens = 131_072
 
-    /// True when the key lists models successfully.
-    static func validate(apiKey: String) async -> Bool {
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return false }
-        var request = URLRequest(url: modelsURL, timeoutInterval: 15)
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (_, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse else { return false }
-        return http.statusCode == 200
+    static func validate(apiKey: String, session: URLSession = .shared) async -> ProviderStatus.Auth {
+        await OpenAICompatibleSession.validateKey(apiKey, modelsURL: modelsURL, session: session)
     }
 
     static func listModels(apiKey: String) async throws -> [ModelOption] {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return [] }
-        var request = URLRequest(url: modelsURL, timeoutInterval: 15)
+        var request = URLRequest(url: modelsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await URLSession.shared.data(for: request)

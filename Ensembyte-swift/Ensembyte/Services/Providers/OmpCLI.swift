@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: omp-এর মডেল তালিকা, নির্বাচিত মডেল আর সেশনের সেটিংস।
+ * [OUTPUT]: প্রোভাইডারের লগইন অবস্থা, মডেল আর সেশনের ফাইল।
+ * [POS]: একই মডেল পরিচয় দিয়ে লগইন আর চ্যাটে ব্যবহারযোগ্য তালিকা নির্ধারণ করে।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// The small surface Ensembyte needs of omp (oh-my-pi, `omp`, https://omp.sh): whether
@@ -19,12 +25,18 @@ enum OmpCLI {
         return base.appendingPathComponent("\(AppInfo.name)/omp", isDirectory: true)
     }
 
-    /// Distinct provider names with at least one usable model, else signed out; unknown
-    /// when omp could not be asked.
+    /// কেবল খালি মডেল তালিকাই লগআউট বোঝায়। ত্রুটিপূর্ণ উত্তর হলে অবস্থা অজানা।
     static func authStatus(executable: URL, environment: [String: String]) async -> ProviderStatus.Auth {
         guard let models = try? await catalog(executable: executable, environment: environment) else { return .unknown }
-        let providers = Set(models.compactMap { $0["provider"]?.string }).sorted()
-        return providers.isEmpty ? .signedOut : .signedIn(providers.joined(separator: ", "))
+        guard !models.isEmpty else { return .signedOut }
+        let providers = Set(models.compactMap { modelIdentity($0)?.provider }).sorted()
+        return providers.isEmpty ? .unknown : .signedIn(providers.joined(separator: ", "))
+    }
+
+    private static func modelIdentity(_ item: JSONValue) -> (provider: String, id: String)? {
+        guard let provider = item["provider"]?.string?.trimmed, !provider.isEmpty,
+              let id = item["id"]?.string?.trimmed, !id.isEmpty else { return nil }
+        return (provider, id)
     }
 
     /// The chat models omp can use, with the model omp itself is set to marked as the default.
@@ -34,7 +46,7 @@ enum OmpCLI {
         let currentSelector = await current
         var options: [ModelOption] = []
         for item in items {
-            guard let provider = item["provider"]?.string, let id = item["id"]?.string else { continue }
+            guard let (provider, id) = modelIdentity(item) else { continue }
             let fullID = "\(provider)/\(id)"
             // The model's own effort levels; a model that does not reason has none.
             let efforts = (item["thinking"]?.array ?? []).compactMap(\.string)

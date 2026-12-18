@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: চ্যাটের অ্যাকাউন্ট, মডেল আর প্রসঙ্গের আকার।
+ * [OUTPUT]: চ্যাটের মালিকের কোটা আর অন্য প্রোভাইডারের ডিফল্ট ব্যবহার দেখায়।
+ * [POS]: পপওভার আর ভাসমান প্যানেল একই তথ্য নেয়।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 
 /// The context window and, where the provider reports them, the plan's usage limits or,
@@ -15,12 +21,14 @@ struct UsagePanel: View {
     /// Inside a floating panel the content takes the panel's width instead of the
     /// popover's 360 points.
     let fillsWidth: Bool
+    let accountID: UUID?
 
-    init(usage: ContextUsage?, provider: ProviderKind, headsProvider: ProviderKind? = nil, fillsWidth: Bool = false) {
+    init(usage: ContextUsage?, provider: ProviderKind, headsProvider: ProviderKind? = nil, accountID: UUID? = nil, fillsWidth: Bool = false) {
         self.usage = usage
         self.provider = provider
         self.headsProvider = headsProvider
         self.fillsWidth = fillsWidth
+        self.accountID = accountID
     }
 
     var body: some View {
@@ -54,7 +62,7 @@ struct UsagePanel: View {
                     if showsContext {
                         Divider().padding(.vertical, 14)
                     }
-                    PlanLimitsView(provider: provider)
+                    PlanLimitsView(provider: provider, boundAccountID: accountID)
                     UsageAccountSwitcher(provider: provider)
                 }
 
@@ -70,10 +78,8 @@ struct UsagePanel: View {
         .frame(width: fillsWidth ? nil : 360)
         .frame(maxWidth: fillsWidth ? .infinity : nil, alignment: .leading)
         .onAppear {
-            registry.refreshPlanLimits(provider)
             registry.refreshCredits(provider)
             if let heads {
-                registry.refreshPlanLimits(heads)
                 registry.refreshCredits(heads)
             }
         }
@@ -97,7 +103,7 @@ struct UsagePanel: View {
             }
             .padding(.bottom, 8)
             if showsLimits {
-                PlanLimitsView(provider: p)
+                PlanLimitsView(provider: p, boundAccountID: p == provider ? accountID : nil)
                 UsageAccountSwitcher(provider: p)
             }
             if showsLimits && showsCredits {

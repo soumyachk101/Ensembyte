@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses AppModel settings, provider and MCP registries, and Reduce Motion preferences.
  * [OUTPUT]: Renders the Settings sidebar, preference cards, and SettingsAccessibility helpers.
- * [POS]: Hosts in-window Settings pages and navigation state inside the main window.
+ * [POS]: সেটিংসে API key বদলালে সঙ্গে সঙ্গে পুরোনো অ্যাকাউন্টের ফল সরায়।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -1029,6 +1029,7 @@ private struct ProviderSettingsSection: View {
             // Only an edit counts: loading the stored key into the field must not save or check it.
             guard provider.acceptsAPIKey, value != model.settings.apiKeyInput(for: provider) else { return }
             model.settings.setAPIKeyInput(value, for: provider)
+            model.providers.credentialsChanged(provider)
             keyCheck?.cancel()
             keyCheck = Task {
                 try? await Task.sleep(for: .milliseconds(600))

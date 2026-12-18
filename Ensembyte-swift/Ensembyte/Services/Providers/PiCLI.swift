@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Pi-এর কনফিগ ডিরেক্টরি, পরিবেশের কী আর CLI-এর RPC উত্তর।
+ * [OUTPUT]: লগইন অবস্থা, মডেল তালিকা আর টুলের অনুমতি যাচাইয়ের এক্সটেনশন।
+ * [POS]: রেজিস্ট্রি আর Pi সেশনের জন্য লগইন ও মডেল পড়ে। অপাঠ্য ফাইলকে অনিশ্চিত ধরে।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// The small surface Ensembyte needs of the Pi coding harness (`pi`, the npm
@@ -26,21 +32,30 @@ enum PiCLI {
         return URL(fileURLWithPath: home).appendingPathComponent(".pi/agent", isDirectory: true)
     }
 
-    /// `auth.json` as an object with at least one key (the keys are provider names
-    /// such as anthropic, openai), else any provider API key in the environment.
+    /// ফাইল পড়া ব্যর্থ হলেও পরিবেশে প্রোভাইডারের কী থাকলে Pi সেটি ব্যবহার করতে পারে।
     static func authStatus(executable: URL, environment: [String: String]) async -> ProviderStatus.Auth {
         let file = configDirectory(environment: environment).appendingPathComponent("auth.json")
-        if let data = try? Data(contentsOf: file),
-           let json = JSONValue.parse(data),
-           let object = json.object, !object.isEmpty {
-            return .signedIn(object.keys.sorted().joined(separator: ", "))
+        let existed = FileManager.default.fileExists(atPath: file.path)
+        var fallback = ProviderStatus.Auth.unknown
+        do {
+            let data = try Data(contentsOf: file)
+            if let entries = JSONValue.parse(data)?.object {
+                if entries.isEmpty { fallback = .signedOut }
+                let providers = entries.compactMap { name, entry -> String? in
+                    guard !name.trimmed.isEmpty, entry.object?.isEmpty == false else { return nil }
+                    return name
+                }
+                if !providers.isEmpty { return .signedIn(providers.sorted().joined(separator: ", ")) }
+            }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile && !existed {
+            fallback = .signedOut
+        } catch {
+            fallback = .unknown
         }
         for key in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY", "DEEPSEEK_API_KEY", "XAI_API_KEY"] {
-            if let value = environment[key], !value.isEmpty {
-                return .signedIn(nil)
-            }
+            if environment[key]?.trimmed.isEmpty == false { return .signedIn(nil) }
         }
-        return .signedOut
+        return fallback
     }
 
     /// Asks a throwaway `pi --mode rpc` process for its state and model catalog.

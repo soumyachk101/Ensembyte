@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Pi-এর OAuth সেশন আর Claude ও Codex-এর ব্যবহার।
+ * [OUTPUT]: প্রোভাইডারভিত্তিক আইডি, ব্যবহারের হার আর রিসেটের সময়।
+ * [POS]: Pi-এর সব সক্রিয় সেশনের কোটা একত্র করে। Claude-এর হিসাব PlanLimitsReader পড়ে।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import Foundation
 
 /// The subscription windows Pi itself reports for the providers it is signed into.
@@ -28,7 +34,7 @@ enum PiPlanLimits {
             if key == "anthropic" {
                 limits = await readAnthropic(token: token)
             } else if key == "openai-codex" || key == "openai" {
-                limits = await readCodex(token: token)
+                limits = await readCodex(token: token, provider: key)
             } else {
                 continue
             }
@@ -57,7 +63,7 @@ enum PiPlanLimits {
     }
 
     /// The usage payload behind ChatGPT's quota display, with its primary and secondary windows.
-    private static func readCodex(token: String) async -> PlanLimits? {
+    private static func readCodex(token: String, provider: String) async -> PlanLimits? {
         var request = URLRequest(url: codexUsageURL, timeoutInterval: 15)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -68,26 +74,34 @@ enum PiPlanLimits {
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200,
               let json = JSONValue.parse(data) else { return nil }
+        return codexLimits(json, provider: provider)
+    }
+
+    static func codexLimits(_ json: JSONValue, provider: String, now: Date = .now) -> PlanLimits? {
         let rateLimit = json["rate_limit"] ?? json
         let windows = [
-            codexWindow(id: "codex-primary", raw: rateLimit["primary_window"]),
-            codexWindow(id: "codex-secondary", raw: rateLimit["secondary_window"]),
+            codexWindow(id: "\(provider)-primary", raw: rateLimit["primary_window"], now: now),
+            codexWindow(id: "\(provider)-secondary", raw: rateLimit["secondary_window"], now: now),
         ].compactMap { $0 }
         guard !windows.isEmpty else { return nil }
         let name = json["plan_type"]?.string.flatMap(PlanLimitsReader.codexPlanName).map { "Codex \($0)" } ?? "Codex"
         return PlanLimits(planName: name, windows: windows)
     }
 
-    private static func codexWindow(id: String, raw: JSONValue?) -> PlanLimits.Window? {
-        guard let raw,
-              let percent = raw["used_percent"]?.double,
-              let windowSeconds = raw["limit_window_seconds"]?.int else { return nil }
+    private static func codexWindow(id: String, raw: JSONValue?, now: Date) -> PlanLimits.Window? {
+        guard let raw, let percent = raw["used_percent"]?.double,
+              (0...Double(Int32.max)).contains(percent),
+              let windowSeconds = raw["limit_window_seconds"]?.int,
+              (60...Int(Int32.max)).contains(windowSeconds) else { return nil }
         let resetsAt: Date? = {
-            if let resetAt = raw["reset_at"]?.double {
-                return Date(timeIntervalSince1970: resetAt)
+            if let resetAt = raw["reset_at"]?.double, resetAt > 0 {
+                let seconds = resetAt > 10_000_000_000 ? resetAt / 1_000 : resetAt
+                if seconds <= Date.distantFuture.timeIntervalSince1970 {
+                    return Date(timeIntervalSince1970: seconds)
+                }
             }
-            if let after = raw["reset_after_seconds"]?.int {
-                return Date.now.addingTimeInterval(TimeInterval(after))
+            if let after = raw["reset_after_seconds"]?.double, (0...Double(Int32.max)).contains(after) {
+                return now.addingTimeInterval(after)
             }
             return nil
         }()

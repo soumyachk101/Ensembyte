@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: ProviderRegistry-এর অ্যাকাউন্ট আর লগইনের অবস্থা।
+ * [OUTPUT]: প্রতি অ্যাকাউন্টে সাইন-ইন, নির্বাচন, ক্রেডিট আর চেকের ফল।
+ * [POS]: চ্যাট আর সেটিংস থেকে একই হোমে সাইন-ইন শুরু করে।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import SwiftUI
 
 /// A provider's logins inside its expanded row on the Providers page: one row per account
@@ -44,8 +50,7 @@ struct ProviderAccountsSection: View {
             Button {
                 Task {
                     guard let account = await registry.addAccount(provider) else { return }
-                    Workspace.openTerminal(running: ProviderRegistry.loginCommand(for: account))
-                    registry.watchSignIn(account)
+                    model.openLogin(for: account)
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -88,7 +93,7 @@ private struct ProviderAccountRow: View {
         return false
     }
 
-    private var canSwitch: Bool { !isActive && isSignedIn }
+    private var canSwitch: Bool { !isActive && isSignedIn && !state.needsSignIn && !state.isWaitingForSignIn }
 
     var body: some View {
         HStack(spacing: 14) {
@@ -179,8 +184,12 @@ private struct ProviderAccountRow: View {
         }
         if state.isWaitingForSignIn {
             parts.append(Text(verbatim: "Waiting for sign-in…").foregroundStyle(Chrome.secondaryText))
-        } else if state.auth == .signedOut {
-            parts.append(Text(verbatim: "Signed out — sign in again").foregroundStyle(Chrome.warning))
+        } else if state.needsSignIn {
+            parts.append(Text(verbatim: "Sign in again").foregroundStyle(Chrome.warning))
+        } else if state.checkFailed {
+            parts.append(Text(verbatim: "Check failed").foregroundStyle(Chrome.warning))
+        } else if state.isLimitReached {
+            parts.append(Text(verbatim: state.limits?.workspaceCreditsDepleted == true ? "Out of credits" : "Limit reached").foregroundStyle(Chrome.warning))
         } else if isActive {
             parts.append(Text(verbatim: "In use").foregroundStyle(Chrome.accent))
         } else if state.isChecking, state.auth == .unknown {
@@ -197,7 +206,7 @@ private struct ProviderAccountRow: View {
     /// The session and week windows, label, bar and percentage in fixed columns so the
     /// bars line up down the list. A row without numbers keeps the column's width.
     private var usage: some View {
-        let windows = Self.meterWindows(state.limits)
+        let windows = Self.meterWindows(state.checkFailed ? nil : state.limits)
         return VStack(alignment: .leading, spacing: 4) {
             ForEach(windows, id: \.window.id) { item in
                 HStack(spacing: 8) {
@@ -266,8 +275,7 @@ private struct ProviderAccountRow: View {
                 }
             }
             PopoverItem("Sign in again", symbol: "person.crop.circle.badge.checkmark") {
-                Workspace.openTerminal(running: ProviderRegistry.loginCommand(for: account))
-                model.providers.watchSignIn(account)
+                model.openLogin(for: account)
             }
             PopoverItem("Rename…", symbol: "pencil") {
                 showMenu = false
@@ -282,5 +290,13 @@ private struct ProviderAccountRow: View {
                 }
             }
         }
+    }
+}
+
+extension AppModel {
+    func openLogin(for account: ProviderAccount) {
+        guard providers.isLiveAccount(account) else { return }
+        Workspace.openTerminal(running: ProviderRegistry.loginCommand(for: account))
+        providers.watchSignIn(account)
     }
 }

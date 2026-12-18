@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses account-specific CLI environments, native account metadata, and usage readers.
- * [OUTPUT]: Provides continuation principal probes, account observations with probe-failure and limit-reached tracking, normalized email deduplication, healthy alternate lookup, scoped manual selection sequences, bounded history, and account selection.
- * [POS]: Publishes auth and usage independently for the account that started each read.
+ * [INPUT]: CLI-এর নিজস্ব হোম, লগইনের পরিচয় আর প্রোভাইডারের ব্যবহার।
+ * [OUTPUT]: প্রতি অ্যাকাউন্টে একই সময়ের চেক একত্র করে। অসম্পূর্ণ উত্তরে আগের workspace-এর নিষেধের কারণ রাখে। নিশ্চিত লগআউট আর ব্যর্থ চেক আলাদা রাখে।
+ * [POS]: চ্যাটের অ্যাকাউন্টের পর্যবেক্ষণ আর নতুন চ্যাটের ডিফল্ট নির্বাচন আলাদা রাখে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -81,6 +81,10 @@ struct ProviderAccountState: Equatable, Sendable {
     var isWaitingForSignIn = false
     /// Set when the latest usage probe returned nil so failover avoids stale low readings.
     var lastUsageReadFailed = false
+    var lastAuthReadFailed = false
+    fileprivate var codexLimitProblem: String?
+    var checkFailed: Bool { lastUsageReadFailed || lastAuthReadFailed || isWaitingForSignIn }
+    var needsSignIn: Bool { auth == .signedOut || limits?.requiresSignIn == true }
 
     init(auth: ProviderStatus.Auth = .unknown) {
         self.auth = auth
@@ -88,6 +92,12 @@ struct ProviderAccountState: Equatable, Sendable {
 }
 
 extension ProviderAccountState {
+    @MainActor
+    func canFinishSignIn(for provider: ProviderKind) -> Bool {
+        guard case .signedIn = auth, !lastAuthReadFailed, !needsSignIn else { return false }
+        return !PlanLimitsReader.exposesLimits(provider) || (limits != nil && !lastUsageReadFailed)
+    }
+
     var isLimitReached: Bool {
         limits?.limitReached == true
     }
@@ -175,7 +185,7 @@ extension ProviderRegistry {
             .compactMap { account -> (ProviderAccount, Double)? in
                 let state = accountState(account.id)
                 guard case .signedIn = state.auth,
-                      !state.lastUsageReadFailed,
+                      !state.checkFailed,
                       !state.isLimitReached,
                       !coolingDown(account.id) else { return nil }
                 if exposesLimits {
@@ -193,6 +203,12 @@ extension ProviderRegistry {
                 return (account, 0)
             }
             .min { $0.1 < $1.1 }?.0
+    }
+
+    func usageAccount(for provider: ProviderKind, boundAccountID: UUID?) -> ProviderAccount? {
+        let account = if let boundAccountID { accounts.account(boundAccountID) } else { accounts.activeAccount(for: provider) }
+        guard let account, account.provider == provider, isLiveAccount(account) else { return nil }
+        return account
     }
 
     func accountState(_ id: UUID) -> ProviderAccountState {
@@ -231,25 +247,36 @@ extension ProviderRegistry {
         let account = read.account
         let observedAt = accountObservationNow()
         var state = accountState(account.id)
-        state.auth = auth
-        state.authObservedAt = observedAt
-        if auth == .signedOut {
-            accountReads[account.id]?[.usage] = nil
-            state.limits = nil
-            state.usageObservedAt = nil
-            state.lastUsageReadFailed = false
+        state.lastAuthReadFailed = auth == .unknown
+        guard auth != .unknown else {
+            accountStates[account.id] = state
+            return true
         }
-        state.appendSnapshot(at: observedAt)
-        accountStates[account.id] = state
-        if case .signedIn(let email) = auth {
+        var email: String?
+        var plan: String?
+        if case .signedIn(let observedEmail) = auth {
+            email = observedEmail
             if account.provider == .codex,
                let home = account.home ?? environment.flatMap({ account.provider.defaultAccountHome(in: $0) }) {
                 let identity = ProviderAccountStore.codexIdentity(home: home)
-                accounts.noteIdentity(account.id, email: email ?? identity.email, plan: identity.plan)
-            } else {
-                accounts.noteIdentity(account.id, email: email, plan: nil)
+                email = email ?? identity.email
+                plan = identity.plan
             }
         }
+        let previous = AutoSwitchPolicy.normalizedEmail(accounts.account(account.id)?.email)
+        let current = AutoSwitchPolicy.normalizedEmail(email)
+        if auth == .signedOut || (previous != nil && current != nil && previous != current) {
+            accountReads[account.id]?[.usage] = nil
+            var cleared = ProviderAccountState()
+            cleared.isChecking = state.isChecking
+            cleared.isWaitingForSignIn = state.isWaitingForSignIn
+            state = cleared
+        }
+        state.auth = auth
+        state.authObservedAt = observedAt
+        state.appendSnapshot(at: observedAt)
+        accountStates[account.id] = state
+        if case .signedIn = auth { accounts.noteIdentity(account.id, email: email, plan: plan) }
         return true
     }
 
@@ -258,27 +285,50 @@ extension ProviderRegistry {
         discardAccountRead(read)
         let id = read.account.id
         var state = accountState(id)
-        guard let limits else {
+        guard var limits else {
             state.lastUsageReadFailed = true
             accountStates[id] = state
             return
         }
         let observedAt = accountObservationNow()
+        // নতুন চেক ব্যর্থ হলে পুরোনো কোটা দিয়ে সেই ত্রুটি ঢেকে দেওয়া যাবে না।
+        state.lastUsageReadFailed = limits.requiresSignIn || (!limits.limitReached && limits.windows.isEmpty)
+        if read.account.provider == .codex {
+            if limits.ordinaryUsageAllowed == nil, let prior = state.limits, prior.limitReached,
+               limits.workspace == nil || prior.workspace == nil || limits.workspace == prior.workspace {
+                limits.limitReached = true
+                if limits.resetOwner == nil { limits.workspace = limits.workspace ?? prior.workspace }
+                limits.workspaceCreditsDepleted = limits.workspaceCreditsDepleted || prior.workspaceCreditsDepleted
+                if !state.lastUsageReadFailed, prior.workspaceCreditsDepleted || limits.problem == nil {
+                    limits.problem = state.codexLimitProblem ?? limits.problem
+                }
+            }
+            if !state.lastUsageReadFailed || !limits.limitReached {
+                state.codexLimitProblem = limits.limitReached ? limits.problem : nil
+            }
+        }
         state.limits = limits
-        state.lastUsageReadFailed = false
         state.usageObservedAt = limits.windows.contains { $0.percent.isFinite } ? observedAt : nil
         state.appendSnapshot(at: observedAt)
         accountStates[id] = state
         accounts.noteIdentity(id, email: nil, plan: limits.planName)
     }
 
-    private func readAccountAuth(
+    func readAccountAuth(
         _ account: ProviderAccount, executable: URL, environment: [String: String]
     ) async -> ProviderStatus.Auth? {
+        if let task = authRefreshes[account.id] { return await task.value }
         guard let read = beginAccountRead(account, kind: .auth) else { return nil }
-        defer { discardAccountRead(read) }
-        let auth = await Self.auth(account.provider, executable, environment)
-        return recordAccountAuth(auth, from: read, environment: environment) ? auth : nil
+        let task = Task<ProviderStatus.Auth?, Never> {
+            defer {
+                authRefreshes[account.id] = nil
+                discardAccountRead(read)
+            }
+            let auth = await Self.auth(account.provider, executable, environment)
+            return recordAccountAuth(auth, from: read, environment: environment) ? auth : nil
+        }
+        authRefreshes[account.id] = task
+        return await task.value
     }
 
     /// Capture the login using the executable, environment, and directory of the session launch.
@@ -341,19 +391,6 @@ extension ProviderRegistry {
     func refreshAccounts(_ provider: ProviderKind, force: Bool = true) async {
         guard provider.supportsAccounts else { return }
         if !force, let fetched = accountsFetchedAt[provider], accountObservationNow().timeIntervalSince(fetched) < 60 { return }
-        // The timestamp is stamped before the sweep, which is what makes the "fresh within
-        // a minute" guard on the next ask work; while the sweep is out, a second call for
-        // the same provider awaits it here rather than stamping again and starting an
-        // unbounded parallel sweep.
-        if loadingAccounts.contains(provider) {
-            while loadingAccounts.contains(provider), !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(500))
-            }
-            return
-        }
-        loadingAccounts.insert(provider)
-        defer { loadingAccounts.remove(provider) }
-        accountsFetchedAt[provider] = accountObservationNow()
         await LoginEnvironment.load()
         let list = accounts.accounts(for: provider)
         await withTaskGroup(of: Void.self) { group in
@@ -361,22 +398,42 @@ extension ProviderRegistry {
                 group.addTask { await self.refreshAccount(account) }
             }
         }
+        if !Task.isCancelled { accountsFetchedAt[provider] = accountObservationNow() }
+    }
+
+    func refreshUsageIfNeeded(_ account: ProviderAccount, force: Bool = false) {
+        let state = accountState(account.id)
+        if !force, !state.checkFailed, let fetched = state.usageObservedAt,
+           (0..<60).contains(accountObservationNow().timeIntervalSince(fetched)) { return }
+        Task { await refreshAccount(account) }
     }
 
     func refreshAccount(_ account: ProviderAccount) async {
-        guard isLiveAccount(account), !accountState(account.id).isChecking,
-              let executable = executable(for: account.provider) else { return }
+        guard isLiveAccount(account) else { return }
+        if let task = accountRefreshes[account.id] { return await task.value }
         accountStates[account.id, default: ProviderAccountState()].isChecking = true
-        defer { accountStates[account.id]?.isChecking = false }
-
-        ProviderAccountStore.prepareHome(of: account, environment: LoginEnvironment.current)
-        let environment = environment(for: account.provider, account: account)
-        guard await readAccountAuth(account, executable: executable, environment: environment) != nil,
-              PlanLimitsReader.exposesLimits(account.provider),
-              let read = beginAccountRead(account, kind: .usage) else { return }
-        defer { discardAccountRead(read) }
-        let limits = await PlanLimitsReader.read(account.provider, executable: executable, environment: environment)
-        recordAccountUsage(limits, from: read)
+        let task = Task {
+            defer {
+                accountStates[account.id]?.isChecking = false
+                accountRefreshes[account.id] = nil
+            }
+            await LoginEnvironment.load()
+            guard !Task.isCancelled else { return }
+            guard isLiveAccount(account), let executable = executable(for: account.provider) else {
+                accountStates[account.id]?.lastAuthReadFailed = true
+                return
+            }
+            ProviderAccountStore.prepareHome(of: account, environment: LoginEnvironment.current)
+            let environment = environment(for: account.provider, account: account)
+            guard case .signedIn? = await readAccountAuth(account, executable: executable, environment: environment),
+                  !Task.isCancelled, PlanLimitsReader.exposesLimits(account.provider),
+                  let read = beginAccountRead(account, kind: .usage) else { return }
+            defer { discardAccountRead(read) }
+            let limits = await PlanLimitsReader.read(account.provider, executable: executable, environment: environment)
+            recordAccountUsage(limits, from: read)
+        }
+        accountRefreshes[account.id] = task
+        await task.value
     }
 
     func recordManualSelection(
@@ -429,6 +486,12 @@ extension ProviderRegistry {
     func watchSignIn(_ account: ProviderAccount) {
         guard isLiveAccount(account) else { return }
         accountSignInWatches[account.id]?.cancel()
+        // সাইন-ইন শুরুর আগের চেক শেষ না হওয়া পর্যন্ত একই হোমে নতুন CLI চালাই না।
+        let oldRefresh = accountRefreshes[account.id]
+        let oldAuth = authRefreshes[account.id]
+        accountReads[account.id] = nil
+        oldRefresh?.cancel()
+        oldAuth?.cancel()
         accountStates[account.id, default: ProviderAccountState()].isWaitingForSignIn = true
         accountSignInWatches[account.id] = Task { [weak self] in
             defer {
@@ -438,22 +501,23 @@ extension ProviderRegistry {
                 }
             }
             let deadline = Date.now.addingTimeInterval(300)
+            await oldRefresh?.value
+            _ = await oldAuth?.value
             while !Task.isCancelled, Date.now < deadline {
                 try? await Task.sleep(for: .seconds(3))
                 guard let self, !Task.isCancelled, self.isLiveAccount(account),
-                      let executable = self.executable(for: account.provider) else { return }
-                let environment = self.environment(for: account.provider, account: account)
-                if case .signedIn? = await self.readAccountAuth(account, executable: executable, environment: environment) {
-                    self.accountStates[account.id]?.isWaitingForSignIn = false
-                    await self.refreshAccount(account)
+                      self.executable(for: account.provider) != nil else { return }
+                await self.refreshAccount(account)
+                guard !Task.isCancelled, self.isLiveAccount(account) else { return }
+                guard self.accountState(account.id).canFinishSignIn(for: account.provider) else { continue }
+                self.accountStates[account.id]?.isWaitingForSignIn = false
+                if self.accounts.activeAccount(for: account.provider)?.id == account.id {
+                    if !self.status(account.provider).isInstalled { await self.refresh(account.provider) }
                     if !Task.isCancelled, self.accounts.activeAccount(for: account.provider)?.id == account.id {
-                        await self.refresh(account.provider)
-                        if self.accounts.activeAccount(for: account.provider)?.id == account.id {
-                            self.refreshPlanLimits(account.provider)
-                        }
+                        await self.loadCatalog(account.provider, force: true)
                     }
-                    return
                 }
+                return
             }
         }
     }
@@ -464,11 +528,13 @@ extension ProviderRegistry {
         guard !account.isDefault, isLiveAccount(account) else { return }
         removingAccounts.insert(account.id)
         defer { removingAccounts.remove(account.id) }
+        accountRefreshes[account.id]?.cancel()
+        authRefreshes[account.id]?.cancel()
         accountReads[account.id] = nil
         accountStates[account.id] = nil
         accountSignInWatches[account.id]?.cancel()
         accountSignInWatches[account.id] = nil
-        if let arguments = account.provider.logoutArguments, let executable = executable(for: account.provider) {
+        if ProviderAccountStore.ownsHome(of: account), let arguments = account.provider.logoutArguments, let executable = executable(for: account.provider) {
             _ = try? await Shell.run(executable, arguments, environment: environment(for: account.provider, account: account), timeout: 20)
         }
         let wasActive = accounts.activeAccount(for: account.provider)?.id == account.id
@@ -485,6 +551,7 @@ extension ProviderRegistry {
             return account.provider.loginCommand
         }
         let quoted = "'" + home.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        return "\(variable)=\(quoted) \(account.provider.loginCommand)"
+        let unset = ProviderAccountStore.isolatedAuthEnvironmentKeys(for: account.provider).map { "-u \($0)" }
+        return (["/usr/bin/env"] + unset + ["\(variable)=\(quoted)", account.provider.loginCommand]).joined(separator: " ")
     }
 }

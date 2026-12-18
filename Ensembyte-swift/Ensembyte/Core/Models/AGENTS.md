@@ -23,7 +23,7 @@
 - MergeRequestLink.swift parses forge merge request links and builds forge-default helper merge prompts.
 - PausedTurnResume.swift captures paused turn context and constructs bounded, secret-free auto-resume plans from the exact stopping point.
 - Provider.swift defines provider identities, runtime modes, models, and commands.
-- ProviderAccount.swift defines provider accounts and opaque principal identity.
+- ProviderAccount.swift defines provider slots, private CLI home entries and opaque principal identity.
 - ProviderSettings.swift defines the settings interface shared by provider clients.
 - Requests.swift defines tool approvals and interactive questions.
 - Shortcuts.swift defines key chords and application shortcut configuration (including sidebar group creation).
