@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses XCTest, LimitHandoff, and the Core checkpoint and thread document models.
- * [OUTPUT]: Verifies approval binding, idempotency, payload sanitization, and restart recovery.
+ * [OUTPUT]: Verifies approval binding, idempotency, payload sanitization, and manual Send after restart.
  * [POS]: Exercises the source and destination documents with synthetic handoff data.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -112,6 +112,49 @@ final class ContinuationHandoffRecoveryTests: XCTestCase {
         var cleared = destination
         cleared.handoffDraft = nil
         XCTAssertNil(try roundTrip(cleared).handoffDraft)
+    }
+
+    func testManualSendSurvivesRestartWithoutSavingAnotherCopyOfTheDraft() throws {
+        let approved = try intent()
+        var destination = approved.makeDestinationDocument()
+        let legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(destination)) as? [String: Any])
+        XCTAssertNil(legacy["handoffRequiresManualSend"])
+        XCTAssertNil(try roundTrip(destination).handoffRequiresManualSend)
+
+        destination.handoffRequiresManualSend = true
+        let reopened = try roundTrip(roundTrip(destination))
+        XCTAssertEqual(reopened.handoffDraft, approved)
+        XCTAssertEqual(reopened.handoffRequiresManualSend, true)
+        var stored = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(reopened)) as? [String: Any])
+        XCTAssertEqual(stored.removeValue(forKey: "handoffRequiresManualSend") as? Bool, true)
+        XCTAssertEqual(try JSONSerialization.data(withJSONObject: stored, options: .sortedKeys),
+                       try JSONSerialization.data(withJSONObject: legacy, options: .sortedKeys))
+    }
+
+    func testManualSendOnlyAppliesToAnExistingBoundDraft() throws {
+        var destination = try intent().makeDestinationDocument()
+        destination.handoffRequiresManualSend = true
+        destination.threadID = UUID()
+        let unbound = try roundTrip(destination)
+        XCTAssertNil(unbound.handoffDraft)
+        XCTAssertNil(unbound.handoffRequiresManualSend)
+        destination.handoffDraft = nil
+        XCTAssertNil(try roundTrip(destination).handoffRequiresManualSend)
+    }
+
+    func testMalformedManualSendFlagKeepsDraftForExplicitReview() throws {
+        let approved = try intent()
+        let destination = approved.makeDestinationDocument()
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(destination)) as? [String: Any])
+        for invalid: Any in [NSNull(), "false", 0, ["manual": true]] {
+            let stored = replacing(fields, "handoffRequiresManualSend", invalid)
+            let restored = try JSONDecoder().decode(ThreadDocument.self, from: JSONSerialization.data(withJSONObject: stored))
+            XCTAssertEqual(restored.handoffDraft, approved)
+            XCTAssertEqual(restored.handoffRequiresManualSend, true)
+        }
+        let explicitFalse = replacing(fields, "handoffRequiresManualSend", false)
+        let restored = try JSONDecoder().decode(ThreadDocument.self, from: JSONSerialization.data(withJSONObject: explicitFalse))
+        XCTAssertNil(restored.handoffRequiresManualSend)
     }
 
     func testMalformedIntentsFailClosedAndKeepTheTranscript() throws {

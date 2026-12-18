@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses provider sessions, account-scoped failures on dispatch, completion and exit, EffortScale, lifecycle gates, DiskWriter, and workspace services.
  * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, retains checkpoint controls, scopes account visits to one request and commits only fully merged queued work on automatic failover, dispatches project-scoped manual handoffs with attachments, forwards auto-merge verification requirements into Hydra head report turns, and scopes Mission Control actions to the displayed goal.
- * [POS]: Protects queued work and edited drafts until the handoff turn is durably recorded. Retires confirmed failed claims. Checks credentials before reuse and dispatch. Binds native effort and delegates event admission to lifecycle gates.
+ * [POS]: Protects queued work and persists the first handoff edit as a manual-send requirement. Only composer Send can consume a held draft. Checks credentials before reuse and dispatch. Binds native effort and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -239,6 +239,7 @@ final class ThreadRuntime {
     private(set) var handoffVisitedAccountIDs: [UUID] = []
     private var persistedHandoffDraft: ContinuationHandoffIntent?
     @ObservationIgnored private var stagedHandoffDraft: ComposerDraft?
+    private(set) var handoffRequiresManualSend = false
     private(set) var lastLimitSelectionGeneration: UInt64 = 0
     private(set) var isContinuingStoppedThread = false
     @ObservationIgnored private var dispatchingHandoff: ContinuationHandoffIntent?
@@ -292,6 +293,7 @@ final class ThreadRuntime {
         didSet {
             let isEmpty = draft.isEmpty
             if isEmpty != draftIsEmpty { draftIsEmpty = isEmpty }
+            if let stagedHandoffDraft, draft != stagedHandoffDraft { holdEditedHandoff() }
         }
     }
     /// `draft.isEmpty`, flipped only when it changes: the menu bar's commands read this
@@ -777,7 +779,7 @@ final class ThreadRuntime {
         }
         if let handoff = document.handoffDraft, handoff.destinationThreadID == threadID,
            thread?.providerAccountID == handoff.destinationAccountID, thread?.provider == handoff.destinationProvider {
-            stageHandoffDraft(handoff)
+            stageHandoffDraft(handoff, requiresManualSend: document.handoffRequiresManualSend == true)
             if !handoff.visitedAccountIDs.isEmpty {
                 handoffVisitedAccountIDs = handoff.visitedAccountIDs
             }
@@ -1107,9 +1109,10 @@ final class ThreadRuntime {
             return
         }
         let completedTurn = !hasHandoffDraft && turns.last?.status == .completed ? turns.last?.id : nil
+        let submittedHandoff = persistedHandoffDraft.flatMap { $0.autoStart ? $0 : nil }
         Task {
             await startTurn(text: outgoing, attachments: attachments, explicitGraphFollowUp: true,
-                            newRequestAfter: completedTurn)
+                            manualHandoff: submittedHandoff, newRequestAfter: completedTurn)
         }
     }
 
@@ -1244,6 +1247,7 @@ final class ThreadRuntime {
         if persistedHandoffDraft == intent {
             persistedHandoffDraft = nil
             stagedHandoffDraft = nil
+            handoffRequiresManualSend = false
             if intent.continuesInSourceThread, continuationCheckpoint?.approvedHandoff == intent {
                 continuationCheckpoint = nil
             }
@@ -1685,6 +1689,7 @@ final class ThreadRuntime {
         explicitGraphFollowUp: Bool = false, queuedFollowUp: FollowUpPrompt? = nil,
         providerPromptOverride: String? = nil, isPausedResume: Bool = false,
         handoff: ContinuationHandoffIntent? = nil, mergedFollowUps: [FollowUpPrompt] = [],
+        manualHandoff: ContinuationHandoffIntent? = nil,
         newRequestAfter completedTurnID: UUID? = nil
     ) async {
         // A new turn must not race a provider-side archive. This wait occurs before
@@ -1748,9 +1753,10 @@ final class ThreadRuntime {
             }
         }
         // শেষ অপেক্ষার পর ড্রাফট আর কিউ দুটোই মিলিয়ে নিয়ে একই লেখায় টার্নটি সংরক্ষণ করি।
-        let handoffToClaim = handoff ?? persistedHandoffDraft.flatMap { $0.continuesInSourceThread ? $0 : nil }
+        if handoffRequiresManualSend && manualHandoff == nil { return }
+        let handoffToClaim = handoff ?? manualHandoff ?? persistedHandoffDraft.flatMap { $0.continuesInSourceThread ? $0 : nil }
         if let handoffToClaim {
-            guard canSendHandoffTurn(handoffToClaim, automatic: handoff != nil),
+            guard canSendHandoffTurn(handoffToClaim, automatic: manualHandoff == nil),
                   followUps == mergedFollowUps, followUpEdit == nil else {
                 if handoff != nil {
                     appendNotice(.warning, "Your queued work changed. Review the unsent account handoff before continuing.")
@@ -1778,7 +1784,8 @@ final class ThreadRuntime {
         if let continuationTurnID { turn.id = continuationTurnID }
         let userItem = TimelineItem(turnID: turn.id, content: .user(UserMessage(text: text, attachments: attachments, hydraHeads: hydraHeads, hydraBrief: hydraBrief ? true : nil, isPausedResume: isPausedResume ? true : nil)))
         turn.userItemID = userItem.id
-        if let handoffToClaim, !claimHandoffTurn(turn, userItem: userItem, consuming: handoffToClaim) {
+        if let handoffToClaim, !claimHandoffTurn(turn, userItem: userItem, consuming: handoffToClaim,
+                                                automatic: manualHandoff == nil) {
             if draft.isEmpty { draft = ComposerDraft(text: text, attachments: attachments) }
             app.showToast("The account continuation could not be saved for sending.")
             return
@@ -5960,19 +5967,33 @@ final class ThreadRuntime {
         return true
     }
 
-    private func stageHandoffDraft(_ intent: ContinuationHandoffIntent) {
+    private func stageHandoffDraft(_ intent: ContinuationHandoffIntent, requiresManualSend: Bool = false) {
         guard persistedHandoffDraft != intent else { return }
         persistedHandoffDraft = intent
         stagedHandoffDraft = nil
+        handoffRequiresManualSend = requiresManualSend
+        guard !requiresManualSend else { return }
         // একই চ্যাটে আগে থেকেই থাকা ব্যক্তিগত খসড়াটি হ্যান্ডঅফের অংশ নয়।
         guard draft == ComposerDraft(id: draft.id), !isDictating else { return }
         draft = ComposerDraft(text: intent.draftText)
         stagedHandoffDraft = draft
     }
 
+    // প্রথম সম্পাদনায় শুধু ম্যানুয়াল পাঠানোর সিদ্ধান্তটি রাখি। Undo করলে পুরোনো অনুমতি ফিরবে না।
+    private func holdEditedHandoff() {
+        guard let intent = persistedHandoffDraft, intent.autoStart else { return }
+        stagedHandoffDraft = nil
+        handoffRequiresManualSend = true
+        if !DiskWriter.shared.requireManualHandoffSend(intent) {
+            scheduleSave()
+            app?.showToast("Could not save the manual send setting. Discard the recovered handoff before quitting.")
+        }
+    }
+
     func canSendHandoffTurn(_ intent: ContinuationHandoffIntent, automatic: Bool = true) -> Bool {
         if automatic {
-            guard !isDictating, stagedHandoffDraft.map({ $0 == draft }) ?? intent.continuesInSourceThread else { return false }
+            guard !handoffRequiresManualSend, !isDictating,
+                  stagedHandoffDraft.map({ $0 == draft }) ?? intent.continuesInSourceThread else { return false }
         }
         guard phase == .idle, !isReverting, !isRecoveringProviderTurn, !historyWriteBlocked,
               persistedHandoffDraft == intent, intent.autoStart, intent.destinationThreadID == threadID,
@@ -5988,7 +6009,8 @@ final class ThreadRuntime {
     }
 
     /// Commit the new local turn and consume its draft together, before the provider sees the prompt.
-    private func claimHandoffTurn(_ turn: TurnRecord, userItem: TimelineItem, consuming intent: ContinuationHandoffIntent) -> Bool {
+    private func claimHandoffTurn(_ turn: TurnRecord, userItem: TimelineItem,
+                                  consuming intent: ContinuationHandoffIntent, automatic: Bool) -> Bool {
         saveRevision += 1
         var snapshot = snapshotForSave()
         snapshot.head.turns.append(turn)
@@ -5996,12 +6018,14 @@ final class ThreadRuntime {
         snapshot.head.itemPositions?[userItem.id] = (itemPositions.values.max() ?? 0) + 1
         // ডিস্কে নতুন টার্ন আর তার সঙ্গে পাঠানো কিউ একসাথে বদলাই।
         snapshot.head.followUps = []
-        guard DiskWriter.shared.claimHandoffTurn(snapshot, consuming: intent) else { return false }
+        guard DiskWriter.shared.claimHandoffTurn(snapshot, consuming: intent, automatic: automatic) else { return false }
         followUps.removeAll()
         acknowledgeSave(snapshot)
-        if let stagedHandoffDraft, draft == stagedHandoffDraft { draft = ComposerDraft() }
+        let clearComposer = stagedHandoffDraft == draft
         stagedHandoffDraft = nil
         persistedHandoffDraft = nil
+        handoffRequiresManualSend = false
+        if clearComposer { draft = ComposerDraft() }
         continuationCheckpoint = nil
         return true
     }
@@ -6254,6 +6278,7 @@ final class ThreadRuntime {
         head.continuation = continuation
         head.continuationCheckpoint = continuationCheckpoint
         head.handoffDraft = persistedHandoffDraft
+        head.handoffRequiresManualSend = handoffRequiresManualSend ? true : nil
         head.handoffVisitedAccountIDs = handoffVisitedAccountIDs.isEmpty ? nil : handoffVisitedAccountIDs
         head.followUps = followUps
         head.hydraMerges = hydraMerges

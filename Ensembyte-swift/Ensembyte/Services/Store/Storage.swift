@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses local storage paths, LibraryStore, timeline values, attachment metadata, and Darwin file locks.
  * [OUTPUT]: Exposes library recovery, versioned thread transactions, atomic handoff claims for existing and new chats, committed search snapshots, attachment storage, and record locks.
- * [POS]: Coordinates persistence for App without reading application state.
+ * [POS]: Coordinates persistence for App. Holds an edited handoff for manual send across saves until discard or a committed turn.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -27,6 +27,23 @@ private struct StoredContinuationCheckpoint: Decodable {
     let continuationCheckpoint: ContinuationCheckpoint?
     let turnIndex: [ThreadTurnReference]?
     let handoffDraft: ContinuationHandoffIntent?
+    let handoffRequiresManualSend: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case threadID, saveRevision, continuationCheckpoint, turnIndex, handoffDraft, handoffRequiresManualSend
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        threadID = try c.decode(UUID.self, forKey: .threadID)
+        saveRevision = try c.decodeIfPresent(ThreadSaveRevision.self, forKey: .saveRevision)
+        continuationCheckpoint = try c.decodeIfPresent(ContinuationCheckpoint.self, forKey: .continuationCheckpoint)
+        turnIndex = try c.decodeIfPresent([ThreadTurnReference].self, forKey: .turnIndex)
+        handoffDraft = try c.decodeIfPresent(ContinuationHandoffIntent.self, forKey: .handoffDraft)
+        // ThreadDocument-এর মতোই ভুল মান পেলে কেবল ম্যানুয়াল Send মঞ্জুর করি।
+        handoffRequiresManualSend = handoffDraft != nil && c.contains(.handoffRequiresManualSend)
+            && c.value(.handoffRequiresManualSend, default: true) ? true : nil
+    }
 }
 
 struct StoredTurn: Codable, Sendable {
@@ -726,6 +743,12 @@ final class DiskWriter: Sendable {
             guard prior?.writerID == next?.writerID,
                   (prior?.sequence ?? 0) <= (next?.sequence ?? 0) else { return nil }
             var newest = snapshot
+            let priorHead = previous.snapshot.head
+            if priorHead.handoffRequiresManualSend == true, let draft = priorHead.handoffDraft,
+               newest.head.handoffDraft == nil || newest.head.handoffDraft == draft {
+                newest.head.handoffDraft = draft
+                newest.head.handoffRequiresManualSend = true
+            }
             let oldReferences = Dictionary((previous.snapshot.head.turnIndex ?? []).map { ($0.id, $0.revision) },
                                            uniquingKeysWith: { _, new in new })
             let unchanged = Set((snapshot.head.turnIndex ?? []).filter { oldReferences[$0.id] == $0.revision }.map(\.id))
@@ -754,9 +777,32 @@ final class DiskWriter: Sendable {
         return queue.sync { writeThread(snapshot) }
     }
 
-    func claimHandoffTurn(_ snapshot: ThreadSave, consuming intent: ContinuationHandoffIntent) -> Bool {
+    func claimHandoffTurn(_ snapshot: ThreadSave, consuming intent: ContinuationHandoffIntent,
+                          automatic: Bool = true) -> Bool {
         forgetPrefetchedThread(snapshot.head.threadID)
-        return queue.sync { writeThread(snapshot, checkpoint: .consumeHandoff(intent)) }
+        return queue.sync { writeThread(snapshot, checkpoint: .consumeHandoff(intent, automatic: automatic)) }
+    }
+
+    func requireManualHandoffSend(_ intent: ContinuationHandoffIntent) -> Bool {
+        let id = intent.destinationThreadID
+        forgetPrefetchedThread(id)
+        return queue.sync {
+            (try? withThreadLock(id) {
+                let url = threadURL(id)
+                guard let data = try LibraryStore.readRegularFile(url) else { return false }
+                return try persistManualSend(intent, in: data, to: url)
+            }) ?? false
+        }
+    }
+
+    // একই রিভিশনের সেভ আবার এলে শুধু এই সিদ্ধান্ত বদলাই। বাকি তথ্য ডিস্কে যেমন আছে তেমন থাকে।
+    private func persistManualSend(_ intent: ContinuationHandoffIntent, in data: Data, to url: URL) throws -> Bool {
+        var head = try JSONDecoder.storage.decode(ThreadDocument.self, from: data)
+        guard head.threadID == intent.destinationThreadID, head.handoffDraft == intent else { return false }
+        if head.handoffRequiresManualSend == true { return true }
+        head.handoffRequiresManualSend = true
+        try JSONEncoder.storage.encode(head).write(to: url, options: .atomic)
+        return true
     }
 
     func writeThreadDurably(_ snapshot: ThreadSave) async -> Bool {
@@ -841,6 +887,7 @@ final class DiskWriter: Sendable {
                     head.handoffVisitedAccountIDs = intent.visitedAccountIDs
                 }
                 head.handoffDraft = nil
+                head.handoffRequiresManualSend = nil
                 try JSONEncoder.storage.encode(head).write(to: url, options: .atomic)
                 return true
             }) ?? false
@@ -862,7 +909,7 @@ final class DiskWriter: Sendable {
     private enum CheckpointWrite {
         case preserve
         case replace(ContinuationCheckpoint?)
-        case consumeHandoff(ContinuationHandoffIntent)
+        case consumeHandoff(ContinuationHandoffIntent, automatic: Bool)
     }
 
     private func writeThread(_ snapshot: ThreadSave, checkpoint: CheckpointWrite = .preserve) -> Bool {
@@ -886,7 +933,11 @@ final class DiskWriter: Sendable {
                     stored = nil
                 }
 
+                // পুরনো সেভ সিদ্ধান্ত মুছতে পারে না। ব্যর্থ লেখার পুনরায় চেষ্টা একই খসড়াতেই সীমিত।
+                let retryHold = head.handoffRequiresManualSend == true && head.handoffDraft != nil &&
+                    head.handoffDraft == stored?.handoffDraft
                 head.handoffDraft = stored?.handoffDraft
+                head.handoffRequiresManualSend = retryHold ? true : stored?.handoffRequiresManualSend
                 switch checkpoint {
                 case .preserve:
                     head.continuationCheckpoint = stored?.continuationCheckpoint
@@ -895,8 +946,9 @@ final class DiskWriter: Sendable {
                         errors.withLock { $0[url] = "The persisted continuation checkpoint changed." }
                         return false
                     }
-                case .consumeHandoff(let intent):
-                    guard intent.autoStart, intent.destinationThreadID == id, stored?.handoffDraft == intent else { return false }
+                case .consumeHandoff(let intent, let automatic):
+                    guard intent.autoStart, intent.destinationThreadID == id, stored?.handoffDraft == intent,
+                          !automatic || head.handoffRequiresManualSend != true else { return false }
                     if intent.continuesInSourceThread {
                         guard stored?.continuationCheckpoint?.approvedHandoff == intent,
                               stored?.continuationCheckpoint?.pendingHandoff == nil else { return false }
@@ -906,13 +958,16 @@ final class DiskWriter: Sendable {
                               stored?.turnIndex?.isEmpty != false,
                               head.turns.count == 1, let turn = head.turns.first, turn.status == .running,
                               let item = head.items.first(where: { $0.id == turn.userItemID && $0.turnID == turn.id }),
-                              case .user(let message) = item.content,
-                              message.text == intent.draftText.trimmingCharacters(in: .whitespacesAndNewlines),
-                              !intent.requiresAttachmentReview || !message.attachments.isEmpty else { return false }
+                              case .user(let message) = item.content else { return false }
+                        if automatic {
+                            guard message.text == intent.draftText.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  !intent.requiresAttachmentReview || !message.attachments.isEmpty else { return false }
+                        }
                         let destination = try JSONDecoder.storage.decode(ThreadDocument.self, from: previous)
                         guard destination.turns.isEmpty, destination.followUps.isEmpty else { return false }
                     }
                     head.handoffDraft = nil
+                    head.handoffRequiresManualSend = nil
                     head.continuationCheckpoint = nil
                 }
                 // A runtime advances its own revision or takes over the head it loaded.
@@ -924,7 +979,12 @@ final class DiskWriter: Sendable {
                         }
                         if committed == intended {
                             if case .consumeHandoff = checkpoint { return false }
-                            return head.continuationCheckpoint == stored?.continuationCheckpoint
+                            guard head.continuationCheckpoint == stored?.continuationCheckpoint else { return false }
+                            if retryHold, stored?.handoffRequiresManualSend != true,
+                               let intent = head.handoffDraft, let previous {
+                                return try persistManualSend(intent, in: previous, to: url)
+                            }
+                            return true
                         }
                     } else if stored?.saveRevision != snapshot.baseRevision {
                         errors.withLock { $0[url] = "The persisted thread revision belongs to another writer." }

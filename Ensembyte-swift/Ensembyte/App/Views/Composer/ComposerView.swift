@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses ThreadRuntime drafts and account binding, file/command suggestion state, and Reduce Motion preferences.
- * [OUTPUT]: Renders the chat composer pill, accessible action controls, attachment strip, and suggestion popover.
+ * [OUTPUT]: Renders the chat composer pill, manual-send status for edited handoffs, accessible actions, attachments, and suggestions.
  * [POS]: Owns keyboard-accessible prompt editing and draft controls for the active thread.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -176,9 +176,17 @@ struct ComposerView: View {
         // dictation in progress shows its status above the row.
         VStack(alignment: .leading, spacing: 8) {
             if runtime.hasHandoffDraft {
-                Button("Discard recovered handoff") { Task { await runtime.discardHandoffDraft() } }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                HStack(spacing: 8) {
+                    if runtime.handoffRequiresManualSend {
+                        Text("Auto-send is off for this handoff. Use Send when ready.")
+                            .font(.caption)
+                            .foregroundStyle(Chrome.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Button("Discard recovered handoff") { Task { await runtime.discardHandoffDraft() } }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
             }
             if let thread, thread.provider.supportsAccounts, thread.providerAccountID == nil,
                thread.providerSessionID != nil, !thread.isArchived,

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses AutoSwitchPolicy, AccountCooldownTracker, AutoSwitchDraftBuilder, AutoContinue, AppModel, ThreadRuntime, and isolated multi-account Codex, Claude and Grok CLI fixtures.
- * [OUTPUT]: Verifies fallback selection, cooldowns, per-request hop limits, Continue targets, recovered login checks, composer edits during handoff and wake, replay and ping-pong prevention, secret sanitization, settings persistence, same-thread transcript and sidebar continuity, checkpoint controls, multi-window reset timing, and lossless queued work across account handoffs.
+ * [OUTPUT]: Verifies fallback selection, cooldowns, per-request hop limits, Continue targets, recovered login checks, composer edits during handoff, wake and restart after undo, replay and ping-pong prevention, secret sanitization, settings persistence, same-thread transcript and sidebar continuity, checkpoint controls, multi-window reset timing, and lossless queued work across account handoffs.
  * [POS]: Covers unit and integration invariants for automatic account switching on provider usage limits.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -937,6 +937,116 @@ final class AutoSwitchAccountTests: XCTestCase {
                 XCTAssertEqual(destination.turns.count, sameThread ? 1 : 0)
                 XCTAssertTrue(destination.hasHandoffDraft)
                 XCTAssertEqual(destination.draft, revised)
+            }
+        }
+    }
+
+    @MainActor
+    func testUndoOfRecoveredDraftEditStillRequiresManualSendAfterWake() async throws {
+        try await exerciseEditedHandoffAfterUndo(reopen: false)
+    }
+
+    @MainActor
+    func testReopeningEditedHandoffAfterUndoOnlySendsTheNewManualRequest() async throws {
+        try await exerciseEditedHandoffAfterUndo(reopen: true)
+    }
+
+    @MainActor
+    private func exerciseEditedHandoffAfterUndo(reopen: Bool) async throws {
+        enum Edit: CaseIterable { case text, clear, attachment }
+        for sameThread in [false, true] {
+            for edit in Edit.allCases {
+                let fixture = try MultiAccountFixture(accountSpecs: [("source", 100), ("next", 0)], provider: .grok)
+                defer { fixture.cleanUp() }
+                let app = fixture.app
+                let (source, intent) = try await savePendingHandoff(fixture, sameThread: sameThread)
+                let target = fixture.accounts[1]
+                let blocked = AutoContinue(app: app, refreshAccounts: { _ in
+                    guard let read = app.providers.beginAccountRead(target, kind: .auth) else { return XCTFail() }
+                    app.providers.recordAccountAuth(.unknown, from: read)
+                })
+                await blocked.reconcile([source.threadID])
+                let destination = app.runtime(for: intent.destinationThreadID)
+                await destination.ensureLoaded()
+                let original = destination.draft
+                XCTAssertEqual(original.text, intent.draftText)
+                XCTAssertTrue(destination.hasHandoffDraft)
+                destination.draft.text = original.text
+                XCTAssertFalse(destination.handoffRequiresManualSend)
+                switch edit {
+                case .text: destination.draft.text += " revised"
+                case .clear: destination.draft.text = ""
+                case .attachment:
+                    let file = fixture.projectURL.appending(path: "context.txt")
+                    try Data("Fixture context".utf8).write(to: file)
+                    destination.draft.attachments = [Attachment(name: "context.txt", path: file.path, mimeType: "text/plain")]
+                }
+                XCTAssertTrue(destination.handoffRequiresManualSend)
+                let immediate = await Storage.readDocument(destination.threadID)
+                XCTAssertEqual(immediate?.document.handoffRequiresManualSend, true)
+                // Undo একই আইডি আর আগের লেখা ফেরায়। স্বয়ংক্রিয় পাঠানোর সম্মতি ফেরায় না।
+                destination.draft = original
+                XCTAssertEqual(destination.draft.id, original.id)
+                XCTAssertFalse(destination.canSendHandoffTurn(intent), "\(edit), same thread \(sameThread)")
+
+                let model: AppModel
+                if reopen {
+                    destination.saveNow()
+                    let persisted = await Storage.readDocument(destination.threadID)
+                    XCTAssertNotNil(persisted?.document.handoffDraft)
+                    destination.cancelPersistence()
+                    if source !== destination { source.cancelPersistence() }
+                    model = AppModel()
+                    let loaded = await model.loadLocalLibrary()
+                    XCTAssertTrue(loaded)
+                    model.settings.setBinaryPath(app.settings.binaryPath(for: .grok), for: .grok)
+                    model.settings.autoSwitchAccountOnLimit = true
+                } else {
+                    model = app
+                }
+                let restored = model.runtime(for: intent.destinationThreadID)
+                await restored.ensureLoaded()
+                defer {
+                    if reopen {
+                        restored.cancelPersistence()
+                        restored.stopSession()
+                    }
+                }
+                if reopen { XCTAssertFalse(restored === destination) }
+                XCTAssertTrue(restored.hasHandoffDraft)
+                XCTAssertTrue(restored.handoffRequiresManualSend)
+                if reopen { XCTAssertTrue(restored.draft.isEmpty) }
+                XCTAssertFalse(restored.canSendHandoffTurn(intent))
+                let verified = try XCTUnwrap(model.providers.accounts.account(target.id))
+                let login = try XCTUnwrap(model.providers.beginAccountRead(verified, kind: .auth))
+                model.providers.recordAccountAuth(.signedIn("target@example.test"), from: login)
+                let recovery = AutoContinue(app: model, refreshAccounts: { _ in
+                    guard let read = model.providers.beginAccountRead(verified, kind: .auth) else { return XCTFail() }
+                    model.providers.recordAccountAuth(.signedIn("target@example.test"), from: read)
+                })
+                await recovery.reconcile([source.threadID], afterWake: true)
+                XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
+                XCTAssertEqual(restored.turns.count, sameThread ? 1 : 0)
+                XCTAssertFalse(restored.canSendHandoffTurn(intent))
+                guard reopen else { continue }
+                XCTAssertTrue(restored.hasHandoffDraft)
+                XCTAssertFalse(restored.isRunning)
+                let manual = "Only send this newly reviewed request"
+                restored.draft.text = manual
+                restored.send()
+                let completed = await fixture.eventually { !restored.isRunning && restored.turns.last?.status == .completed }
+                XCTAssertTrue(completed)
+                await recovery.reconcile([source.threadID], afterWake: true)
+                XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+                XCTAssertEqual(restored.sentPrompts.last, manual)
+                XCTAssertFalse(restored.sentPrompts.contains(intent.draftText))
+                XCTAssertFalse(restored.hasHandoffDraft)
+                XCTAssertFalse(restored.handoffRequiresManualSend)
+                let saved = await Storage.readDocument(restored.threadID)
+                let document = try XCTUnwrap(saved?.document)
+                XCTAssertNil(document.handoffDraft)
+                XCTAssertNil(document.handoffRequiresManualSend)
+                XCTAssertEqual(document.turns.count, sameThread ? 2 : 1)
             }
         }
     }

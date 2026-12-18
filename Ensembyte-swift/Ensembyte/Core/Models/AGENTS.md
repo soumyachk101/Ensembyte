@@ -30,7 +30,7 @@
 - SoundCue.swift defines semantic lifecycle sound cue categories (`SoundCueKind`) and `EventSoundSettingsCopy` for General settings.
 - TestReport.swift parses test reports for the thread timeline.
 - ThreadContinuation.swift defines the context carried into a continuation.
-- Timeline.swift defines conversation rows and versioned thread snapshots. Turn records retain provider recovery identity, dispatch state (`dispatchedToProvider`), and minimal pending approval summaries, and UserMessage marks synthetic paused-resume turns.
+- Timeline.swift defines conversation rows and versioned thread snapshots. It restores the manual Send requirement only for a handoff draft bound to this thread. Turn records retain provider recovery identity, dispatch state (`dispatchedToProvider`), and minimal pending approval summaries, and UserMessage marks synthetic paused-resume turns.
 - TokenSpend.swift records provider-reported token usage.
 - Voice.swift defines voice roles, phases, captions, and speaker activity.
 

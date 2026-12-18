@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses DiskWriter, continuation checkpoints, and isolated thread storage.
- * [OUTPUT]: Checks competing transitions, single-use destination drafts, transcript saves and committed revisions.
+ * [OUTPUT]: Checks competing transitions, persistent manual-send decisions, single-use drafts and committed revisions.
  * [POS]: Exercises the continuation write boundary with independent writer queues.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -14,19 +14,12 @@ final class ContinuationDiskClaimTests: XCTestCase {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let writer = DiskWriter(threadsDirectory: fixture.directory)
-        let intent = try XCTUnwrap(ContinuationHandoffIntent(
-            sourceThreadID: UUID(), sourceCheckpointID: UUID(), destinationThreadID: fixture.id,
-            destinationAccountID: UUID(), destinationProvider: .codex, draftText: "Finish this", autoStart: true))
+        let intent = try fixture.newChatIntent()
         let prepared = await writer.prepareHandoffDestination(intent)
         XCTAssertTrue(prepared)
         let draft = try fixture.readHead()
-        var proposed = ThreadSave(head: draft, dirtyTurns: [:])
-        XCTAssertFalse(writer.claimHandoffTurn(proposed, consuming: intent))
-        var turn = TurnRecord(index: 0)
-        let item = TimelineItem(turnID: turn.id, content: .user(UserMessage(text: intent.draftText)))
-        turn.userItemID = item.id
-        proposed.head.turns = [turn]
-        proposed.head.items = [item]
+        XCTAssertFalse(writer.claimHandoffTurn(ThreadSave(head: draft, dirtyTurns: [:]), consuming: intent))
+        let proposed = fixture.firstMessage(intent.draftText, head: draft)
         for i in 0..<5 {
             var changed = draft
             switch i {
@@ -56,8 +49,136 @@ final class ContinuationDiskClaimTests: XCTestCase {
         XCTAssertFalse(writer.claimHandoffTurn(proposed, consuming: intent))
         let committed = try fixture.readHead()
         XCTAssertNil(committed.handoffDraft)
-        XCTAssertEqual(committed.turns.map(\.id), [turn.id])
-        XCTAssertEqual(committed.items.map(\.id), [item.id])
+        XCTAssertEqual(committed.turns.map(\.id), proposed.head.turns.map(\.id))
+        XCTAssertEqual(committed.items.map(\.id), proposed.head.items.map(\.id))
+    }
+
+    func testEditedHandoffStaysManualAcrossNormalSavesAndCompetingClaims() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let writer = DiskWriter(threadsDirectory: fixture.directory)
+        let intent = try fixture.newChatIntent(review: true)
+        let prepared = await writer.prepareHandoffDestination(intent)
+        XCTAssertTrue(prepared)
+        let oldHead = try fixture.readHead()
+        let original = fixture.firstMessage(intent.draftText, head: oldHead)
+        let manual = fixture.firstMessage("I changed the request", head: oldHead)
+        XCTAssertFalse(writer.claimHandoffTurn(original, consuming: intent))
+        XCTAssertFalse(writer.claimHandoffTurn(manual, consuming: intent))
+        XCTAssertTrue(writer.requireManualHandoffSend(intent))
+        XCTAssertTrue(writer.requireManualHandoffSend(intent))
+
+        let other = DiskWriter(threadsDirectory: fixture.directory)
+        var stale = ThreadSave(head: oldHead, dirtyTurns: [:])
+        stale.head.handoffDraft = nil
+        stale.head.usage = ContextUsage(usedTokens: 17, windowTokens: 100)
+        XCTAssertTrue(other.writeThreadSynchronously(stale))
+        let reopened = try fixture.readHead()
+        XCTAssertEqual(reopened.handoffDraft, intent)
+        XCTAssertEqual(reopened.handoffRequiresManualSend, true)
+        XCTAssertEqual(reopened.usage, stale.head.usage)
+        XCTAssertFalse(other.claimHandoffTurn(original, consuming: intent))
+        XCTAssertEqual(try fixture.readHead(), reopened)
+
+        let winners = await withTaskGroup(of: Bool.self) { group in
+            for i in 0..<24 {
+                let disk = i.isMultiple(of: 2) ? writer : other
+                group.addTask {
+                    disk.claimHandoffTurn(manual, consuming: intent, automatic: false)
+                }
+            }
+            var count = 0
+            for await won in group where won { count += 1 }
+            return count
+        }
+        XCTAssertEqual(winners, 1)
+        let committed = try fixture.readHead()
+        XCTAssertNil(committed.handoffDraft)
+        XCTAssertNil(committed.handoffRequiresManualSend)
+        XCTAssertEqual(committed.items.map(\.id), manual.head.items.map(\.id))
+        guard case .user(let message) = committed.items.first?.content else {
+            return XCTFail("The committed turn must contain the edited prompt.")
+        }
+        XCTAssertEqual(message.text, "I changed the request")
+        XCTAssertFalse(writer.requireManualHandoffSend(intent))
+    }
+
+    func testManualHoldOnlyMatchesTheStoredDraftAndDiscardPreventsResurrection() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let writer = DiskWriter(threadsDirectory: fixture.directory)
+        let intent = try fixture.newChatIntent()
+        let wrong = try fixture.newChatIntent()
+        XCTAssertFalse(writer.requireManualHandoffSend(intent))
+        let prepared = await writer.prepareHandoffDestination(intent)
+        XCTAssertTrue(prepared)
+        let before = try fixture.readHead()
+        XCTAssertFalse(writer.requireManualHandoffSend(wrong))
+        XCTAssertEqual(try fixture.readHead(), before)
+        var stale = ThreadSave(head: before, dirtyTurns: [:])
+        stale.head.handoffDraft = wrong
+        stale.head.handoffRequiresManualSend = true
+        XCTAssertTrue(writer.writeThreadSynchronously(stale))
+        XCTAssertNil(try fixture.readHead().handoffRequiresManualSend)
+        XCTAssertTrue(writer.requireManualHandoffSend(intent))
+        let held = try fixture.readHead()
+        let edited = fixture.firstMessage("Changed", head: held)
+        XCTAssertFalse(writer.claimHandoffTurn(edited, consuming: wrong, automatic: false))
+        let wrongDiscard = await writer.clearHandoffDraft(wrong)
+        XCTAssertFalse(wrongDiscard)
+        XCTAssertEqual(try fixture.readHead(), held)
+        let discarded = await writer.clearHandoffDraft(intent)
+        XCTAssertTrue(discarded)
+        XCTAssertTrue(writer.writeThreadSynchronously(ThreadSave(head: held, dirtyTurns: [:])))
+        XCTAssertNil(try fixture.readHead().handoffDraft)
+        XCTAssertNil(try fixture.readHead().handoffRequiresManualSend)
+        XCTAssertFalse(writer.claimHandoffTurn(edited, consuming: intent, automatic: false))
+    }
+
+    func testInvalidManualSendValueCannotBeBypassedByAnOlderWriter() async throws {
+        for badValue in [NSNull(), "false", 0] as [Any] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let writer = DiskWriter(threadsDirectory: fixture.directory)
+            let intent = try fixture.newChatIntent()
+            let prepared = await writer.prepareHandoffDestination(intent)
+            XCTAssertTrue(prepared)
+            let stale = try fixture.readHead()
+            let data = try Data(contentsOf: fixture.headURL)
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            json["handoffRequiresManualSend"] = badValue
+            try JSONSerialization.data(withJSONObject: json).write(to: fixture.headURL)
+            XCTAssertTrue(try fixture.readHead().handoffRequiresManualSend == true)
+            XCTAssertFalse(writer.claimHandoffTurn(fixture.firstMessage(intent.draftText, head: stale), consuming: intent))
+            XCTAssertTrue(writer.claimHandoffTurn(fixture.firstMessage("Reviewed", head: stale), consuming: intent, automatic: false))
+            XCTAssertNil(try fixture.readHead().handoffDraft)
+        }
+    }
+
+    func testManualHoldRecoveredBySnapshotRetryAtSameOrNewRevision() async throws {
+        for sameRevision in [false, true] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let writer = DiskWriter(threadsDirectory: fixture.directory)
+            let intent = try fixture.newChatIntent()
+            let prepared = await writer.prepareHandoffDestination(intent)
+            XCTAssertTrue(prepared)
+            let writerID = UUID()
+            var snapshot = ThreadSave(head: try fixture.readHead(), dirtyTurns: [:])
+            snapshot.head.saveRevision = ThreadSaveRevision(writerID: writerID, sequence: 1)
+            XCTAssertTrue(writer.writeThreadSynchronously(snapshot))
+            let prior = snapshot
+            snapshot.head.saveRevision = ThreadSaveRevision(writerID: writerID, sequence: sameRevision ? 1 : 2)
+            snapshot.head.handoffRequiresManualSend = true
+            let retry = await writer.writeThreadDurably(snapshot)
+            XCTAssertTrue(retry)
+            XCTAssertEqual(try fixture.readHead().handoffRequiresManualSend, true)
+            XCTAssertEqual(writer.writeThreadSynchronously(prior), sameRevision)
+            XCTAssertEqual(try fixture.readHead().handoffRequiresManualSend, true)
+            var stale = fixture.firstMessage(intent.draftText, head: prior.head)
+            stale.head.saveRevision = ThreadSaveRevision(writerID: writerID, sequence: 3)
+            XCTAssertFalse(writer.claimHandoffTurn(stale, consuming: intent))
+        }
     }
 
     func testOnlyOneWriterClaimsTheSameWait() async throws {
@@ -312,6 +433,24 @@ final class ContinuationDiskClaimTests: XCTestCase {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
             )
+        }
+
+        func newChatIntent(review: Bool = false) throws -> ContinuationHandoffIntent {
+            try XCTUnwrap(ContinuationHandoffIntent(
+                sourceThreadID: UUID(), sourceCheckpointID: UUID(), destinationThreadID: id,
+                destinationAccountID: UUID(), destinationProvider: .codex, draftText: "Finish this",
+                autoStart: true, requiresAttachmentReview: review
+            ))
+        }
+
+        func firstMessage(_ text: String, head: ThreadDocument) -> ThreadSave {
+            var proposed = ThreadSave(head: head, dirtyTurns: [:])
+            var turn = TurnRecord(index: 0)
+            let item = TimelineItem(turnID: turn.id, content: .user(UserMessage(text: text)))
+            turn.userItemID = item.id
+            proposed.head.turns = [turn]
+            proposed.head.items = [item]
+            return proposed
         }
 
         func snapshot(_ checkpoint: ContinuationCheckpoint?) -> ThreadSave {

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses Core message, provider, and continuation checkpoint values.
- * [OUTPUT]: Defines transcript entries, turn records, and thread records with recovery evidence, unsent handoff metadata, and visited-account chains.
+ * [OUTPUT]: Defines transcript entries, turn records, and thread records with recovery evidence, unsent handoff metadata, the manual Send requirement, and visited-account chains.
  * [POS]: Supplies the conversation schema to runtime, storage, and timeline views.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -452,7 +452,7 @@ struct ThreadSaveRevision: Codable, Equatable, Sendable {
 
 /**
  * [INPUT]: Uses timeline records, forwarded context, continuation checkpoints, and approved handoff intents.
- * [OUTPUT]: Persists the transcript, save revision, continuation state, and destination draft metadata.
+ * [OUTPUT]: Persists the transcript, save revision, continuation state, and manual Send requirement for a bound destination draft.
  * [POS]: Combines the readable transcript with optional state for thread storage.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -472,6 +472,7 @@ struct ThreadDocument: Codable, Equatable, Sendable {
     var continuation: ThreadContinuation? = nil
     var continuationCheckpoint: ContinuationCheckpoint? = nil
     var handoffDraft: ContinuationHandoffIntent? = nil
+    var handoffRequiresManualSend: Bool? = nil
     var handoffVisitedAccountIDs: [UUID]? = nil
 
     init(threadID: UUID) {
@@ -498,6 +499,11 @@ struct ThreadDocument: Codable, Equatable, Sendable {
         }
         let storedDraft: ContinuationHandoffIntent? = container.value(.handoffDraft, default: nil)
         handoffDraft = storedDraft?.destinationThreadID == threadID ? storedDraft : nil
+        // পুরোনো নথিতে এই ফ্ল্যাগ নেই। ফ্ল্যাগ থাকলে ভুল মান নিয়েও নিজে থেকে পাঠানো যাবে না।
+        if handoffDraft != nil, container.contains(.handoffRequiresManualSend),
+           container.value(.handoffRequiresManualSend, default: true) {
+            handoffRequiresManualSend = true
+        }
         let visited: [UUID]? = container.value(.handoffVisitedAccountIDs, default: nil)
         if let visited {
             var seen = Set<UUID>()
