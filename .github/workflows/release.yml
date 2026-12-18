@@ -26,6 +26,9 @@ jobs:
     name: Build Windows (Ensembyte-rust)
     runs-on: windows-2022
     timeout-minutes: 90
+    env:
+      # ort-sys rc.13 assumes Cargo's pre-1.100 build directory layout.
+      RUSTUP_TOOLCHAIN: "1.99.1"
     defaults:
       run:
         shell: pwsh
@@ -66,6 +69,13 @@ jobs:
             Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $fxc) { throw 'Windows SDK fxc.exe is required for GPUI release shaders' }
           "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          cargo --version
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@63fed3e2fecf6f7b51dc6f043341b79ef82a9ae7
