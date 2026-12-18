@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # [INPUT]: Reads a candidate app bundle, the Xcode project, Package.resolved, and repo license files.
-# [OUTPUT]: Exits 0 when the bundle identity, thin arm64 executable, containment, public pin, and license notices match. Exits 1 on mismatch and 2 on unreadable or symlinked paths.
+# [OUTPUT]: Checks identity, arm64, containment, public pin, notices and absence of developer notes. Exits 1 on mismatch and 2 on unreadable or symlinked paths.
 # [POS]: Release inventory gate used before a disk image is built. It does not sign, notarize, or publish.
 # [PROTOCOL]: Update this header on change, then check AGENTS.md
 import argparse
@@ -219,6 +219,8 @@ def check(app, root):
     bundled_notices = read_regular(resources / "THIRD_PARTY_NOTICES.md", app).decode(errors="replace")
     if notice not in bundled_notices:
         raise InventoryError("bundled notices omit the pinned SwiftTerm MIT text")
+    if any(path.name.casefold() == "agents.md" for path in app.rglob("*")):
+        raise InventoryError("AGENTS.md belongs in the source tree only")
 
 
 def main(argv):

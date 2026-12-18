@@ -1,5 +1,5 @@
 # [INPUT]: Builds a synthetic Ensembyte.app against repository or temporary project release files.
-# [OUTPUT]: Checks identity, future version/build changes, thin arm64 Mach-O, ancestor symlinks, package pins, and packager signature failure.
+# [OUTPUT]: Checks identity, versions, arm64, symlinks, excluded developer notes, package pins and signature failure.
 # [POS]: Regression tests for the release bundle inventory gate and DMG signing enforcement.
 # [PROTOCOL]: Update this header on change, then check AGENTS.md
 import os
@@ -86,6 +86,27 @@ class ReleaseBundleInventoryTests(unittest.TestCase):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertEqual(result.stderr, b"")
+
+    def test_project_excludes_all_app_module_notes(self):
+        project = (ROOT / "Ensembyte.xcodeproj" / "project.pbxproj").read_text()
+        exceptions = project.split("membershipExceptions = (", 1)[1].split(");", 1)[0]
+        excluded = {line.strip().rstrip(",").strip('"') for line in exceptions.splitlines()}
+        source = ROOT / "Ensembyte"
+        notes = {path.relative_to(source).as_posix() for path in source.rglob("AGENTS.md")}
+        self.assertFalse(notes - excluded, f"Unexcluded app module notes: {sorted(notes - excluded)}")
+
+    def test_inventory_rejects_bundled_module_notes_without_printing_contents(self):
+        resources = self.app / "Contents" / "Resources"
+        for relative in ("AGENTS.md", "Nested/agents.md"):
+            with self.subTest(relative=relative):
+                note = resources / relative
+                note.parent.mkdir(exist_ok=True)
+                note.write_text("internal-notes-fixture")
+                result = self.check()
+                note.unlink()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"AGENTS.md", result.stderr)
+                self.assertNotIn(b"internal-notes-fixture", result.stderr)
 
     def test_future_version_and_build_follow_project_configuration(self):
         root = self.copy_project_root()
