@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses account and workspace limit events, persisted thread checkpoints, live provider account status, active Hydra state, and a clock.
- * [OUTPUT]: Continues automatic account switches on the originating thread, creates separate threads for manual handoffs, holds incomplete queued work, and schedules waits after all blocking windows reset.
+ * [OUTPUT]: Spreads same-sweep switches across healthy accounts on their originating threads, creates separate threads for manual handoffs, holds incomplete queued work, and schedules waits after all blocking windows reset.
  * [POS]: Owns continuation timers, automatic failover selection, manual continuation, and handoff consent in the app runtime.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -47,6 +47,8 @@ final class AutoContinue {
     @ObservationIgnored private let refreshAccounts: (@MainActor (ProviderKind) async -> Void)?
     @ObservationIgnored private var accountCooldowns = AccountCooldownTracker()
     @ObservationIgnored private var pendingSwitchReservations: [UUID: Set<UUID>] = [:]
+    // একই চেকে যত কাজ ভাগ হয়েছে তা রাখি। দ্রুত উত্তর এলেও আগের ভাগটি মুছি না।
+    @ObservationIgnored private var assignmentsBySweep: [ProviderKind: [UUID: Int]] = [:]
     @ObservationIgnored private var knownPrincipals: [UUID: ProviderAccountPrincipal] = [:]
     @ObservationIgnored private var providerFailoverTail: [ProviderKind: Task<Void, Never>] = [:]
     @ObservationIgnored private var lastAccountSweepStartedAt: [ProviderKind: Date] = [:]
@@ -372,6 +374,7 @@ final class AutoContinue {
         if !hasLinearizableSweep {
             let sweepStart = checkTime
             await performAccountRefresh(provider)
+            assignmentsBySweep[provider] = [:]
             lastAccountSweepStartedAt[provider] = sweepStart
             lastAccountSweepFinishedAt[provider] = now()
         }
@@ -437,7 +440,8 @@ final class AutoContinue {
                     exhausted: exhausted,
                     lastUsageReadFailed: state.checkFailed,
                     principal: nil,
-                    reservedCount: pendingSwitchReservations[account.id]?.count ?? 0,
+                    reservedCount: max(pendingSwitchReservations[account.id]?.count ?? 0,
+                                       assignmentsBySweep[provider]?[account.id] ?? 0),
                     limitReached: state.isLimitReached
                 )
             }
@@ -555,6 +559,7 @@ final class AutoContinue {
             return false
         }
         guard let handoff = runtime.continuationCheckpoint?.approvedHandoff else { return true }
+        assignmentsBySweep[provider, default: [:]][fallback.id, default: 0] += 1
         reservationTransferredToTurn = true
         let sourceID = threadID
         let fallbackID = fallback.id
