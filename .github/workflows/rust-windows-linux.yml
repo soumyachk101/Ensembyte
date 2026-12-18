@@ -25,6 +25,9 @@ jobs:
     name: Windows (x64)
     runs-on: windows-2022
     timeout-minutes: 60
+    env:
+      # ort-sys rc.13 assumes Cargo's pre-1.100 build directory layout.
+      RUSTUP_TOOLCHAIN: "1.99.1"
     defaults:
       run:
         shell: pwsh
@@ -35,7 +38,11 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Setup Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+        run: |
+          rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          cargo --version
 
       - name: Locate Windows SDK shader compiler (GPUI FXC)
         run: |
