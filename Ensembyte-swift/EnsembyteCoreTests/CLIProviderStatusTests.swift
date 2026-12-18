@@ -1,7 +1,7 @@
 /**
  * [INPUT]: অস্থায়ী হোম, কৃত্রিম CLI আর Copilot-এর JSON-RPC উত্তর।
  * [OUTPUT]: Pi, omp, Antigravity আর Copilot-এর লগইন এবং Claude-সহ পাঁচটি প্রোভাইডারের কোটা ও রিসেটের পরীক্ষা।
- * [POS]: লাইভ অ্যাকাউন্ট ছাড়াই CLI থেকে রেজিস্ট্রির ফল পর্যন্ত যাচাই করে।
+ * [POS]: কৃত্রিম CLI দিয়ে লগইন আর একই নামের মিটারের আলাদা পরিচয় যাচাই করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -26,7 +26,10 @@ final class CLIProviderStatusTests: XCTestCase {
         await check(.signedOut)
         try Data(#"{"openai":{"type":"oauth"},"anthropic":{"type":"api_key"}}"#.utf8).write(to: file)
         await check(.signedIn("anthropic, openai"))
-        for response in ["", "{", "[]", "null", #"{"openai":null}"#] {
+        try Data(#"{"openai":{"access":"redacted"},"anthropic":{"key":"redacted"},"bad":{"error":"timeout"}}"#.utf8).write(to: file)
+        await check(.signedIn("anthropic, openai"))
+        for response in ["", "{", "[]", "null", #"{"openai":null}"#, #"{"openai":{"error":"timeout"}}"#,
+                         #"{"openai":{"type":"unknown"}}"#, #"{"openai":{"access":" "}}"#, #"{"openai":{"key":5}}"#] {
             try Data(response.utf8).write(to: file)
             await check(.unknown)
         }
@@ -66,6 +69,9 @@ final class CLIProviderStatusTests: XCTestCase {
             ("", "", "0", .unknown),
             ("", "Loading", "0", .unknown),
             ("", "agy login helper unavailable", "1", .unknown),
+            ("", "Unable to run agy login helper", "1", .unknown),
+            ("", "Error: Could not run agy login", "1", .unknown),
+            ("", "Run agy login to continue.", "1", .signedOut),
             ("", "Sign in service timeout", "1", .unknown),
             ("", "You are not signed in. Run agy login.", "1", .signedOut),
             ("Authentication required", "", "1", .signedOut),
@@ -192,6 +198,41 @@ final class CLIProviderStatusTests: XCTestCase {
         XCTAssertNil(windows?.first?.resetsAt)
         XCTAssertEqual(windows?.last?.title, "Claude · 5-hour limit")
         XCTAssertEqual(windows?.last?.resetsAt, now.addingTimeInterval(60))
+    }
+
+    func testOmpMeterIDsStayWithAccountAndWindowWhenReportsReorder() throws {
+        func report(_ account: String, _ used: Int, reversed: Bool) -> JSONValue {
+            let limits: [JSONValue] = [
+                ["id": "meter", "amount": ["unit": "percent", "used": .int(used)], "window": ["durationMs": 18_000_000]],
+                ["id": "meter", "amount": ["unit": "percent", "used": .int(used + 10)], "window": ["durationMs": 604_800_000]]
+            ]
+            return ["provider": "openai-codex", "metadata": ["accountId": .string(account), "email": "same@example.test"],
+                    "limits": .array(reversed ? Array(limits.reversed()) : limits)]
+        }
+        let first = report("one", 0, reversed: false)
+        let second = report("two", 20, reversed: false)
+        let reports: JSONValue = ["reports": [first, second]]
+        let windows = try XCTUnwrap(OmpPlanLimits.windows(from: reports)?.windows)
+        XCTAssertEqual(windows.map(\.percent), [0, 10, 20, 30])
+        XCTAssertEqual(Set(windows.map(\.id)).count, 4)
+        XCTAssertEqual(Set(windows.map(\.title)).count, 4)
+        let changed: JSONValue = ["reports": [report("two", 21, reversed: true), report("one", 1, reversed: true)]]
+        let reordered = try XCTUnwrap(OmpPlanLimits.windows(from: changed)?.windows)
+        XCTAssertEqual(reordered.map(\.id), Array(windows.map(\.id).reversed()))
+    }
+
+    func testAntigravityMeterIDsStayWithModelGroupAndBucketWhenReordered() {
+        func group(_ name: String, _ remaining: Double) -> JSONValue {
+            ["name": .string(name), "buckets": [
+                ["id": "repeated", "name": "Weekly", "remaining_fraction": .double(remaining)],
+                ["id": "repeated", "name": "Session", "remaining_fraction": 1]
+            ]]
+        }
+        let first = AntigravitySession.parseUsage(["groups": [group("A", 1), group("B", 0)]], fallback: nil)
+        XCTAssertEqual(first.map(\.percent), [0, 0, 100, 0])
+        XCTAssertEqual(Set(first.map(\.id)).count, 4)
+        let next = AntigravitySession.parseUsage(["groups": [group("B", 0.5), group("A", 0.5)]], fallback: nil)
+        XCTAssertEqual(next.map(\.id), (Array(first.suffix(2)) + Array(first.prefix(2))).map(\.id))
     }
 
     func testOmpReadDropsStaleReportsAndInvalidTimes() async throws {

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: omp usage-এর অ্যাকাউন্ট, সময় আর কোটার হিসাব।
  * [OUTPUT]: সময়সীমার মধ্যে পাওয়া বৈধ ব্যবহার আর রিসেটের সময়।
- * [POS]: একই প্রোভাইডারের একাধিক অ্যাকাউন্টের মিটার আলাদা রাখে।
+ * [POS]: একই ইমেলের একাধিক অ্যাকাউন্ট আর আলাদা সময়সীমার মিটার পৃথক রাখে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -44,6 +44,7 @@ enum OmpPlanLimits {
             var accountLabel: String
         }
         var rows: [Row] = []
+        var occurrences: [String: Int] = [:]
         var names: [String] = []
         for (index, report) in (payload["reports"]?.array ?? []).enumerated() {
             guard let provider = report["provider"]?.string,
@@ -54,13 +55,16 @@ enum OmpPlanLimits {
             }
             let metadata = report["metadata"]
             let email = metadata?["email"]?.string?.nilIfEmpty
-            let account = email ?? metadata?["accountId"]?.string?.nilIfEmpty ?? String(index)
+            let account = metadata?["accountId"]?.string?.trimmed.nilIfEmpty ?? email ?? String(index)
             let label = email.map { String($0.split(separator: "@").first ?? "") } ?? "account \(index + 1)"
             let prefix = providerNames[provider] ?? (provider.prefix(1).uppercased() + provider.dropFirst())
             var kept = 0
             for limit in limits {
                 guard let id = limit["id"]?.string,
-                      let window = window(from: limit, id: "\(provider)|\(account)|\(id)", prefix: prefix, now: now) else { continue }
+                      var window = window(from: limit, id: "\(provider)|\(account)|\(id)", prefix: prefix, now: now) else { continue }
+                let key = "\(window.id)|\(window.title)"
+                occurrences[key, default: 0] += 1
+                window.id = "\(key)|\(occurrences[key, default: 0])"
                 rows.append(Row(window: window, provider: provider, account: account, accountLabel: label))
                 kept += 1
             }
@@ -72,12 +76,20 @@ enum OmpPlanLimits {
 
         // Two accounts of one provider would otherwise show identical titles.
         var accounts: [String: Set<String>] = [:]
-        for row in rows { accounts[row.window.title + "\u{0}" + row.provider, default: []].insert(row.account) }
+        var labels: [String: Set<String>] = [:]
+        for row in rows {
+            accounts[row.window.title + "\u{0}" + row.provider, default: []].insert(row.account)
+            labels[row.provider + "\u{0}" + row.accountLabel, default: []].insert(row.account)
+        }
         for index in rows.indices {
             let row = rows[index]
-            if accounts[row.window.title + "\u{0}" + row.provider]!.count > 1 {
-                rows[index].window.title += " (\(row.accountLabel))"
+            guard accounts[row.window.title + "\u{0}" + row.provider, default: []].count > 1 else { continue }
+            let matches = labels[row.provider + "\u{0}" + row.accountLabel, default: []]
+            var label = row.accountLabel
+            if matches.count > 1, let position = matches.sorted().firstIndex(of: row.account) {
+                label += " \(position + 1)"
             }
+            rows[index].window.title += " (\(label))"
         }
         return PlanLimits(planName: names.isEmpty ? nil : names.joined(separator: " · "), windows: rows.map(\.window))
     }

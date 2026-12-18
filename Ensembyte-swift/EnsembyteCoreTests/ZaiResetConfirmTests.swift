@@ -1,15 +1,14 @@
 /**
- * [INPUT]: Z.ai-এর কৃত্রিম মিটার আর নির্বাচিত কার্ডের সময়সীমা।
+ * [INPUT]: স্থানীয় URLSession দিয়ে Z.ai-এর কৃত্রিম মিটার, কার্ড আর চাবির অবস্থা।
  * [OUTPUT]: শুধু সঠিক সময়সীমা খালি হলেই reset নিশ্চিত হয়।
- * [POS]: কোটার JSON থেকে নিশ্চিতকরণের সিদ্ধান্ত পর্যন্ত পরীক্ষা করে।
+ * [POS]: খরচের আগে কার্ড আর চাবি মিলিয়ে দেখে। খরচের পরে একই মিটার যাচাই করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import Foundation
+import Synchronization
 import XCTest
 @testable import Ensembyte
 
-/// The pure part of ZaiAPI's post-reset confirm: the decision "did a meter reflect the
-/// cleared window" that a re-read-and-confirm loop makes on each pass. The loop itself
-/// (`confirmReset`) is network lifecycle and is not unit-tested here.
 final class ZaiResetConfirmTests: XCTestCase {
     private func limits(_ windows: [(id: String, percent: Double)]) -> PlanLimits {
         PlanLimits(
@@ -86,4 +85,142 @@ final class ZaiResetConfirmTests: XCTestCase {
         XCTAssertFalse(ZaiAPI.isWindowCleared(meters, resetType: "FIVE_HOUR"))
         XCTAssertFalse(ZaiAPI.isWindowCleared(meters, resetType: "WEEK"))
     }
+
+    @MainActor
+    func testResetChecksSelectedCardAndPeriodAgainBeforeSingleSpend() async throws {
+        let session = ZaiResetFixture.session()
+        defer { session.invalidateAndCancel() }
+        for (key, card) in [("valid", "FIVE_HOUR:7"), ("weekly", "WEEK:7")] {
+            ZaiResetFixture.clear(key)
+            let result = try await ZaiAPI.consumeResetCredit(
+                apiKey: key, creditID: card, session: session, isCurrent: { true }
+            )
+            XCTAssertEqual(result, .reset)
+            let calls = ZaiResetFixture.calls(key)
+            XCTAssertEqual(calls.filter { $0 == "use" }.count, 1)
+            let before = calls.prefix { $0 != "use" }
+            XCTAssertTrue(before.contains("quota"))
+            XCTAssertTrue(before.contains("cards"))
+            XCTAssertTrue(calls.dropFirst(before.count + 1).contains("quota"))
+        }
+    }
+
+    @MainActor
+    func testResetRejectsChangedCardOrInsufficientLiveEvidenceBeforeAnySpend() async throws {
+        let session = ZaiResetFixture.session()
+        defer { session.invalidateAndCancel() }
+        for key in ["expired", "invalid-date", "invalid-type", "no-availability", "unavailable", "replaced",
+                    "wrong-period", "missing-period", "fractional-record", "empty", "duplicate", "offline"] {
+            ZaiResetFixture.clear(key)
+            do {
+                _ = try await ZaiAPI.consumeResetCredit(
+                    apiKey: key, creditID: "FIVE_HOUR:7", session: session, isCurrent: { true }
+                )
+                XCTFail("Accepted \(key)")
+            } catch ResetCreditError.rejected { }
+            XCTAssertFalse(ZaiResetFixture.calls(key).contains("use"), key)
+        }
+    }
+
+    @MainActor
+    func testResetStopsWhenKeyIsAlreadyObsoleteOrChangesDuringPreflight() async throws {
+        let session = ZaiResetFixture.session()
+        defer { session.invalidateAndCancel() }
+        for key in ["obsolete", "rotated"] {
+            ZaiResetFixture.clear(key)
+            do {
+                _ = try await ZaiAPI.consumeResetCredit(
+                    apiKey: key, creditID: "FIVE_HOUR:7", session: session,
+                    isCurrent: { key != "obsolete" && !ZaiResetFixture.calls(key).contains("cards") }
+                )
+                XCTFail("Accepted \(key) credential")
+            } catch ResetCreditError.rejected { }
+            let calls = ZaiResetFixture.calls(key)
+            XCTAssertFalse(calls.contains("use"))
+            if key == "obsolete" { XCTAssertTrue(calls.isEmpty) }
+            if key == "rotated" { XCTAssertTrue(calls.contains("cards")) }
+        }
+    }
+}
+
+private final class ZaiResetFixture: URLProtocol, @unchecked Sendable {
+    private static let log = Mutex<[String: [String]]>([:])
+
+    static func session() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ZaiResetFixture.self]
+        return URLSession(configuration: configuration)
+    }
+
+    static func clear(_ key: String) {
+        log.withLock { $0[key] = [] }
+    }
+
+    static func calls(_ key: String) -> [String] {
+        log.withLock { $0[key] ?? [] }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let auth = request.value(forHTTPHeaderField: "Authorization"),
+              auth.hasPrefix("Bearer ") else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let key = String(auth.dropFirst(7))
+        let method: String
+        let payload: JSONValue
+        switch url {
+        case ZaiAPI.quotaURL:
+            method = "quota"
+            let used = Self.calls(key).contains("use") ? 0 : 90
+            var meter: JSONValue = ["type": "CREDIT_LIMIT", "percentage": .int(used), "unit": 3, "number": 5]
+            if key == "weekly" { meter = ["type": "TOKENS_LIMIT", "percentage": .int(used), "unit": 6, "number": 1] }
+            if key == "missing-period" { meter = ["type": "CREDIT_LIMIT", "percentage": 90] }
+            payload = ["limits": [meter]]
+        case ZaiAPI.resetListURL:
+            method = "cards"
+            let card: JSONValue = switch key {
+            case "expired": ["recordId": 7, "available": true, "expireTime": "2001-01-01 10:20:30"]
+            case "invalid-date": ["recordId": 7, "available": true, "expireTime": "invalid"]
+            case "invalid-type": ["recordId": 7, "available": true, "expireTime": false]
+            case "no-availability": ["recordId": 7]
+            case "unavailable": ["recordId": 7, "available": false]
+            case "replaced": ["recordId": 8, "available": true]
+            case "fractional-record": ["recordId": 7.5, "available": true]
+            case "weekly": ["recordId": "7", "available": true]
+            default: ["recordId": 7, "available": true, "expireTime": "2099-01-01 10:20:30"]
+            }
+            switch key {
+            case "wrong-period", "weekly": payload = ["weekResets": [card]]
+            case "duplicate": payload = ["fiveHourResets": [card, card]]
+            case "empty": payload = ["fiveHourResets": []]
+            default: payload = ["fiveHourResets": [card]]
+            }
+        case ZaiAPI.resetUseURL:
+            method = "use"
+            payload = [:]
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        Self.log.withLock { $0[key, default: []].append(method) }
+        if key == "offline" && method == "cards" {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        let result: JSONValue = ["code": 200, "success": true, "data": payload]
+        let body = result.data()
+        guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

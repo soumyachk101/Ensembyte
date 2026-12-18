@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses account and workspace limit events, persisted thread checkpoints, live provider account status, active Hydra state, and a clock.
  * [OUTPUT]: Spreads same-sweep switches across healthy accounts on their originating threads, creates separate threads for manual handoffs, holds incomplete queued work, and schedules waits after all blocking windows reset.
- * [POS]: Owns continuation timers, automatic failover selection, manual continuation, and handoff consent in the app runtime.
+ * [POS]: Owns continuation timers, automatic failover selection, manual continuation and recovery checks for login, quota and missing attachments.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -774,6 +774,7 @@ final class AutoContinue {
             sourceProviderSessionID: baseCheckpoint.providerSessionID,
             accountHomePaths: accountPaths,
             autoStart: true,
+            requiresAttachmentReview: attachmentCount > 0,
             visitedAccountIDs: visited,
             destinationPrincipal: selectedPrincipal
         ) else {
@@ -884,40 +885,47 @@ final class AutoContinue {
         await destination.ensureLoaded()
         guard destination.canSendHandoffTurn(intent),
               let destThread = app.thread(intent.destinationThreadID), !destThread.isArchived else { return }
+        func holdDraft(_ message: String) {
+            if case .notice(let previous)? = destination.entries.last?.item.content, previous.message == message { return }
+            destination.rehearse(.notice(Notice(level: .warning, message: message)))
+        }
+        guard !intent.requiresAttachmentReview else {
+            holdDraft("This recovered draft needs its original files. Reattach them and review the message before sending.")
+            return
+        }
         guard let destAccount = app.providers.accounts.account(intent.destinationAccountID),
               destAccount.provider == intent.destinationProvider,
               app.providers.isLiveAccount(destAccount) else {
-            destination.rehearse(.notice(Notice(level: .warning, message: "This recovered draft was left unsent because the destination account is unavailable.")))
+            holdDraft("This recovered draft was left unsent because the destination account is unavailable.")
             return
         }
         await performSingleAccountRefresh(destAccount)
+        guard destination.canSendHandoffTurn(intent) else { return }
         let currentNow = now()
         let state = app.providers.accountState(destAccount.id)
-        let exposesLimits = PlanLimitsReader.exposesLimits(destAccount.provider)
-        let usageHealthy: Bool
-        if exposesLimits {
-            if state.checkFailed || state.isLimitReached || accountCooldowns.isLimited(destAccount.id, at: currentNow) {
-                usageHealthy = false
-            } else if let observed = state.usageObservedAt,
-                      currentNow.timeIntervalSince(observed) <= AutoSwitchPolicy.maxUsageAge,
-                      let peak = state.peakPercent, peak.isFinite, peak >= 0,
-                      peak < AutoSwitchPolicy.maxEligiblePeakPercent {
-                usageHealthy = true
-            } else {
-                usageHealthy = false
-            }
-        } else {
-            usageHealthy = !accountCooldowns.isLimited(destAccount.id, at: currentNow)
-        }
-        guard state.auth != .signedOut, usageHealthy else {
-            destination.rehearse(.notice(Notice(level: .warning, message: "This recovered draft was left unsent because the destination account is signed out or low on quota.")))
+        guard app.providers.isLiveAccount(destAccount), case .signedIn = state.auth, !state.checkFailed else {
+            holdDraft("Could not verify the destination account. Check sign-in before sending this recovered draft.")
             return
+        }
+        guard !state.isExhausted, !accountCooldowns.isLimited(destAccount.id, at: currentNow) else {
+            holdDraft("This recovered draft was left unsent because the destination account is low on quota.")
+            return
+        }
+        if PlanLimitsReader.exposesLimits(destAccount.provider) {
+            guard let observed = state.usageObservedAt,
+                  observed <= currentNow.addingTimeInterval(AutoSwitchPolicy.maxClockSkewTolerance),
+                  currentNow.timeIntervalSince(observed) <= AutoSwitchPolicy.maxUsageAge,
+                  let peak = state.peakPercent, peak.isFinite, peak >= 0,
+                  peak < AutoSwitchPolicy.maxEligiblePeakPercent else {
+                holdDraft("Check the destination account’s quota before sending this recovered draft.")
+                return
+            }
         }
         if destAccount.provider == .codex, let expectedPrincipal = intent.destinationPrincipal {
             let directory = URL(fileURLWithPath: destThread.worktreePath ?? app.project(projectID)?.path ?? "", isDirectory: true)
             let matches = await app.providers.confirmsContinuationAccount(destAccount, matching: expectedPrincipal, directory: directory)
             guard matches else {
-                destination.rehearse(.notice(Notice(level: .warning, message: "Sign in to the assigned destination account before sending this recovered draft.")))
+                holdDraft("Sign in to the assigned destination account before sending this recovered draft.")
                 return
             }
         }

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses AutoSwitchPolicy, AccountCooldownTracker, AutoSwitchDraftBuilder, AutoContinue, AppModel, ThreadRuntime, and isolated multi-account Codex, Claude and Grok CLI fixtures.
- * [OUTPUT]: Verifies fallback selection, cooldowns, per-request hop limits, replay and ping-pong prevention, secret sanitization, settings persistence, same-thread transcript and sidebar continuity, checkpoint controls, multi-window reset timing, and lossless queued work across account handoffs.
+ * [OUTPUT]: Verifies fallback selection, cooldowns, per-request hop limits, Continue targets, recovered account and attachment checks, replay and ping-pong prevention, secret sanitization, settings persistence, same-thread transcript and sidebar continuity, checkpoint controls, multi-window reset timing, and lossless queued work across account handoffs.
  * [POS]: Covers unit and integration invariants for automatic account switching on provider usage limits.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -853,6 +853,129 @@ final class AutoSwitchAccountTests: XCTestCase {
     }
 
     @MainActor
+    func testRecoveredGrokHandoffRequiresConfirmedLoginEvenAfterCachedSuccess() async throws {
+        for sameThread in [true, false] {
+            let fixture = try MultiAccountFixture(accountSpecs: [("source", 100), ("next", 0)], provider: .grok)
+            defer { fixture.cleanUp() }
+            let app = fixture.app
+            let (source, intent) = try await savePendingHandoff(fixture, sameThread: sameThread)
+            let target = fixture.accounts[1]
+            if !sameThread {
+                let auth = try XCTUnwrap(app.providers.beginAccountRead(target, kind: .auth))
+                app.providers.recordAccountAuth(.signedIn("saved@example.test"), from: auth)
+            }
+            let recovery = AutoContinue(app: app, refreshAccounts: { provider in
+                XCTAssertEqual(provider, .grok)
+                guard let auth = app.providers.beginAccountRead(target, kind: .auth) else { return XCTFail() }
+                app.providers.recordAccountAuth(.unknown, from: auth)
+            })
+            await recovery.reconcile([source.threadID])
+            let destination = app.runtime(for: intent.destinationThreadID)
+            await destination.ensureLoaded()
+            XCTAssertTrue(destination.hasHandoffDraft)
+            XCTAssertTrue(destination.entries.contains {
+                if case .notice(let notice) = $0.item.content { return notice.level == .warning }
+                return false
+            })
+            XCTAssertEqual(destination.draft.text, intent.draftText)
+            XCTAssertTrue(destination.turns.allSatisfy { $0.status == .failed })
+            XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
+        }
+    }
+
+    @MainActor
+    func testRestartWithManualAttachmentsRequiresReviewWithoutSendingPartialPrompt() async throws {
+        for legacy in [false, true] {
+            let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 12)])
+            defer { fixture.cleanUp() }
+            let (source, intent) = try await savePendingHandoff(fixture, sameThread: false, attachments: true, legacy: legacy)
+            await fixture.app.autoContinue.reconcile([source.threadID])
+            let destination = fixture.app.runtime(for: intent.destinationThreadID)
+            await destination.ensureLoaded()
+            XCTAssertTrue(destination.hasHandoffDraft)
+            XCTAssertEqual(destination.draft.text, intent.draftText)
+            XCTAssertTrue(destination.draft.attachments.isEmpty)
+            XCTAssertTrue(destination.entries.contains {
+                if case .notice(let notice) = $0.item.content { return notice.message.localizedCaseInsensitiveContains("reattach") }
+                return false
+            })
+            await fixture.app.autoContinue.reconcile([source.threadID])
+            XCTAssertTrue(destination.turns.isEmpty)
+            XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
+        }
+    }
+
+    @MainActor
+    private func savePendingHandoff(
+        _ fixture: MultiAccountFixture, sameThread: Bool, attachments: Bool = false, legacy: Bool = false
+    ) async throws -> (ThreadRuntime, ContinuationHandoffIntent) {
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = false
+        app.settings.autoContinueAfterLimit = false
+        let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        app.updateThread(runtime.threadID) { $0.providerSessionID = "fixture-source" }
+        runtime.rehearseTurn("Review the migration")
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached"))
+        let stopped = await fixture.eventually { !runtime.isRunning }
+        XCTAssertTrue(stopped)
+        let owner = try XCTUnwrap(runtime.continuationOwner)
+        var checkpoint = ContinuationCheckpoint(
+            id: UUID(), sourceTurnID: try XCTUnwrap(runtime.turns.last?.id), provider: owner.provider,
+            accountID: owner.accountID, providerSessionID: owner.providerSessionID, waitDeadline: nil, expiresAt: nil
+        )
+        let draft = legacy ? "Objective: Review the migration\nFollow-up request: Inspect the 1 attached file and continue."
+                           : "Objective: Review the migration"
+        var intent = try XCTUnwrap(ContinuationHandoffIntent(
+            sourceThreadID: runtime.threadID, sourceCheckpointID: checkpoint.id,
+            destinationThreadID: sameThread ? runtime.threadID : UUID(),
+            destinationAccountID: fixture.accounts[1].id, destinationProvider: owner.provider,
+            draftText: draft, autoStart: true, visitedAccountIDs: [fixture.accounts[0].id]
+        ))
+        if attachments {
+            let data = try JSONEncoder().encode(intent)
+            var stored = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            stored["requiresAttachmentReview"] = legacy ? nil : true
+            intent = try JSONDecoder().decode(ContinuationHandoffIntent.self, from: JSONSerialization.data(withJSONObject: stored))
+        }
+        XCTAssertNotNil(checkpoint.approveHandoff(intent, expectedOwner: owner))
+        let saved = await runtime.writeContinuation(checkpoint, replacing: nil)
+        XCTAssertTrue(saved)
+        app.settings.autoSwitchAccountOnLimit = true
+        return (runtime, intent)
+    }
+
+    @MainActor
+    func testContinuePickerSkipsVisitedActiveAccountAndHonorsHopCap() async throws {
+        for capped in [false, true] {
+            let fixture = try MultiAccountFixture(accountSpecs: [("31", 2), ("82", 100), ("95", 20)])
+            defer { fixture.cleanUp() }
+            let app = fixture.app
+            let visited = [fixture.accounts[0].id] + (capped ? (1..<AutoSwitchPolicy.maxHopCount).map { _ in UUID() } : [])
+            try fixture.setUsagePercent(accountIndex: 1, percent: 10)
+            let runtime = try await recoverSameThreadSwitch(fixture, visited: visited)
+            app.selectedThreadID = runtime.threadID
+            app.providers.accounts.select(fixture.accounts[0].id)
+            for index in [0, 2] {
+                let account = fixture.accounts[index]
+                let auth = try XCTUnwrap(app.providers.beginAccountRead(account, kind: .auth))
+                app.providers.recordAccountAuth(.signedIn("user-\(index)@example.test"), from: auth)
+                let read = try XCTUnwrap(app.providers.beginAccountRead(account, kind: .usage))
+                let window = PlanLimits.Window(id: "5h", title: "Session", percent: index == 0 ? 2 : 20, resetsAt: nil)
+                app.providers.recordAccountUsage(PlanLimits(planName: nil, windows: [window]), from: read)
+            }
+            let target = LimitContinueTargetResolver.preferredTarget(
+                for: .codex, excluding: fixture.accounts[1].id, in: app
+            )
+            XCTAssertEqual(target?.id, capped ? nil : fixture.accounts[2].id)
+            app.providers.accounts.select(fixture.accounts[1].id)
+            let fallback = LimitContinueTargetResolver.preferredTarget(
+                for: .codex, excluding: fixture.accounts[1].id, in: app
+            )
+            XCTAssertEqual(fallback?.id, capped ? nil : fixture.accounts[2].id)
+        }
+    }
+
+    @MainActor
     func testReconcilePendingSameThreadSwitchStartsReplacementOnce() async throws {
         let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 12)])
         defer { fixture.cleanUp() }
@@ -1329,6 +1452,11 @@ final class AutoSwitchAccountTests: XCTestCase {
             return nil
         }.flatMap { $0 }
         XCTAssertEqual(sentAttachments, [attachment])
+        let intent = try XCTUnwrap(runtime.continuationCheckpoint?.approvedHandoff)
+        let encoded = try JSONEncoder().encode(intent)
+        let stored = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(stored["requiresAttachmentReview"] as? Bool, true)
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains(attachment.path))
     }
 
     @MainActor

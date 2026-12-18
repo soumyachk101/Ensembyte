@@ -1,6 +1,6 @@
 /**
  * [INPUT]: CLI-এর status, মডেল তালিকা, API key যাচাই আর ক্রেডিটের পাঠক।
- * [OUTPUT]: প্রোভাইডারভেদে যাচাই করা লগইন। অসম্পূর্ণ উত্তরকে unknown রাখে।
+ * [OUTPUT]: প্রোভাইডারভেদে যাচাই করা লগইন। Devin-এর স্পষ্ট স্ট্যাটাস আর Grok-এর পরিচয় বা টোকেন দেখে।
  * [POS]: ProviderRegistry আর অ্যাকাউন্টের নিজস্ব চেক একই নিয়মে লগইন বোঝে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -55,9 +55,11 @@ extension ProviderRegistry {
             guard let result = try? await Shell.run(executable, ["auth", "status"], environment: environment, timeout: 20) else {
                 return .unknown
             }
-            let text = TextCleanup.stripANSI(result.output + result.errorOutput)
-            if text.localizedCaseInsensitiveContains("not logged in") { return .signedOut }
-            guard result.succeeded, text.localizedCaseInsensitiveContains("logged in") else { return .unknown }
+            let text = TextCleanup.stripANSI(result.output + "\n" + result.errorOutput)
+            let prefix = #"(?im)^\s*(?:[✓✔✗✘✅❌]\s*)?(?:(?:status|error):\s*)?(?:you(?: are|'re) (?:currently )?)?"#
+            if text.range(of: prefix + #"not logged in\b"#, options: .regularExpression) != nil { return .signedOut }
+            guard result.succeeded,
+                  text.range(of: prefix + #"logged in\b"#, options: .regularExpression) != nil else { return .unknown }
             return .signedIn(Self.devinAccount(from: text))
         case .antigravity:
             return await AntigravitySession.authStatus(executable: executable, environment: environment)
@@ -100,13 +102,16 @@ extension ProviderRegistry {
             }
             guard !root.isEmpty else { return .signedOut }
             let entries = root.values.compactMap { $0 as? [String: Any] }
-            if let email = entries.lazy.compactMap({ $0["email"] as? String }).first(where: { !$0.isEmpty }) {
-                return .signedIn(email)
+            for field in ["email", "first_name"] {
+                if let name = entries.lazy.compactMap({ ($0[field] as? String)?.trimmed }).first(where: { !$0.isEmpty }) {
+                    return .signedIn(name)
+                }
             }
-            if let name = entries.lazy.compactMap({ $0["first_name"] as? String }).first(where: { !$0.isEmpty }) {
-                return .signedIn(name)
+            let tokenFields = ["access_token", "accessToken", "refresh_token", "refreshToken", "token", "api_key", "apiKey"]
+            let hasToken = entries.contains { entry in
+                tokenFields.contains { (entry[$0] as? String)?.trimmed.isEmpty == false }
             }
-            return entries.contains(where: { !$0.isEmpty }) ? .signedIn(nil) : .unknown
+            return hasToken ? .signedIn(nil) : .unknown
         case .deepseek, .meta, .zai:
             return .unknown
         }

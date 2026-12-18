@@ -1,7 +1,7 @@
 /**
- * [INPUT]: Uses Foundation identifiers and dates, provider account capabilities, and GitHubError redaction.
+ * [INPUT]: Uses TurnStatus, Foundation identifiers and dates, provider account capabilities, and GitHubError redaction.
  * [OUTPUT]: Persists continuation waits, send claims, and approved handoffs to a new thread or a replacement account on the source thread.
- * [POS]: Supplies source transitions and shared draft metadata for ThreadDocument.
+ * [POS]: Supplies ThreadDocument with source transitions and a review flag for attachments held only in memory.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -16,6 +16,7 @@ struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
     let destinationProvider: ProviderKind
     let draftText: String
     let autoStart: Bool
+    let requiresAttachmentReview: Bool
     let visitedAccountIDs: [UUID]
     let destinationPrincipal: ProviderAccountPrincipal?
 
@@ -23,12 +24,12 @@ struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case sourceThreadID, sourceCheckpointID, destinationThreadID, destinationAccountID
-        case destinationProvider, draftText, autoStart, visitedAccountIDs, destinationPrincipal
+        case destinationProvider, draftText, autoStart, requiresAttachmentReview, visitedAccountIDs, destinationPrincipal
     }
 
     init?(sourceThreadID: UUID, sourceCheckpointID: UUID, destinationThreadID: UUID,
           destinationAccountID: UUID, destinationProvider: ProviderKind, draftText: String,
-          autoStart: Bool = false, visitedAccountIDs: [UUID] = [],
+          autoStart: Bool = false, requiresAttachmentReview: Bool = false, visitedAccountIDs: [UUID] = [],
           destinationPrincipal: ProviderAccountPrincipal? = nil) {
         guard destinationThreadID != sourceThreadID || autoStart, destinationProvider.supportsAccounts,
               draftText.utf8.count <= 17_000,
@@ -44,6 +45,7 @@ struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
         self.destinationProvider = destinationProvider
         self.draftText = draftText
         self.autoStart = autoStart
+        self.requiresAttachmentReview = requiresAttachmentReview
         self.visitedAccountIDs = visitedAccountIDs
         self.destinationPrincipal = destinationPrincipal
     }
@@ -51,16 +53,25 @@ struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let autoStart = try container.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
+        let text = try container.decode(String.self, forKey: .draftText)
+        let source = try container.decode(UUID.self, forKey: .sourceThreadID)
+        let destination = try container.decode(UUID.self, forKey: .destinationThreadID)
+        // পুরনো ম্যানুয়াল হ্যান্ডঅফে শুধু অ্যাপের তৈরি বাক্যে ফাইলের সংখ্যা ছিল।
+        let review = try container.decodeIfPresent(Bool.self, forKey: .requiresAttachmentReview)
+            ?? (autoStart && source != destination && text.contains("Follow-up request: ")
+                && text.range(of: #" (?:\([1-9]\d* attached files?\)|Inspect the [1-9]\d* attached files? and continue\.)(?:\n|$)"#,
+                              options: .regularExpression) != nil)
         let visited = try container.decodeIfPresent([UUID].self, forKey: .visitedAccountIDs) ?? []
         let principal = try container.decodeIfPresent(ProviderAccountPrincipal.self, forKey: .destinationPrincipal)
         guard let intent = try Self(
-            sourceThreadID: container.decode(UUID.self, forKey: .sourceThreadID),
+            sourceThreadID: source,
             sourceCheckpointID: container.decode(UUID.self, forKey: .sourceCheckpointID),
-            destinationThreadID: container.decode(UUID.self, forKey: .destinationThreadID),
+            destinationThreadID: destination,
             destinationAccountID: container.decode(UUID.self, forKey: .destinationAccountID),
             destinationProvider: container.decode(ProviderKind.self, forKey: .destinationProvider),
-            draftText: container.decode(String.self, forKey: .draftText),
+            draftText: text,
             autoStart: autoStart,
+            requiresAttachmentReview: review,
             visitedAccountIDs: visited,
             destinationPrincipal: principal
         ) else {
@@ -80,6 +91,9 @@ struct ContinuationHandoffIntent: Codable, Equatable, Sendable {
         try container.encode(draftText, forKey: .draftText)
         if autoStart {
             try container.encode(true, forKey: .autoStart)
+        }
+        if requiresAttachmentReview || (autoStart && !continuesInSourceThread) {
+            try container.encode(requiresAttachmentReview, forKey: .requiresAttachmentReview)
         }
         if !visitedAccountIDs.isEmpty {
             try container.encode(visitedAccountIDs, forKey: .visitedAccountIDs)
@@ -238,9 +252,13 @@ struct ContinuationCheckpoint: Codable, Equatable, Sendable {
     }
 
     @discardableResult
-    mutating func complete(continuationTurnID: UUID, expectedOwner: Owner) -> Bool {
+    mutating func complete(continuationTurnID: UUID, expectedOwner: Owner, status: TurnStatus = .completed) -> Bool {
         guard state == .claimed(continuationTurnID: continuationTurnID), owner == expectedOwner else { return false }
-        state = .completed
+        switch status {
+        case .completed: state = .completed
+        case .failed: state = .cancelled
+        case .running, .interrupted: return false
+        }
         return true
     }
 

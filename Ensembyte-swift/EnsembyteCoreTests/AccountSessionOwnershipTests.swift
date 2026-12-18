@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses ThreadRuntime, AutoContinue, RuntimeSessionCoordinator, and local provider fixtures.
- * [OUTPUT]: Exercises account selection, session reuse, a pending reset wait, and retired startup completion.
+ * [OUTPUT]: Exercises account selection, session reuse, waiting and failed retries, queued handoffs and retired startup completion.
  * [POS]: Covers the account and session boundaries between app runtime and provider startup.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -11,6 +11,70 @@ import XCTest
 @testable import Ensembyte
 
 final class AccountSessionOwnershipTests: XCTestCase {
+    @MainActor
+    func testKnownFailedRetryReleasesOnlyItsClaimAndKeepsNextLimitEligible() async throws {
+        let fixture = try AccountFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await fixture.makeRuntime()
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        let owner = try XCTUnwrap(runtime.continuationOwner)
+        runtime.rehearseTurn("Original request")
+        await fixture.finishTurn(runtime)
+        let now = Date.now
+        var checkpoint = ContinuationCheckpoint(id: UUID(), sourceTurnID: try XCTUnwrap(runtime.turns.last?.id),
+            provider: owner.provider, accountID: owner.accountID, providerSessionID: owner.providerSessionID,
+            waitDeadline: now, expiresAt: now.addingTimeInterval(600), principal: owner.principal)
+        runtime.rehearseTurn(AutoContinue.continueMessage)
+        let retryID = try XCTUnwrap(runtime.turns.last?.id)
+        XCTAssertTrue(checkpoint.claim(continuationTurnID: retryID, at: now, expectedOwner: owner))
+        let claimed = await runtime.writeContinuation(checkpoint, replacing: nil)
+        XCTAssertTrue(claimed)
+        await fixture.finishTurn(runtime)
+        let durable = await Storage.readContinuation(runtime.threadID)
+        XCTAssertEqual(durable?.state, .cancelled)
+        await fixture.app.autoContinue.reconcile([runtime.threadID])
+        XCTAssertEqual(try fixture.sentTurns(forOriginal: true), 0)
+        runtime.rehearseTurn("Independent request")
+        fixture.app.autoContinue.noteLimit(runtime.threadID, resetsAt: now.addingTimeInterval(300))
+        XCTAssertTrue(fixture.app.autoContinue.shouldInterceptFailedTurnForLimit(runtime.threadID))
+        runtime.rehearse(.turnCompleted(status: .completed, error: nil, identity: nil))
+        let finished = await fixture.eventually { !runtime.isRunning }
+        XCTAssertTrue(finished)
+    }
+
+    @MainActor
+    func testSendNowLeavesBothQueuedPromptsWhileRecoveredAccountDraftNeedsReview() async throws {
+        let fixture = try AccountFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await fixture.makeRuntime()
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Source")
+        await fixture.finishTurn(runtime)
+        let owner = try XCTUnwrap(runtime.continuationOwner)
+        var checkpoint = ContinuationCheckpoint(id: UUID(), sourceTurnID: try XCTUnwrap(runtime.turns.last?.id),
+            provider: owner.provider, accountID: owner.accountID, providerSessionID: owner.providerSessionID,
+            waitDeadline: nil, expiresAt: nil, principal: owner.principal)
+        let intent = try XCTUnwrap(ContinuationHandoffIntent(sourceThreadID: runtime.threadID,
+            sourceCheckpointID: checkpoint.id, destinationThreadID: runtime.threadID,
+            destinationAccountID: fixture.replacementAccount.id, destinationProvider: owner.provider,
+            draftText: "Review this prompt", autoStart: true))
+        XCTAssertNotNil(checkpoint.approveHandoff(intent, expectedOwner: owner))
+        let saved = await runtime.writeContinuation(checkpoint, replacing: nil)
+        XCTAssertTrue(saved)
+        XCTAssertTrue(runtime.bindAutomaticHandoff(intent))
+        runtime.enqueueFollowUp(text: "First item", attachments: [])
+        runtime.enqueueFollowUp(text: "Second item", attachments: [])
+        let queued = runtime.followUps
+        XCTAssertEqual(queued.count, 2)
+        runtime.sendFollowUpNow(try XCTUnwrap(queued.first?.id))
+        await Task.yield()
+        XCTAssertEqual(runtime.followUps, queued)
+        XCTAssertEqual(runtime.draft.text, intent.draftText)
+        XCTAssertEqual(try fixture.sentTurns(forOriginal: false), 0)
+    }
+
     @MainActor
     func testRunningSessionKeepsItsOwnerAfterAccountSelectionChanges() async throws {
         let fixture = try AccountFixture()

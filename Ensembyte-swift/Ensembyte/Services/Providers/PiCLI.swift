@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Pi-এর কনফিগ ডিরেক্টরি, পরিবেশের কী আর CLI-এর RPC উত্তর।
  * [OUTPUT]: লগইন অবস্থা, মডেল তালিকা আর টুলের অনুমতি যাচাইয়ের এক্সটেনশন।
- * [POS]: রেজিস্ট্রি আর Pi সেশনের জন্য লগইন ও মডেল পড়ে। অপাঠ্য ফাইলকে অনিশ্চিত ধরে।
+ * [POS]: রেজিস্ট্রি আর Pi সেশনের জন্য লগইন ও মডেল পড়ে। শুধু পরিচিত লগইনের ধরন বা কী গ্রহণ করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -42,8 +42,10 @@ enum PiCLI {
             if let entries = JSONValue.parse(data)?.object {
                 if entries.isEmpty { fallback = .signedOut }
                 let providers = entries.compactMap { name, entry -> String? in
-                    guard !name.trimmed.isEmpty, entry.object?.isEmpty == false else { return nil }
-                    return name
+                    guard !name.trimmed.isEmpty else { return nil }
+                    let type = entry["type"]?.string
+                    let hasKey = ["key", "access", "refresh", "token"].contains { entry[$0]?.string?.trimmed.isEmpty == false }
+                    return type == "api_key" || type == "oauth" || hasKey ? name : nil
                 }
                 if !providers.isEmpty { return .signedIn(providers.sorted().joined(separator: ", ")) }
             }

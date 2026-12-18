@@ -1,7 +1,7 @@
 /**
  * [INPUT]: API কী, URLSession আর প্রোভাইডারের JSON উত্তর।
  * [OUTPUT]: মডেল তালিকা, লগইনের অবস্থা, ব্যবহার আর reset কার্ড।
- * [POS]: GLM-এর মিটার পড়ে। কার্ডের নিজস্ব সময়সীমা খালি হলে reset নিশ্চিত করে।
+ * [POS]: খরচের আগে চাবি, কার্ড ও মিটার আবার মেলায়। একই সময়সীমা খালি হলে reset নিশ্চিত করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -71,17 +71,21 @@ enum ZaiAPI {
     /// key is missing, rejected or the API is unreachable.
     static func planLimits(apiKey: String) async -> PlanLimits? {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return nil }
-        var request = URLRequest(url: quotaURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = JSONValue.parse(data) else { return nil }
-        guard json["code"]?.int == 200 || json["success"]?.bool == true else { return nil }
-        guard var limits = limits(from: json) else { return nil }
+        guard !key.isEmpty, var limits = await quota(apiKey: key, session: .shared) else { return nil }
         limits.resetCredits = await resetCredits(apiKey: key)
         return limits
+    }
+
+    private static func quota(apiKey: String, session: URLSession) async -> PlanLimits? {
+        var request = URLRequest(url: quotaURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await session.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = JSONValue.parse(data), json["success"]?.bool != false,
+              json["code"]?.int == 200 || (json["code"] == nil && json["success"]?.bool == true)
+        else { return nil }
+        return limits(from: json)
     }
 
     static func limits(from json: JSONValue) -> PlanLimits? {
@@ -108,7 +112,7 @@ enum ZaiAPI {
             }
             switch type {
             case "CREDIT_LIMIT", "TOKENS_LIMIT":
-                let unit = entry["unit"]?.int
+                let unit = exactInteger(entry["unit"])
                 let minutesPerUnit: Double? = switch unit {
                 case 3: 60
                 case 4: 1_440
@@ -157,36 +161,62 @@ enum ZaiAPI {
 
     /// The reset cards the account holds, one row per card: the 5-hour ones first, then
     /// the weekly ones. Nil when the list cannot be read, so the section stays hidden.
-    static func resetCredits(apiKey: String) async -> PlanLimits.ResetCredits? {
+    static func resetCredits(apiKey: String, session: URLSession = .shared) async -> PlanLimits.ResetCredits? {
         var request = URLRequest(url: resetListURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await session.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = JSONValue.parse(data), json["code"]?.int == 200,
+              let json = JSONValue.parse(data), json["code"]?.int == 200, json["success"]?.bool != false,
               let payload = json["data"] else { return nil }
         var credits: [PlanLimits.ResetCredit] = []
+        var seen = Set<String>()
+        var duplicates = Set<String>()
         for (key, type, title) in [("fiveHourResets", "FIVE_HOUR", "Resets the 5-hour limit"), ("weekResets", "WEEK", "Resets the weekly limit")] {
             for card in payload[key]?.array ?? [] {
-                guard card["available"]?.bool != false, let record = card["recordId"]?.int else { continue }
-                credits.append(PlanLimits.ResetCredit(
-                    id: "\(type):\(record)",
-                    title: title,
-                    detail: nil,
-                    expiresAt: card["expireTime"]?.string.flatMap(resetDate)
-                ))
+                guard let record = exactInteger(card["recordId"]) else { continue }
+                let id = "\(type):\(record)"
+                guard seen.insert(id).inserted else {
+                    duplicates.insert(id)
+                    continue
+                }
+                guard card["available"]?.bool == true else { continue }
+                let expiry: Date?
+                if let raw = card["expireTime"], !raw.isNull {
+                    guard let text = raw.string, let parsed = resetDate(text), parsed > .now else { continue }
+                    expiry = parsed
+                } else {
+                    expiry = nil
+                }
+                credits.append(.init(id: id, title: title, detail: nil, expiresAt: expiry))
             }
         }
+        credits.removeAll { duplicates.contains($0.id) }
         return PlanLimits.ResetCredits(availableCount: credits.count, credits: credits)
+    }
+
+    private static func exactInteger(_ value: JSONValue?) -> Int? {
+        guard let value else { return nil }
+        if case .double(let number) = value { return Int(exactly: number) }
+        return value.int
     }
 
     private static let resetMinutes = ["FIVE_HOUR": 300, "WEEK": 10_080]
 
-    /// Spends one card. The id is the `type:recordId` pair `resetCredits` built.
-    static func consumeResetCredit(apiKey: String, creditID: String) async throws -> PlanLimits.ResetOutcome {
-        let parts = creditID.split(separator: ":", maxSplits: 1).map(String.init)
-        guard parts.count == 2, resetMinutes[parts[0]] != nil, let record = Int(parts[1]) else {
-            throw ResetCreditError.unknownOutcome
+    // শুধু দেখানো কার্ডের বর্তমান তথ্য মিললে খরচ করি। চাবি বদলালে চলতি অনুরোধ বাতিল।
+    @MainActor
+    static func consumeResetCredit(
+        apiKey: String, creditID: String, session: URLSession = .shared, isCurrent: @MainActor () -> Bool
+    ) async throws -> PlanLimits.ResetOutcome {
+        let parts = creditID.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        guard !apiKey.trimmed.isEmpty, parts.count == 2, resetMinutes[parts[0]] != nil, let record = Int(parts[1]),
+              !Task.isCancelled, isCurrent(),
+              let limits = await quota(apiKey: apiKey, session: session),
+              resetWindow(limits, resetType: parts[0]) != nil,
+              !Task.isCancelled, isCurrent(),
+              let fresh = await resetCredits(apiKey: apiKey, session: session),
+              fresh.canUse(creditID, at: .now), !Task.isCancelled, isCurrent() else {
+            throw ResetCreditError.rejected("Could not verify this Z.ai reset. Refresh usage and try again.")
         }
         var request = URLRequest(url: resetUseURL, timeoutInterval: 20)
         request.httpMethod = "POST"
@@ -200,18 +230,19 @@ enum ZaiAPI {
             "requestId": .string(UUID().uuidString.lowercased()),
         ])
         request.httpBody = body.data()
-        let (data, _) = try await URLSession.shared.data(for: request)
-        guard let json = JSONValue.parse(data) else { throw ResetCreditError.unknownOutcome }
-        guard json["code"]?.int == 200, json["success"]?.bool == true else {
-            throw ResetCreditError.rejected(json["msg"]?.string ?? "Z.ai declined the reset.")
+        let (data, response) = try await session.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, let json = JSONValue.parse(data),
+              json["code"]?.int == 200, json["success"]?.bool == true else {
+            throw ResetCreditError.rejected("Z.ai did not confirm this reset. Refresh usage before trying again.")
         }
+        guard isCurrent(), !Task.isCancelled else { return .pending }
         // The meters lag the reset: re-read and confirm the window actually cleared instead of
         // a fixed sleep, so the UI is not handed a stale "reset" before the meter moved.
-        return await confirmReset(apiKey: apiKey, resetType: parts[0])
+        return await confirmReset(apiKey: apiKey, resetType: parts[0], session: session)
     }
 
     // কার্ড নেওয়ার পর মিটার দেরিতে বদলাতে পারে। সিদ্ধান্ত না পাওয়া পর্যন্ত অপেক্ষা করি।
-    static func confirmReset(apiKey: String, resetType: String? = nil) async -> PlanLimits.ResetOutcome {
+    static func confirmReset(apiKey: String, resetType: String? = nil, session: URLSession = .shared) async -> PlanLimits.ResetOutcome {
         let maxAttempts = 6
         let delaySeconds: Double = 2
         for attempt in 0..<maxAttempts {
@@ -219,7 +250,7 @@ enum ZaiAPI {
                 try? await Task.sleep(for: .seconds(delaySeconds))
                 if Task.isCancelled { break }
             }
-            guard let limits = await ZaiAPI.planLimits(apiKey: apiKey) else { continue }
+            guard let limits = await quota(apiKey: apiKey, session: session) else { continue }
             if let resetType {
                 if isWindowCleared(limits, resetType: resetType) { return .reset }
             } else if isWindowCleared(limits) {
@@ -229,10 +260,14 @@ enum ZaiAPI {
         return .pending
     }
 
-    static func isWindowCleared(_ limits: PlanLimits, resetType: String) -> Bool {
-        guard let minutes = resetMinutes[resetType] else { return false }
+    private static func resetWindow(_ limits: PlanLimits, resetType: String) -> PlanLimits.Window? {
+        guard let minutes = resetMinutes[resetType] else { return nil }
         let matching = limits.windows.filter { $0.id.hasPrefix("credit-\(minutes)-") }
-        guard matching.count == 1, let meter = matching.first else { return false }
+        return matching.count == 1 ? matching.first : nil
+    }
+
+    static func isWindowCleared(_ limits: PlanLimits, resetType: String) -> Bool {
+        guard let meter = resetWindow(limits, resetType: resetType) else { return false }
         return isCleared(meter.percent)
     }
 

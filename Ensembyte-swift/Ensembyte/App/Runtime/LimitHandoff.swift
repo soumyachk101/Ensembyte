@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses the source checkpoint identity, approved user text, and a read-only Git summary.
+ * [INPUT]: Uses the source checkpoint identity, approved user text, a read-only Git summary and whether files must be reattached on recovery.
  * [OUTPUT]: Builds a bounded draft and binds it to the approved destination in an unsent or auto-start handoff intent.
  * [POS]: Converts the runtime handoff preview into the data Core can persist and restore.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -16,7 +16,7 @@ struct LimitHandoff: Sendable {
 
     func intent(to accountID: UUID, destinationThreadID: UUID, objective: String, remaining: String,
                 sourceProviderSessionID: String, accountHomePaths: [String] = [],
-                autoStart: Bool = false, visitedAccountIDs: [UUID] = [],
+                autoStart: Bool = false, requiresAttachmentReview: Bool = false, visitedAccountIDs: [UUID] = [],
                 destinationPrincipal: ProviderAccountPrincipal? = nil) -> ContinuationHandoffIntent? {
         guard accountID != sourceAccountID,
               !sourceProviderSessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -26,6 +26,7 @@ struct LimitHandoff: Sendable {
             draftText: draft(objective: objective, remaining: remaining,
                              excluding: [sourceProviderSessionID] + accountHomePaths),
             autoStart: autoStart,
+            requiresAttachmentReview: requiresAttachmentReview,
             visitedAccountIDs: visitedAccountIDs,
             destinationPrincipal: destinationPrincipal)
     }

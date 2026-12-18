@@ -3,7 +3,7 @@
 
 - ACPSession.swift drives ACP sessions. It distinguishes effort scales from switches and orders catalog values through Core's EffortScale.
 - APIKeychain.swift isolates native provider credential access in Keychain.
-- AntigravitySession.swift groups model variants and supplies supported effort flags at launch.
+- AntigravitySession.swift separates model-group buckets, distinguishes login prompts from helper errors and supplies effort flags at launch.
 - CLIUpdates.swift resolves the package owner and provider CLI update command.
 - ClaudeSession.swift launches Claude Code with stream JSON, effort and tool permissions.
 - CodexSession+Limits.swift Codex-এর অনুমতি, workspace-এর হ্যাশ, ব্যবহারের সময়সীমা আর reset ক্রেডিট আলাদা করে।
@@ -18,10 +18,10 @@
 - MetaSession.swift maps per-model effort into Meta chat requests.
 - NativeFileTools.swift scopes native tool reads and edits to permitted workspace paths.
 - OmpCLI.swift reads the omp catalog and prepares local session support files.
-- OmpPlanLimits.swift omp-এর সাম্প্রতিক রিপোর্ট থেকে সসীম কোটা আর মেয়াদ পড়ে।
+- OmpPlanLimits.swift একই ইমেলের পৃথক অ্যাকাউন্ট আর সময়সীমার জন্য আলাদা মিটার তৈরি করে।
 - OmpSession.swift drives the persistent omp RPC session and selects thinking levels.
 - OpenAICompatibleSession.swift প্রতি অনুরোধের আগে চাবি বদলেছে কি না দেখে। HTTP আর SSE থেকে টুল, লগইন আর বিলিংয়ের ফল দেয়।
-- PiCLI.swift reads the Pi catalog and prepares the tool approval extension.
+- PiCLI.swift recognizes Pi login records, reads the Pi catalog and prepares the tool approval extension.
 - PiPlanLimits.swift Pi-এর প্রোভাইডারভেদে আলাদা উইন্ডো আর reset সময় দেয়।
 - PiSession.swift drives the Pi RPC session and selects thinking levels.
 - PlanLimits.swift কোটার সময়সীমা আর ব্যবহারযোগ্য reset আলাদা করে। ResetBinding-এ মালিক, workspace আর চাবির সংস্করণ রাখে।
@@ -29,14 +29,14 @@
 - ProviderAccountStore.swift CLI হোম আলাদা করে। অ্যাকাউন্টের পরিচয় মিললে নিজের হোম থেকে পুরোনো লক আর IPC লিংক সরায়।
 - ProviderCredits.swift DeepSeek আর Command Code-এর ব্যালান্স পড়ে। অবৈধ সংখ্যা থেকে শূন্য ব্যালান্স বানায় না।
 - ProviderRegistry+Accounts.swift একই অ্যাকাউন্টের চেক একত্র করে। নতুন লগইনের আগে পুরোনো চেক থামায়। আংশিক উত্তরে workspace-এর নিষেধ রাখে।
-- ProviderRegistry+Auth.swift CLI-এর লগইন আলাদা করে যাচাই করে। ProviderMeterReads থেকে API-এর পরিচয়, কোটা আর ব্যালান্স পড়ে।
+- ProviderRegistry+Auth.swift প্রতিটি CLI-তে লগইনের প্রমাণ চায়। Grok-এর পরিচয় বা টোকেন আর Devin-এর সরাসরি স্ট্যাটাস পড়ে। ProviderMeterReads থেকে API-এর পরিচয়, কোটা আর ব্যালান্স পড়ে।
 - ProviderRegistry+CLIUpdates.swift coordinates provider CLI update discovery and installation.
 - ProviderRegistry.swift দেখানো অ্যাকাউন্টে reset যাচাই করে। চাবি বদলালে আগের সেশন, মডেল আর মিটারের ফল বাতিল করে। Codex তালিকায় অনুপস্থিত Astra যোগ করে।
 - ProviderSession.swift defines session configuration, turn input and provider events.
 - SessionSupport.swift tracks streamed message identifiers and pre-edit file contents.
 - TextGeneration.swift requests titles and commit messages without tools.
 - UsageLimitSignal.swift লগইন ব্যর্থতা, workspace ক্রেডিট আর ব্যক্তিগত কোটা আলাদা করে। রিসেটের সময় পড়ে।
-- ZaiAPI.swift GLM-এর মডেল, কোটা আর reset কার্ড পড়ে। নির্দিষ্ট মেয়াদের মিটার থেকে reset নিশ্চিত করে।
+- ZaiAPI.swift GLM-এর মডেল, কোটা আর reset কার্ড পড়ে। খরচের আগে বর্তমান কার্ড, চাবি আর সময়সীমা মেলায়। নির্বাচিত মিটার থেকে reset নিশ্চিত করে।
 - ZaiSession.swift applies GLM thinking and token limits to chat requests.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

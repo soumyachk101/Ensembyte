@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses XCTest and the Core checkpoint and thread document models.
- * [OUTPUT]: Verifies checkpoint persistence, claim eligibility, and recovery.
+ * [OUTPUT]: Verifies checkpoint persistence, claim eligibility, terminal failure and uncertain recovery.
  * [POS]: Exercises the persisted continuation state through the thread document boundary.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -133,6 +133,23 @@ final class ContinuationCheckpointTests: XCTestCase {
                        .recoveryRequired(continuationTurnID: continuationTurnID))
         XCTAssertFalse(restored.claim(continuationTurnID: UUID(), at: deadline, expectedOwner: owner))
         XCTAssertFalse(restored.cancel(expectedOwner: owner))
+    }
+
+    func testOnlyConfirmedFailureOfTheClaimedTurnCanRetireItWithoutReplay() throws {
+        var claimed = checkpoint()
+        let wrong = ContinuationCheckpoint.Owner(provider: owner.provider, accountID: UUID(),
+                                                  providerSessionID: owner.providerSessionID)
+        XCTAssertFalse(claimed.complete(continuationTurnID: continuationTurnID, expectedOwner: owner, status: .failed))
+        XCTAssertTrue(claimed.claim(continuationTurnID: continuationTurnID, at: deadline, expectedOwner: owner))
+        XCTAssertFalse(claimed.complete(continuationTurnID: continuationTurnID, expectedOwner: wrong, status: .failed))
+        XCTAssertFalse(claimed.complete(continuationTurnID: UUID(), expectedOwner: owner, status: .failed))
+        XCTAssertFalse(claimed.complete(continuationTurnID: continuationTurnID, expectedOwner: owner, status: .running))
+        XCTAssertFalse(claimed.complete(continuationTurnID: continuationTurnID, expectedOwner: owner, status: .interrupted))
+        XCTAssertEqual(claimed.state, .claimed(continuationTurnID: continuationTurnID))
+        XCTAssertTrue(claimed.complete(continuationTurnID: continuationTurnID, expectedOwner: owner, status: .failed))
+        let restored = try XCTUnwrap(roundTrip(document(checkpoint: claimed)).continuationCheckpoint)
+        XCTAssertEqual(restored.state, .cancelled)
+        XCTAssertEqual(restored.decision(at: deadline, expectedOwner: owner), .ineligible)
     }
 
     func testCompletionRequiresMatchingClaimAndPreventsRedispatch() throws {

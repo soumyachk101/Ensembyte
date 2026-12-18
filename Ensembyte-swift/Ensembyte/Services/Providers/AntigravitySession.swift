@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Antigravity CLI-এর স্ট্রিম, মডেলের TSV আর কোটার উত্তর।
  * [OUTPUT]: চ্যাট ইভেন্ট, মডেল, effort, লগইনের অবস্থা, যাচাই করা ব্যবহার আর অবশিষ্ট ক্রেডিট।
- * [POS]: চ্যাট আর রেজিস্ট্রি একই লগইন ত্রুটি শনাক্ত করে। কেবল stdout-এর মডেল সারি লগইন নিশ্চিত করে।
+ * [POS]: চ্যাট আর রেজিস্ট্রি একই লগইন ত্রুটি শনাক্ত করে। মডেল গ্রুপ আর বাকেট মিলে কোটার পরিচয় নির্ধারণ করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -399,9 +399,11 @@ final class AntigravitySession: ProviderSession {
         let lowered = text.lowercased()
         let messages = [
             "authentication required", "not signed in", "unauthenticated", "not logged in",
-            "login required", "sign-in required", "please sign in", "please log in", "run agy login"
+            "login required", "sign-in required", "please sign in", "please log in"
         ]
-        guard messages.contains(where: lowered.contains) else { return nil }
+        let prompt = #"(?m)^\s*(?:error:\s*)?(?:please )?run ['\x60"]?agy login['\x60"]?(?:[.!]|\s+to\b|\s*$)"#
+        guard messages.contains(where: lowered.contains)
+            || lowered.range(of: prompt, options: .regularExpression) != nil else { return nil }
         return "Antigravity is not signed in. Run `agy` once in Terminal to sign in."
     }
 
@@ -588,13 +590,18 @@ final class AntigravitySession: ProviderSession {
     /// panel's percent is the complement.
     static func parseUsage(_ data: JSONValue?, fallback response: String?) -> [PlanLimits.Window] {
         var windows: [PlanLimits.Window] = []
+        var occurrences: [String: Int] = [:]
         for group in data?["groups"]?.array ?? [] {
             let groupName = group["name"]?.string ?? "Models"
+            let groupID = group["id"]?.string ?? groupName
             for bucket in group["buckets"]?.array ?? [] {
                 guard let remaining = bucket["remaining_fraction"]?.double, (0...1).contains(remaining) else { continue }
+                let name = bucket["name"]?.string ?? "Limit"
+                let key = "\(groupID)|\(groupName)|\(bucket["id"]?.string ?? "")|\(name)"
+                occurrences[key, default: 0] += 1
                 windows.append(PlanLimits.Window(
-                    id: bucket["id"]?.string ?? "\(groupName)-\(windows.count)",
-                    title: "\(groupName) · \(bucket["name"]?.string ?? "Limit")",
+                    id: "\(key)|\(occurrences[key, default: 0])",
+                    title: "\(groupName) · \(name)",
                     percent: (1 - remaining) * 100,
                     resetsAt: bucket["reset_time"]?.string.flatMap(PlanLimitsReader.parseDate)
                 ))

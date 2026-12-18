@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses provider sessions, account-scoped failures on dispatch, completion and exit, EffortScale, lifecycle gates, DiskWriter, and workspace services.
  * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, retains checkpoint controls, scopes account visits to one request and commits only fully merged queued work on automatic failover, dispatches project-scoped manual handoffs with attachments, forwards auto-merge verification requirements into Hydra head report turns, and scopes Mission Control actions to the displayed goal.
- * [POS]: Rechecks the credential revision before session reuse and dispatch. Binds native effort at launch and dispatch. Restricts guided effort to ordinary outbound prompts. Delegates event admission to lifecycle gates.
+ * [POS]: Protects queued work during handoff recovery. Retires confirmed failed claims. Checks credentials before reuse and dispatch. Binds native effort and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -1449,6 +1449,10 @@ final class ThreadRuntime {
     func sendFollowUpNow(_ id: UUID) {
         guard !isReverting else { return }
         guard let index = followUps.firstIndex(where: { $0.id == id }) else { return }
+        guard !hasHandoffDraft else {
+            app?.showToast("Review or discard the recovered draft before sending a queued message.")
+            return
+        }
         var start = index
         if let bundle = followUps[index].bundleID {
             while start > 0, followUps[start - 1].bundleID == bundle { start -= 1 }
@@ -4005,9 +4009,9 @@ final class ThreadRuntime {
             setProviderInterruption(nil, for: turnID)
         }
         settleTodos(status, turnID: turnID)
-        if status == .completed, let previous = continuationCheckpoint, let owner = continuationOwner {
+        if let previous = continuationCheckpoint, let owner = continuationOwner {
             var checkpoint = previous
-            if checkpoint.complete(continuationTurnID: turnID, expectedOwner: owner) {
+            if checkpoint.complete(continuationTurnID: turnID, expectedOwner: owner, status: status) {
                 _ = await writeContinuation(checkpoint, replacing: previous)
             }
         }
@@ -6009,6 +6013,7 @@ final class ThreadRuntime {
     }
 
     private var nextAutomaticFollowUpIndex: Int? {
+        guard !hasHandoffDraft else { return nil }
         if thread?.hydra?.graphTaskID != nil { return hydraGraphFollowUpPolicy.nextIndex(in: followUps) }
         return followUps.indices.first
     }

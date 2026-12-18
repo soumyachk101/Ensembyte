@@ -1,6 +1,6 @@
 /**
  * [INPUT]: অস্থায়ী CLI, কৃত্রিম লগইন আর ব্যর্থ অনুরোধের বার্তা।
- * [OUTPUT]: প্রতিটি প্রোভাইডারের সাইন-ইন, ব্যবহার, ক্রেডিট আর অ্যাকাউন্ট বদলের সীমা যাচাই করে।
+ * [OUTPUT]: CLI-এর অসম্পূর্ণ লগইন, প্রোভাইডারের সাইন-ইন, ব্যবহার, ক্রেডিট আর অ্যাকাউন্ট বদলের সীমা যাচাই করে।
  * [POS]: ProviderRegistry থেকে ভুল অ্যাকাউন্টে তথ্য যাওয়া পরীক্ষা করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -53,7 +53,11 @@ final class ProviderBoundaryTests: XCTestCase {
             (.cursor, "Logged in as dev\nConnection failed", 1, .unknown),
             (.cursor, "Not logged in", 1, .signedOut),
             (.devin, "Logged in\nName: Dev", 0, .signedIn("Dev")),
+            (.devin, "Logged in as dev", 0, .signedIn(nil)),
+            (.devin, "Status: Logged in\nName: Dev", 0, .signedIn("Dev")),
             (.devin, "Unable to determine whether logged in", 1, .unknown),
+            (.devin, "Unable to determine whether logged in", 0, .unknown),
+            (.devin, "Cannot tell if user is not logged in", 1, .unknown),
             (.devin, "Not logged in", 1, .signedOut),
             (.opencode, "│  ● OpenCode api\n│  ● OpenCode Go oauth", 0, .signedIn("OpenCode")),
             (.opencodeGo, "│  ● OpenCode api\n│  ● OpenCode Go oauth", 0, .signedIn("OpenCode Go")),
@@ -79,6 +83,13 @@ final class ProviderBoundaryTests: XCTestCase {
         let file = root.directory.appending(path: "auth.json")
         for (body, expected): (String, ProviderStatus.Auth) in [
             ("{}", .signedOut), ("{", .unknown), (#"{"version":1}"#, .unknown),
+            (#"{"metadata":{"version":1}}"#, .unknown),
+            (#"{"default":{"error":"timeout"}}"#, .unknown),
+            (#"{"default":{"email":" ","first_name":" ","access_token":" "}}"#, .unknown),
+            (#"{"default":{"access_token":true}}"#, .unknown),
+            (#"{"default":{"access_token":"redacted"}}"#, .signedIn(nil)),
+            (#"{"default":{"token":"redacted"}}"#, .signedIn(nil)),
+            (#"{"default":{"first_name":"Dev"}}"#, .signedIn("Dev")),
             (#"{"default":{"email":"dev@example.test"}}"#, .signedIn("dev@example.test"))
         ] {
             try Data(body.utf8).write(to: file)

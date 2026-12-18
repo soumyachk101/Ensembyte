@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Reads the active limit checkpoint, stopped thread state, and confirmed account checks with headroom from AppModel.
+ * [INPUT]: Reads the active limit checkpoint, visited accounts for the displayed thread and confirmed account checks from AppModel.
  * [OUTPUT]: Renders one-click continuation onto healthy accounts, wait cancellation, pre-populated handoff approval, and the composer limit banner.
  * [POS]: চলতি নোটিশ আর কম্পোজারেই অ্যাকাউন্ট বদলের নিয়ন্ত্রণ দেখায়।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -25,10 +25,15 @@ enum LimitContinueTargetResolver {
     }
 
     @MainActor
-    static func preferredTarget(for provider: ProviderKind, excluding sourceAccountID: UUID?, in model: AppModel) -> ProviderAccount? {
+    static func preferredTarget(
+        for provider: ProviderKind, excluding sourceAccountID: UUID?, in model: AppModel, threadID: UUID? = nil
+    ) -> ProviderAccount? {
+        let runtime = (threadID ?? model.selectedThreadID).flatMap { model.existingRuntime(for: $0) }
+        let visited = runtime?.thread?.providerAccountID == sourceAccountID ? runtime?.handoffVisitedAccountIDs ?? [] : []
+        guard visited.count < AutoSwitchPolicy.maxHopCount else { return nil }
         let targets = eligibleTargets(for: provider, excluding: sourceAccountID, in: model)
         if let active = model.providers.accounts.activeAccount(for: provider),
-           targets.contains(where: { $0.id == active.id }) {
+           !visited.contains(active.id), targets.contains(where: { $0.id == active.id }) {
             let state = model.providers.accountState(active.id)
             let exposesLimits = PlanLimitsReader.exposesLimits(provider)
             if !exposesLimits {
@@ -44,7 +49,7 @@ enum LimitContinueTargetResolver {
         return model.providers.healthyAlternateAccount(
             for: provider,
             excluding: sourceAccountID,
-            coolingDown: { model.autoContinue.isAccountLimited($0) }
+            coolingDown: { visited.contains($0) || model.autoContinue.isAccountLimited($0) }
         )
     }
 }
@@ -86,7 +91,7 @@ struct LimitHandoffActions: View {
 
     private var preferredTarget: ProviderAccount? {
         guard let activeProvider else { return nil }
-        return LimitContinueTargetResolver.preferredTarget(for: activeProvider, excluding: sourceAccountID, in: model)
+        return LimitContinueTargetResolver.preferredTarget(for: activeProvider, excluding: sourceAccountID, in: model, threadID: threadID)
     }
 
     private var canContinueStoppedThread: Bool {
@@ -94,7 +99,7 @@ struct LimitHandoffActions: View {
               let runtime, let thread,
               !thread.isHydraHead, !thread.isArchived,
               !model.autoContinue.hasActiveHydraTeam(threadID) else { return false }
-        return runtime.lastTurnHitLimit && !targets.isEmpty
+        return runtime.lastTurnHitLimit && preferredTarget != nil
     }
 
     var body: some View {
@@ -244,7 +249,8 @@ struct LimitContinueBanner: View {
         LimitContinueTargetResolver.preferredTarget(
             for: thread.provider,
             excluding: sourceAccountID,
-            in: model
+            in: model,
+            threadID: thread.id
         )
     }
 
@@ -288,7 +294,7 @@ struct LimitContinueBanner: View {
                 .controlSize(.small)
                 .disabled(working || model.autoContinue.isHandoffInFlight(for: thread.id))
             } else {
-                Text("Usage limit reached on \(sourceTitle). No healthy alternate account has headroom right now.")
+                Text("Usage limit reached on \(sourceTitle). No eligible account is available for this continuation.")
                     .font(.system(.caption))
                     .foregroundStyle(Chrome.secondaryText)
                     .lineLimit(2)

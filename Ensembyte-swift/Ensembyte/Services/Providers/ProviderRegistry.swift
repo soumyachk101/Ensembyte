@@ -1,6 +1,6 @@
 /**
  * [INPUT]: প্রোভাইডারের সেটিংস, CLI, API আর অ্যাকাউন্টের নিজস্ব পরিবেশ।
- * [OUTPUT]: ইনস্টলেশনের অবস্থা, মডেল, ব্যবহার আর নির্দিষ্ট অ্যাকাউন্টে reset।
+ * [OUTPUT]: ইনস্টলেশনের অবস্থা, মডেল, ব্যবহার আর যাচাই করা অ্যাকাউন্ট ও চাবির জন্য reset।
  * [POS]: অ্যাকাউন্টের তথ্য ProviderRegistry+Accounts থেকে নেয়। চাবি বদলালে আগের API-এর তথ্য আর চলতি চেক বাতিল করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -1032,7 +1032,11 @@ final class ProviderRegistry {
                   unscopedPlanLimits[.zai]?.resetCredits?.canUse(creditID, at: .now) == true else {
                 throw ResetCreditError.rejected("Refresh this account before using a reset.")
             }
-            let outcome = try await ZaiAPI.consumeResetCredit(apiKey: apiKey, creditID: creditID)
+            let outcome = try await ZaiAPI.consumeResetCredit(apiKey: apiKey, creditID: creditID) {
+                self.credentialRevision(for: .zai) == displayed.revision &&
+                self.unscopedPlanLimits[.zai]?.resetBinding == displayed &&
+                self.unscopedPlanLimits[.zai]?.resetCredits?.canUse(creditID, at: .now) == true
+            }
             guard credentialRevision(for: .zai) == displayed.revision else { return outcome }
             clearMeters(.zai)
             refreshPlanLimits(.zai, force: true)

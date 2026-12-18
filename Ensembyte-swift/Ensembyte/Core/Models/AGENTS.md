@@ -4,7 +4,7 @@
 - AntiSlopPolicy.swift defines output style guidance for provider prompts.
 - AutoSwitchPolicy.swift selects eligible fallback accounts (enforcing headroom and backend limit-reached flags), tracks rate-limit cooldowns, and builds sanitized hop chains with follow-up, attachment-count, and unmerged-checkout awareness without ping-pong loops.
 - Browser.swift validates browser addresses and routes links to the browser panel.
-- ContinuationCheckpoint.swift records account-bound waits and send claims. Manual handoffs name a destination thread. Automatic handoffs can retain the source thread ID.
+- ContinuationCheckpoint.swift records account-bound waits, outcomes of claimed turns and whether the user must reattach files after recovery. Manual handoffs name a destination thread. Automatic handoffs can retain the source thread ID.
 - EffortScale.swift orders distinct provider levels through Max, Ultra and Persistent. It separates an unknown default from a selection and scopes Quick or Thorough guidance to ordinary prompts.
 - FileChangeSummary.swift counts file changes for turn summaries.
 - GitHub.swift defines GitHub resource, authentication, pre-compiled redaction rules, and safe error models.
