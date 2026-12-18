@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses provider sessions, account-scoped failures on dispatch, completion and exit, EffortScale, lifecycle gates, DiskWriter, and workspace services.
  * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, retains checkpoint controls, scopes account visits to one request and commits only fully merged queued work on automatic failover, dispatches project-scoped manual handoffs with attachments, forwards auto-merge verification requirements into Hydra head report turns, and scopes Mission Control actions to the displayed goal.
- * [POS]: Protects queued work during handoff recovery. Retires confirmed failed claims. Checks credentials before reuse and dispatch. Binds native effort and delegates event admission to lifecycle gates.
+ * [POS]: Protects queued work and edited drafts until the handoff turn is durably recorded. Retires confirmed failed claims. Checks credentials before reuse and dispatch. Binds native effort and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -238,6 +238,7 @@ final class ThreadRuntime {
     private(set) var continuationCheckpoint: ContinuationCheckpoint?
     private(set) var handoffVisitedAccountIDs: [UUID] = []
     private var persistedHandoffDraft: ContinuationHandoffIntent?
+    @ObservationIgnored private var stagedHandoffDraft: ComposerDraft?
     private(set) var lastLimitSelectionGeneration: UInt64 = 0
     private(set) var isContinuingStoppedThread = false
     @ObservationIgnored private var dispatchingHandoff: ContinuationHandoffIntent?
@@ -776,11 +777,10 @@ final class ThreadRuntime {
         }
         if let handoff = document.handoffDraft, handoff.destinationThreadID == threadID,
            thread?.providerAccountID == handoff.destinationAccountID, thread?.provider == handoff.destinationProvider {
-            persistedHandoffDraft = handoff
+            stageHandoffDraft(handoff)
             if !handoff.visitedAccountIDs.isEmpty {
                 handoffVisitedAccountIDs = handoff.visitedAccountIDs
             }
-            if draft.isEmpty { draft.text = handoff.draftText }
         }
         followUps = document.followUps.filter { !$0.isEmpty } + followUps
         hydraMerges = document.hydraMerges + hydraMerges
@@ -1243,6 +1243,7 @@ final class ThreadRuntime {
         guard await DiskWriter.shared.clearHandoffDraft(intent) else { return false }
         if persistedHandoffDraft == intent {
             persistedHandoffDraft = nil
+            stagedHandoffDraft = nil
             if intent.continuesInSourceThread, continuationCheckpoint?.approvedHandoff == intent {
                 continuationCheckpoint = nil
             }
@@ -1746,9 +1747,11 @@ final class ThreadRuntime {
                 return
             }
         }
-        let inPlaceHandoff = persistedHandoffDraft.flatMap { $0.continuesInSourceThread ? $0 : nil }
-        if let inPlaceHandoff {
-            guard canSendHandoffTurn(inPlaceHandoff), followUps == mergedFollowUps, followUpEdit == nil else {
+        // শেষ অপেক্ষার পর ড্রাফট আর কিউ দুটোই মিলিয়ে নিয়ে একই লেখায় টার্নটি সংরক্ষণ করি।
+        let handoffToClaim = handoff ?? persistedHandoffDraft.flatMap { $0.continuesInSourceThread ? $0 : nil }
+        if let handoffToClaim {
+            guard canSendHandoffTurn(handoffToClaim, automatic: handoff != nil),
+                  followUps == mergedFollowUps, followUpEdit == nil else {
                 if handoff != nil {
                     appendNotice(.warning, "Your queued work changed. Review the unsent account handoff before continuing.")
                 }
@@ -1775,7 +1778,7 @@ final class ThreadRuntime {
         if let continuationTurnID { turn.id = continuationTurnID }
         let userItem = TimelineItem(turnID: turn.id, content: .user(UserMessage(text: text, attachments: attachments, hydraHeads: hydraHeads, hydraBrief: hydraBrief ? true : nil, isPausedResume: isPausedResume ? true : nil)))
         turn.userItemID = userItem.id
-        if let inPlaceHandoff, !claimHandoffTurn(turn, userItem: userItem, consuming: inPlaceHandoff) {
+        if let handoffToClaim, !claimHandoffTurn(turn, userItem: userItem, consuming: handoffToClaim) {
             if draft.isEmpty { draft = ComposerDraft(text: text, attachments: attachments) }
             app.showToast("The account continuation could not be saved for sending.")
             return
@@ -1783,7 +1786,7 @@ final class ThreadRuntime {
         // কেবল সফল টার্নের পর সরাসরি পাঠানো অনুরোধে নতুন হিসাব শুরু হয়।
         // বর্তমান অ্যাকাউন্ট রাখলে পুরনো বার্তার আইডি আর ফরওয়ার্ড করা প্রসঙ্গ সুরক্ষিত থাকে।
         if let completedTurnID, turns.last?.id == completedTurnID, turns.last?.status == .completed,
-           inPlaceHandoff == nil, !handoffVisitedAccountIDs.isEmpty, let accountID = initialThread.providerAccountID {
+           handoffToClaim == nil, !handoffVisitedAccountIDs.isEmpty, let accountID = initialThread.providerAccountID {
             handoffVisitedAccountIDs = [accountID]
         }
         turns.append(turn)
@@ -5952,13 +5955,25 @@ final class ThreadRuntime {
                   thread.providerAccountPrincipal == intent.destinationPrincipal,
                   thread.providerSessionID == nil else { return false }
         }
-        persistedHandoffDraft = intent
+        stageHandoffDraft(intent)
         handoffVisitedAccountIDs = intent.visitedAccountIDs
-        if draft.isEmpty { draft.text = intent.draftText }
         return true
     }
 
-    func canSendHandoffTurn(_ intent: ContinuationHandoffIntent) -> Bool {
+    private func stageHandoffDraft(_ intent: ContinuationHandoffIntent) {
+        guard persistedHandoffDraft != intent else { return }
+        persistedHandoffDraft = intent
+        stagedHandoffDraft = nil
+        // একই চ্যাটে আগে থেকেই থাকা ব্যক্তিগত খসড়াটি হ্যান্ডঅফের অংশ নয়।
+        guard draft == ComposerDraft(id: draft.id), !isDictating else { return }
+        draft = ComposerDraft(text: intent.draftText)
+        stagedHandoffDraft = draft
+    }
+
+    func canSendHandoffTurn(_ intent: ContinuationHandoffIntent, automatic: Bool = true) -> Bool {
+        if automatic {
+            guard !isDictating, stagedHandoffDraft.map({ $0 == draft }) ?? intent.continuesInSourceThread else { return false }
+        }
         guard phase == .idle, !isReverting, !isRecoveringProviderTurn, !historyWriteBlocked,
               persistedHandoffDraft == intent, intent.autoStart, intent.destinationThreadID == threadID,
               let thread, !thread.isArchived, thread.provider == intent.destinationProvider,
@@ -5984,6 +5999,8 @@ final class ThreadRuntime {
         guard DiskWriter.shared.claimHandoffTurn(snapshot, consuming: intent) else { return false }
         followUps.removeAll()
         acknowledgeSave(snapshot)
+        if let stagedHandoffDraft, draft == stagedHandoffDraft { draft = ComposerDraft() }
+        stagedHandoffDraft = nil
         persistedHandoffDraft = nil
         continuationCheckpoint = nil
         return true
@@ -6002,9 +6019,6 @@ final class ThreadRuntime {
         guard !outgoing.isEmpty || !attachments.isEmpty else { return }
         dispatchingHandoff = handoff
         defer { if dispatchingHandoff == handoff { dispatchingHandoff = nil } }
-        if !handoff.continuesInSourceThread || draft.text == handoff.draftText && draft.attachments.isEmpty {
-            draft = ComposerDraft()
-        }
         await startTurn(text: outgoing, attachments: attachments, handoff: handoff, mergedFollowUps: mergedFollowUps)
     }
 

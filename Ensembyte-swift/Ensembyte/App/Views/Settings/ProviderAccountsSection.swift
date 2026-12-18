@@ -1,7 +1,7 @@
 /**
  * [INPUT]: ProviderRegistry-এর অ্যাকাউন্ট আর লগইনের অবস্থা।
  * [OUTPUT]: প্রতি অ্যাকাউন্টে সাইন-ইন, নির্বাচন, ক্রেডিট আর চেকের ফল।
- * [POS]: চ্যাট আর সেটিংস থেকে একই হোমে সাইন-ইন শুরু করে।
+ * [POS]: চ্যাট আর সেটিংস থেকে একই হোমে সাইন-ইন শুরু করে। টার্মিনাল খোলার ফল রেজিস্ট্রিকে জানায়।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import SwiftUI
@@ -295,8 +295,6 @@ private struct ProviderAccountRow: View {
 
 extension AppModel {
     func openLogin(for account: ProviderAccount) {
-        guard providers.isLiveAccount(account) else { return }
-        Workspace.openTerminal(running: ProviderRegistry.loginCommand(for: account))
-        providers.watchSignIn(account)
+        providers.watchSignIn(account) { Workspace.openTerminal(running: $0) }
     }
 }

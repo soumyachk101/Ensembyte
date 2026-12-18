@@ -41,6 +41,7 @@
 				Services/Providers/AGENTS.md,
 				Services/Store/AGENTS.md,
 				Services/Update/AGENTS.md,
+				UI/Common/AGENTS.md,
 			);
 			target = 4B31F9E5C0971540385DFA07 /* Ensembyte */;
 		};

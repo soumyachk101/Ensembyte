@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: AppKit, SwiftUI আর কলারের তৈরি লগইন কমান্ড।
+ * [OUTPUT]: আইকন, সময়, ডিফ, বোতাম আর Workspace-এর এডিটর ও Terminal চালু করার সুবিধা।
+ * [POS]: প্রতিটি Terminal অনুরোধ আলাদা ফাইলে রাখে। লগইনের ফল যাচাই করে কলার।
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import AppKit
 import SwiftUI
 
@@ -116,22 +122,32 @@ enum Workspace {
         Editor(name: "iTerm", bundleID: "com.googlecode.iterm2"),
     ]
 
-    /// Opens Terminal with the command already running, so an interactive CLI login gets a real shell.
-    static func openTerminal(running command: String) {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("swarm-code-login", isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // One file per CLI: a second login opened while the first shell is still running
-        // must not overwrite the script that shell is reading.
-        let token = command.split(whereSeparator: \.isWhitespace).first.map { $0.filter(\.isLetter) } ?? ""
-        let script = directory.appendingPathComponent(token.isEmpty ? "login.command" : "login-\(token).command")
-        let contents = "#!/bin/zsh -l\n" + command + "\n"
+    @MainActor
+    @discardableResult
+    static func openTerminal(running command: String, open: (URL) -> Bool = { NSWorkspace.shared.open($0) }) -> Bool {
+        guard !command.trimmed.isEmpty, !command.contains("\0") else { return false }
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appending(path: "ensembyte-login-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let script = directory.appending(path: "Login.command")
+        // zsh স্ক্রিপ্ট খুললে ফাইলটি সরিয়ে দেয়। একই CLI-এর অন্য লগইন আলাদা ফাইল পায়।
+        let contents = """
+        #!/bin/zsh -l
+        /bin/rm -f -- "$0"
+        /bin/rmdir -- "${0:h}"
+        \(command)
+
+        """
         do {
-            try contents.write(to: script, atomically: true, encoding: .utf8)
+            try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            var launched = false
+            defer { if !launched { try? files.removeItem(at: directory) } }
+            try Data(contents.utf8).write(to: script, options: .withoutOverwriting)
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+            launched = open(script)
+            return launched
         } catch {
-            return
+            return false
         }
-        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
-        NSWorkspace.shared.open(script)
     }
 
     /// Looked up once per launch: the chat's controls build this list on every render, and each

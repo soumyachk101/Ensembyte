@@ -16,6 +16,9 @@ Ensembyte-rust) keeps its own changelog for platform-specific changes.
 - DeepSeek, Meta, Z.ai and Command Code retire stale sessions and meter reads when the key changes. Z.ai rechecks the selected card and quota before spending and verifies the matching reset period.
 - Recovered drafts require a verified destination login before automatic dispatch. The app asks for missing files and preserves queued work for review. Confirmed retry failures no longer block future switches.
 - Scheduled continuations preserve their cancellation controls and wait for all exhausted windows to reset.
+- Edits you make while switching accounts stay in the composer. A draft you edit during recovery stays unsent when the Mac wakes.
+- Each account gets its own Terminal login script. Ensembyte checks the new login after the command succeeds. A Grok login without an email clears the previous email and plan.
+- Z.ai skips the reset request when the selected meter is already clear. Changing keys stops confirmation checks for the old key.
 - Automatic account switching now recognizes Codex usage limits before a reply starts and skips accounts known to share a workspace that has run out of credits.
 - Added Codex accounts keep sign-in locks and session controls separate. Temporary check failures offer a retry, and revoked logins prompt for sign-in.
 - The usage panel follows the chat’s account and checks reset availability and expiry before use. For count-only Codex resets, the panel shows one reset button after verifying the owner and workspace.

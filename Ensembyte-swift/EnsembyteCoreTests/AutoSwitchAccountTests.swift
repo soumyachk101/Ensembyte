@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses AutoSwitchPolicy, AccountCooldownTracker, AutoSwitchDraftBuilder, AutoContinue, AppModel, ThreadRuntime, and isolated multi-account Codex, Claude and Grok CLI fixtures.
- * [OUTPUT]: Verifies fallback selection, cooldowns, per-request hop limits, Continue targets, recovered account and attachment checks, replay and ping-pong prevention, secret sanitization, settings persistence, same-thread transcript and sidebar continuity, checkpoint controls, multi-window reset timing, and lossless queued work across account handoffs.
+ * [OUTPUT]: Verifies fallback selection, cooldowns, per-request hop limits, Continue targets, recovered login checks, composer edits during handoff and wake, replay and ping-pong prevention, secret sanitization, settings persistence, same-thread transcript and sidebar continuity, checkpoint controls, multi-window reset timing, and lossless queued work across account handoffs.
  * [POS]: Covers unit and integration invariants for automatic account switching on provider usage limits.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -880,6 +880,111 @@ final class AutoSwitchAccountTests: XCTestCase {
             XCTAssertEqual(destination.draft.text, intent.draftText)
             XCTAssertTrue(destination.turns.allSatisfy { $0.status == .failed })
             XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
+        }
+    }
+
+    @MainActor
+    func testWakeAfterBlockedLoginHoldsEditedHandoffDrafts() async throws {
+        enum Edit { case text, attachment, cleared, duringRefresh, unchanged }
+        for (sameThread, edit) in [(false, Edit.text), (false, .attachment), (false, .cleared),
+                                   (false, .duringRefresh), (true, .duringRefresh), (false, .unchanged)] {
+            let fixture = try MultiAccountFixture(accountSpecs: [("source", 100), ("next", 0)], provider: .grok)
+            defer { fixture.cleanUp() }
+            let app = fixture.app
+            let (source, intent) = try await savePendingHandoff(fixture, sameThread: sameThread)
+            let target = fixture.accounts[1]
+            let blocked = AutoContinue(app: app, refreshAccounts: { _ in
+                guard let auth = app.providers.beginAccountRead(target, kind: .auth) else { return XCTFail() }
+                app.providers.recordAccountAuth(.unknown, from: auth)
+            })
+            await blocked.reconcile([source.threadID])
+            let destination = app.runtime(for: intent.destinationThreadID)
+            await destination.ensureLoaded()
+            XCTAssertTrue(destination.hasHandoffDraft)
+            XCTAssertEqual(destination.draft.text, intent.draftText)
+            let file = Attachment(name: "review.txt", path: fixture.projectURL.appending(path: "review.txt").path,
+                                  mimeType: "text/plain")
+            var expected = destination.draft
+            switch edit {
+            case .text: expected.text = "Replace the original request"
+            case .attachment: expected.attachments = [file]
+            case .cleared: expected = ComposerDraft()
+            case .duringRefresh: expected.text = "Changed during sign-in"
+            case .unchanged: break
+            }
+            let revised = expected
+            if edit != .duringRefresh { destination.draft = revised }
+            let recovery = AutoContinue(app: app, refreshAccounts: { _ in
+                guard let auth = app.providers.beginAccountRead(target, kind: .auth) else { return XCTFail() }
+                app.providers.recordAccountAuth(.signedIn("target@example.test"), from: auth)
+                if edit == .duringRefresh { destination.draft = revised }
+            })
+            await recovery.reconcile([source.threadID], afterWake: true)
+            await recovery.reconcile([source.threadID], afterWake: true)
+            if edit == .unchanged {
+                let done = await fixture.eventually { !destination.isRunning && destination.turns.last?.status == .completed }
+                XCTAssertTrue(done)
+                XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+                XCTAssertTrue(destination.draft.isEmpty)
+                XCTAssertFalse(destination.hasHandoffDraft)
+                let saved = await Storage.readDocument(destination.threadID)
+                let document = try XCTUnwrap(saved?.document)
+                XCTAssertEqual(document.turns.map(\.id), destination.turns.map(\.id))
+                XCTAssertNil(document.handoffDraft)
+                XCTAssertNil(document.continuationCheckpoint?.approvedHandoff)
+            } else {
+                XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0, "\(edit)")
+                XCTAssertEqual(destination.turns.count, sameThread ? 1 : 0)
+                XCTAssertTrue(destination.hasHandoffDraft)
+                XCTAssertEqual(destination.draft, revised)
+            }
+        }
+    }
+
+    @MainActor
+    func testManualContinueOnlyClearsTheSubmittedComposerDraft() async throws {
+        for edit in [false, true] {
+            let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 12)])
+            defer { fixture.cleanUp() }
+            let app = fixture.app
+            app.settings.autoSwitchAccountOnLimit = false
+            app.settings.autoContinueAfterLimit = false
+            let source = try await fixture.makeRuntime(account: fixture.accounts[0])
+            let session = try await source.codexSessionForVoice()
+            fixture.persistSession(session, runtime: source)
+            source.rehearseTurn("Migrate a service")
+            source.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached"))
+            let stopped = await fixture.eventually { !source.isRunning && source.lastTurnHitLimit }
+            XCTAssertTrue(stopped)
+            let submitted = ComposerDraft(text: "Review the changes")
+            source.draft = submitted
+            let updated = ComposerDraft(text: "Next request", attachments: [
+                Attachment(name: "new.txt", path: fixture.projectURL.appending(path: "new.txt").path, mimeType: "text/plain")
+            ])
+            let handoff = Task { @MainActor in
+                await app.autoContinue.continueStoppedThread(
+                    source.threadID, on: fixture.accounts[1].id, submitting: submitted
+                )
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while !app.autoContinue.isHandoffInFlight(for: source.threadID), ContinuousClock.now < deadline {
+                await Task.yield()
+            }
+            XCTAssertTrue(app.autoContinue.isHandoffInFlight(for: source.threadID))
+            if edit { source.draft = updated }
+            let result = await handoff.value
+            let destinationID = try XCTUnwrap(result)
+            let destination = app.runtime(for: destinationID)
+            let done = await fixture.eventually { !destination.isRunning && destination.turns.last?.status == .completed }
+            XCTAssertTrue(done)
+            XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+            let saved = await Storage.readDocument(destinationID)
+            let document = try XCTUnwrap(saved?.document)
+            XCTAssertEqual(document.turns.map(\.id), destination.turns.map(\.id))
+            XCTAssertNil(document.handoffDraft)
+            XCTAssertNil(document.continuationCheckpoint?.approvedHandoff)
+            if edit { XCTAssertEqual(source.draft, updated) } else { XCTAssertTrue(source.draft.isEmpty) }
+            XCTAssertTrue(destination.sentPrompts.contains { $0.contains(submitted.text) && !$0.contains(updated.text) })
         }
     }
 

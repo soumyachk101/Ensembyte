@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses local storage paths, LibraryStore, timeline values, attachment metadata, and Darwin file locks.
- * [OUTPUT]: Exposes library recovery, versioned thread transactions, in-place handoff drafts, committed search snapshots, attachment storage, and record locks.
+ * [OUTPUT]: Exposes library recovery, versioned thread transactions, atomic handoff claims for existing and new chats, committed search snapshots, attachment storage, and record locks.
  * [POS]: Coordinates persistence for App without reading application state.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -896,9 +896,22 @@ final class DiskWriter: Sendable {
                         return false
                     }
                 case .consumeHandoff(let intent):
-                    guard intent.continuesInSourceThread, intent.sourceThreadID == id,
-                          stored?.handoffDraft == intent, stored?.continuationCheckpoint?.approvedHandoff == intent,
-                          stored?.continuationCheckpoint?.pendingHandoff == nil else { return false }
+                    guard intent.autoStart, intent.destinationThreadID == id, stored?.handoffDraft == intent else { return false }
+                    if intent.continuesInSourceThread {
+                        guard stored?.continuationCheckpoint?.approvedHandoff == intent,
+                              stored?.continuationCheckpoint?.pendingHandoff == nil else { return false }
+                    } else {
+                        // নতুন চ্যাটে অন্য কোনো টার্ন বা কিউ এলে পুরোনো খসড়া দিয়ে সেটি বদলাই না।
+                        guard let previous, stored?.continuationCheckpoint == nil,
+                              stored?.turnIndex?.isEmpty != false,
+                              head.turns.count == 1, let turn = head.turns.first, turn.status == .running,
+                              let item = head.items.first(where: { $0.id == turn.userItemID && $0.turnID == turn.id }),
+                              case .user(let message) = item.content,
+                              message.text == intent.draftText.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !intent.requiresAttachmentReview || !message.attachments.isEmpty else { return false }
+                        let destination = try JSONDecoder.storage.decode(ThreadDocument.self, from: previous)
+                        guard destination.turns.isEmpty, destination.followUps.isEmpty else { return false }
+                    }
                     head.handoffDraft = nil
                     head.continuationCheckpoint = nil
                 }
@@ -910,6 +923,7 @@ final class DiskWriter: Sendable {
                             return false
                         }
                         if committed == intended {
+                            if case .consumeHandoff = checkpoint { return false }
                             return head.continuationCheckpoint == stored?.continuationCheckpoint
                         }
                     } else if stored?.saveRevision != snapshot.baseRevision {

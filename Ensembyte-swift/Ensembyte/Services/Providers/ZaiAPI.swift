@@ -1,7 +1,7 @@
 /**
  * [INPUT]: API কী, URLSession আর প্রোভাইডারের JSON উত্তর।
  * [OUTPUT]: মডেল তালিকা, লগইনের অবস্থা, ব্যবহার আর reset কার্ড।
- * [POS]: খরচের আগে চাবি, কার্ড ও মিটার আবার মেলায়। একই সময়সীমা খালি হলে reset নিশ্চিত করে।
+ * [POS]: খালি মিটারে কার্ড খরচ করে না। ফল জানতে প্রতিটি অনুরোধের আগে ও পরে একই চাবি যাচাই করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -206,18 +206,19 @@ enum ZaiAPI {
     // শুধু দেখানো কার্ডের বর্তমান তথ্য মিললে খরচ করি। চাবি বদলালে চলতি অনুরোধ বাতিল।
     @MainActor
     static func consumeResetCredit(
-        apiKey: String, creditID: String, session: URLSession = .shared, isCurrent: @MainActor () -> Bool
+        apiKey: String, creditID: String, session: URLSession = .shared,
+        isCurrent: @MainActor () -> Bool, canSpend: @MainActor () -> Bool = { true }
     ) async throws -> PlanLimits.ResetOutcome {
         let parts = creditID.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        let unverified = ResetCreditError.rejected("Could not verify this Z.ai reset. Refresh usage and try again.")
         guard !apiKey.trimmed.isEmpty, parts.count == 2, resetMinutes[parts[0]] != nil, let record = Int(parts[1]),
-              !Task.isCancelled, isCurrent(),
+              isCurrent(), canSpend(), !Task.isCancelled,
               let limits = await quota(apiKey: apiKey, session: session),
-              resetWindow(limits, resetType: parts[0]) != nil,
-              !Task.isCancelled, isCurrent(),
-              let fresh = await resetCredits(apiKey: apiKey, session: session),
-              fresh.canUse(creditID, at: .now), !Task.isCancelled, isCurrent() else {
-            throw ResetCreditError.rejected("Could not verify this Z.ai reset. Refresh usage and try again.")
-        }
+              let selected = resetWindow(limits, resetType: parts[0]),
+              isCurrent(), canSpend(), !Task.isCancelled else { throw unverified }
+        if isCleared(selected.percent) { return .nothingToReset }
+        guard let fresh = await resetCredits(apiKey: apiKey, session: session),
+              fresh.canUse(creditID, at: .now), isCurrent(), canSpend(), !Task.isCancelled else { throw unverified }
         var request = URLRequest(url: resetUseURL, timeoutInterval: 20)
         request.httpMethod = "POST"
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -235,22 +236,22 @@ enum ZaiAPI {
               json["code"]?.int == 200, json["success"]?.bool == true else {
             throw ResetCreditError.rejected("Z.ai did not confirm this reset. Refresh usage before trying again.")
         }
-        guard isCurrent(), !Task.isCancelled else { return .pending }
-        // The meters lag the reset: re-read and confirm the window actually cleared instead of
-        // a fixed sleep, so the UI is not handed a stale "reset" before the meter moved.
-        return await confirmReset(apiKey: apiKey, resetType: parts[0], session: session)
+        return await confirmReset(apiKey: apiKey, resetType: parts[0], session: session, isCurrent: isCurrent)
     }
 
-    // কার্ড নেওয়ার পর মিটার দেরিতে বদলাতে পারে। সিদ্ধান্ত না পাওয়া পর্যন্ত অপেক্ষা করি।
-    static func confirmReset(apiKey: String, resetType: String? = nil, session: URLSession = .shared) async -> PlanLimits.ResetOutcome {
+    // ব্যবহৃত কার্ড তালিকা থেকে সরে যায়। পরের প্রতিটি অনুরোধে শুধু চাবির পরিচয় মেলাই।
+    @MainActor
+    static func confirmReset(
+        apiKey: String, resetType: String? = nil, session: URLSession = .shared,
+        isCurrent: @MainActor () -> Bool = { true }
+    ) async -> PlanLimits.ResetOutcome {
         let maxAttempts = 6
-        let delaySeconds: Double = 2
         for attempt in 0..<maxAttempts {
-            if attempt > 0 {
-                try? await Task.sleep(for: .seconds(delaySeconds))
-                if Task.isCancelled { break }
-            }
-            guard let limits = await quota(apiKey: apiKey, session: session) else { continue }
+            if attempt > 0 { try? await Task.sleep(for: .seconds(2)) }
+            guard isCurrent(), !Task.isCancelled else { return .pending }
+            let observation = await quota(apiKey: apiKey, session: session)
+            guard isCurrent(), !Task.isCancelled else { return .pending }
+            guard let limits = observation else { continue }
             if let resetType {
                 if isWindowCleared(limits, resetType: resetType) { return .reset }
             } else if isWindowCleared(limits) {

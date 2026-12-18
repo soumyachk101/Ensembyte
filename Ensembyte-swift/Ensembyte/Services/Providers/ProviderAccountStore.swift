@@ -1,6 +1,6 @@
 /**
  * [INPUT]: অ্যাকাউন্টের তালিকা, CLI-এর হোম আর লগইন পরিবেশ।
- * [OUTPUT]: সেশনের মালিক বাছে। নিজের হোমের লক, IPC লিংক আর লগআউটের সীমানা যাচাই করে।
+ * [OUTPUT]: সেশনের মালিক বাছে। Grok শুধু টোকেন দিলে পুরোনো পরিচয় সরায়। নিজের হোমের লক, IPC লিংক আর লগআউটের সীমানা যাচাই করে।
  * [POS]: সেশন আর টার্মিনালের জন্য অ্যাকাউন্টের নিজস্ব লগইন আলাদা রাখে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -186,7 +186,10 @@ final class ProviderAccountStore {
     func noteIdentity(_ id: UUID, email: String?, plan: String?) {
         guard let index = book.accounts.firstIndex(where: { $0.id == id }) else { return }
         var account = book.accounts[index]
-        if let email, !email.isEmpty {
+        if account.provider == .grok, email == nil {
+            account.email = nil
+            account.plan = nil
+        } else if let email, !email.isEmpty {
             if AutoSwitchPolicy.normalizedEmail(email) != AutoSwitchPolicy.normalizedEmail(account.email) {
                 account.plan = nil
             }

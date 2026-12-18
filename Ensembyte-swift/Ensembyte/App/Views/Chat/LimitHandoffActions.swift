@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Reads the active limit checkpoint, visited accounts for the displayed thread and confirmed account checks from AppModel.
  * [OUTPUT]: Renders one-click continuation onto healthy accounts, wait cancellation, pre-populated handoff approval, and the composer limit banner.
- * [POS]: চলতি নোটিশ আর কম্পোজারেই অ্যাকাউন্ট বদলের নিয়ন্ত্রণ দেখায়।
+ * [POS]: চলতি নোটিশ আর কম্পোজারে অ্যাকাউন্ট বদলের নিয়ন্ত্রণ দেখায়। বোতাম চাপার সময়ের ড্রাফট পাঠায়।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import SwiftUI
@@ -272,20 +272,14 @@ struct LimitContinueBanner: View {
                 .lineLimit(2)
                 Spacer(minLength: 8)
                 Button("Continue on \(preferred.title)") {
+                    let submitted = runtime.draft
                     working = true
                     Task {
-                        let extra = runtime.draft.outgoingText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let attachments = runtime.draft.attachments
                         let handoff = await model.autoContinue.continueStoppedThread(
-                            thread.id,
-                            on: preferred.id,
-                            userPrompt: extra.isEmpty ? nil : extra,
-                            attachments: attachments
+                            thread.id, on: preferred.id, submitting: submitted
                         )
                         if handoff == nil {
                             model.showToast("Could not switch this chat to \(preferred.title). Check account status.")
-                        } else if !extra.isEmpty || !attachments.isEmpty {
-                            runtime.draft = ComposerDraft()
                         }
                         working = false
                     }

@@ -2,16 +2,16 @@
 > L2 | Parent: ../../AGENTS.md
 
 The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte app host. The synchronized EnsembyteCoreTests group registers Swift files with the test target.
-- AccountRecoveryTests.swift সাইন-ইন চলাকালীন পুরোনো চেক, আলাদা হোম, লগআউট, workspace আর প্রথম অনুরোধে অ্যাকাউন্ট বদল যাচাই করে।
+- AccountRecoveryTests.swift টার্মিনালে অপেক্ষা, ব্যর্থতা, পুনরায় লগইন, Grok-এর পরিচয়, আলাদা হোম, লগআউট, workspace আর প্রথম অনুরোধে অ্যাকাউন্ট বদল যাচাই করে।
 - AccountSessionOwnershipTests.swift covers failed timed retries, retained follow-ups during handoff and account selection during session reuse and reset waits, new session ownership, retired startup completion, and account-bound Codex history recovery with local provider fixtures.
-- AutoSwitchAccountTests.swift checks recovered account identity, attachment review, target eligibility, same-chat Claude, Grok and Codex switches, retained queued attachments, saved cancellation IDs, fresh composer turns after the hop limit, cooldowns, hop/ping-pong prevention, secret sanitization, duplicate-identity/stale-usage guards, follow-up preservation, same-thread reply delivery across foreground switches and user navigation, multi-account failover execution, crash recovery, Hydra/worktree preservation, and 2,500-user / concurrent-burst load simulations.
+- AutoSwitchAccountTests.swift checks composer edits during manual switches and wake, recovered account identity, attachment review, target eligibility, same-chat Claude, Grok and Codex switches, retained queued attachments, saved cancellation IDs, fresh composer turns after the hop limit, cooldowns, hop/ping-pong prevention, secret sanitization, duplicate-identity/stale-usage guards, follow-up preservation, same-thread reply delivery across foreground switches and user navigation, multi-account failover execution, crash recovery, Hydra/worktree preservation, and 2,500-user / concurrent-burst load simulations.
 - ArtifactFilePreviewTests.swift verifies workspace boundaries, same-thread attachment evidence, file limits, keyboard/VoiceOver PDF page navigation and labels, popover focus restoration, and PDF page rendering from authorized data.
 - BoundProviderSessionTests.swift covers legacy account bindings, exact resume, and unavailable account behavior with synthetic providers.
 - CLIProviderStatusTests.swift একই আইডির আলাদা মিটার আর স্থানীয় CLI ও RPC দিয়ে Claude, Pi, omp, Antigravity আর Copilot-এর লগইন আর ব্যবহার যাচাই করে।
 - CodexApprovalOwnershipTests.swift checks that Codex requests and responses stay bound to the active upstream thread and turn.
 - CommitCreditTests.swift tests co-author hook composition and commit behavior in temporary Git repositories.
 - ContinuationCheckpointTests.swift checks checkpoint compatibility, claim ownership, failure, cancellation and restart decisions.
-- ContinuationDiskClaimTests.swift verifies disk claims, stale-write rejection, and recovery of prior turn revisions.
+- ContinuationDiskClaimTests.swift tests 2,000 simultaneous attempts to consume one destination draft, stale-write rejection, and recovery of prior turn revisions.
 - ContinuationHandoffRecoveryTests.swift verifies durable approval, safe draft content, and restart decisions.
 - DiffInspectorAccessibilityTests.swift verifies path-specific and split-diff review controls, Reduce Motion policy, terminal focus restoration, and IDE accessibility labels.
 - EffortRoutingTests.swift checks Codex Astra selection and cache precedence, per-model settings, Fast Mode, Hydra lead reset, API mappings and dispatched turns with an isolated provider session.
@@ -40,7 +40,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - IDEWorkspaceTabsTests.swift verifies workspace-specific tab restoration and draft preservation after closing a tab.
 - IDEWorkspaceNavigationTests.swift verifies split and draft recovery, keyboard selection, and bounded scoped file search.
 - ProjectWindowRestorationTests.swift verifies bounded per-project last-thread persistence, LRU eviction, project deletion cleanup, read-only candidate evaluation, wake reconciliation, settings dismissal on deferred notification routing, and workspace-authorized thread restoration on navigation, neighbor fallback, and launch.
-- TerminalLifecycleTests.swift verifies reconnect ownership, workspace replacement, and scrollback limits with a recording launcher.
+- TerminalLifecycleTests.swift checks private login scripts in reverse launch order, reconnect ownership, workspace replacement, and scrollback limits with a recording launcher.
 - Issue66Tests.swift tests draft recovery, workspace scope, rename and encoding handling, and native editor undo and redo around a concurrent disk edit.
 - HydraCandidateVerificationTests.swift verifies exact detached checkouts, evidence identity, validation failures, launch revocation, and timeout with local Git.
 - HydraCookbookTests.swift tests recipe structure, availability, and effort selection.
@@ -94,7 +94,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - VersionedLibraryStoreTests.swift tests backup rotation, typed recovery, failed migration, integrity, and fail-closed attachment cleanup.
 - WorkspaceArchiveTests.swift checks portable archive validation, redaction, independent thread identities, and interrupted import recovery.
 - WorkspaceFileBoundaryTests.swift tests native and IDE workspace access, redacted denials, and bounded file reads and edits.
-- ZaiResetConfirmTests.swift খরচের আগে কার্ড, চাবি ও সময়সীমা বদলে দেখে। সঠিক মিটারেই reset নিশ্চিত করে।
+- ZaiResetConfirmTests.swift খরচের আগে কার্ড, চাবি ও সময়সীমা বদলে দেখে। খালি মিটারে খরচ আর চাবি বদলে পুরোনো ফল গ্রহণ ঠেকায়।
 - CommandPaletteSelectionTests.swift checks keyboard paging, stable command selection, deletion, bounded movement, and rejection of changed project scope.
 - ConversationSearchKeyboardTests.swift checks bounded selection movement, Page Up/Down bounds, and visible Escape handling in ConversationSearchView.
 

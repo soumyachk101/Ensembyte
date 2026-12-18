@@ -1,6 +1,6 @@
 /**
  * [INPUT]: প্রোভাইডারের সেটিংস, CLI, API আর অ্যাকাউন্টের নিজস্ব পরিবেশ।
- * [OUTPUT]: ইনস্টলেশনের অবস্থা, মডেল, ব্যবহার আর যাচাই করা অ্যাকাউন্ট ও চাবির জন্য reset।
+ * [OUTPUT]: ইনস্টলেশনের অবস্থা, মডেল ও ব্যবহার। Z.ai-এর reset-এর ফল শুধু একই চাবিতে ফেরায়।
  * [POS]: অ্যাকাউন্টের তথ্য ProviderRegistry+Accounts থেকে নেয়। চাবি বদলালে আগের API-এর তথ্য আর চলতি চেক বাতিল করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -1028,16 +1028,15 @@ final class ProviderRegistry {
         case .zai:
             let apiKey = currentCredential(.zai)
             guard !apiKey.isEmpty, let creditID else { throw ResetCreditError.unknownOutcome }
-            guard unscopedPlanLimits[.zai]?.resetBinding == displayed,
-                  unscopedPlanLimits[.zai]?.resetCredits?.canUse(creditID, at: .now) == true else {
-                throw ResetCreditError.rejected("Refresh this account before using a reset.")
-            }
-            let outcome = try await ZaiAPI.consumeResetCredit(apiKey: apiKey, creditID: creditID) {
-                self.credentialRevision(for: .zai) == displayed.revision &&
-                self.unscopedPlanLimits[.zai]?.resetBinding == displayed &&
-                self.unscopedPlanLimits[.zai]?.resetCredits?.canUse(creditID, at: .now) == true
-            }
-            guard credentialRevision(for: .zai) == displayed.revision else { return outcome }
+            let outcome = try await ZaiAPI.consumeResetCredit(
+                apiKey: apiKey, creditID: creditID,
+                isCurrent: { self.credentialRevision(for: .zai) == displayed.revision },
+                canSpend: {
+                    self.unscopedPlanLimits[.zai]?.resetBinding == displayed &&
+                    self.unscopedPlanLimits[.zai]?.resetCredits?.canUse(creditID, at: .now) == true
+                }
+            )
+            guard credentialRevision(for: .zai) == displayed.revision else { return .pending }
             clearMeters(.zai)
             refreshPlanLimits(.zai, force: true)
             return outcome

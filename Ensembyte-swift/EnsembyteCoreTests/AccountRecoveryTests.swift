@@ -1,6 +1,6 @@
 /**
  * [INPUT]: অস্থায়ী CLI, আলাদা হোম আর AutoSwitchAccountTests-এর একাধিক অ্যাকাউন্ট।
- * [OUTPUT]: চলতি চেকের মধ্যে সাইন-ইন, ক্রেডিট, প্রথম অনুরোধ আর CLI বন্ধ হলে অ্যাকাউন্ট বদল যাচাই করে।
+ * [OUTPUT]: টার্মিনালের সাইন-ইন, মালিক বদল, ক্রেডিট, প্রথম অনুরোধ আর CLI বন্ধ হলে অ্যাকাউন্ট বদল যাচাই করে।
  * [POS]: আসল লগইন ছাড়াই ProviderRegistry থেকে ThreadRuntime পর্যন্ত পরীক্ষা করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -382,6 +382,113 @@ final class AccountRecoveryTests: XCTestCase {
         XCTAssertFalse(state.canFinishSignIn(for: .grok))
     }
 
+    func testTerminalReLoginWaitsForCompletionThenReadsNewOwnerOrSameOwner() async throws {
+        let fixture = try Fixture(accountSpecs: [("active", 0), ("login", 0)], provider: .grok)
+        defer { fixture.cleanUp() }
+        let registry = fixture.app.providers
+        let account = fixture.accounts[1]
+        let file = URL(fileURLWithPath: try XCTUnwrap(account.home)).appending(path: "auth.json")
+        try Data(#"{"default":{"email":"original@example.test"}}"#.utf8).write(to: file)
+        await registry.refreshAccount(account)
+        XCTAssertEqual(registry.accountState(account.id).auth, .signedIn("original@example.test"))
+        for _ in 0..<2 {
+            var command = ""
+            registry.watchSignIn(account, interval: .milliseconds(20)) { command = $0; return true }
+            defer { registry.accountSignInWatches[account.id]?.cancel() }
+            await registry.refreshAccount(account)
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertTrue(registry.accountState(account.id).isWaitingForSignIn)
+            XCTAssertNil(registry.healthyAlternateAccount(for: .grok, excluding: fixture.accounts[0].id))
+            let stale = try XCTUnwrap(registry.beginAccountRead(account, kind: .auth))
+            try Data(#"{"default":{"email":"replacement@example.test"}}"#.utf8).write(to: file)
+            try await runFixtureLogin(command, account: account)
+            let finished = await fixture.eventually { registry.accountSignInWatches[account.id] == nil }
+            XCTAssertTrue(finished)
+            XCTAssertFalse(registry.accountState(account.id).checkFailed)
+            XCTAssertEqual(registry.accounts.account(account.id)?.email, "replacement@example.test")
+            XCTAssertFalse(registry.recordAccountAuth(.signedOut, from: stale))
+        }
+    }
+
+    func testFailedTimedOutAndSupersededLoginCannotReleaseNewWatch() async throws {
+        let fixture = try Fixture(accountSpecs: [("active", 0), ("login", 0)], provider: .grok)
+        defer { fixture.cleanUp() }
+        let registry = fixture.app.providers
+        let account = fixture.accounts[1]
+        let file = URL(fileURLWithPath: try XCTUnwrap(account.home)).appending(path: "auth.json")
+        try Data(#"{"default":{"email":"original@example.test"}}"#.utf8).write(to: file)
+        await registry.refreshAccount(account)
+        defer { registry.accountSignInWatches[account.id]?.cancel() }
+        registry.watchSignIn(account) { _ in false }
+        XCTAssertFalse(registry.accountState(account.id).isWaitingForSignIn)
+        XCTAssertTrue(registry.accountState(account.id).checkFailed)
+        registry.watchSignIn(account, timeout: .milliseconds(80), interval: .milliseconds(10)) { _ in true }
+        let timeout = await fixture.eventually { registry.accountSignInWatches[account.id] == nil }
+        XCTAssertTrue(timeout)
+        XCTAssertTrue(registry.accountState(account.id).checkFailed)
+        var failed = ""
+        registry.watchSignIn(account, interval: .milliseconds(20)) { failed = $0; return true }
+        try await runFixtureLogin(failed, account: account, exitCode: 1)
+        let stopped = await fixture.eventually { registry.accountSignInWatches[account.id] == nil }
+        XCTAssertTrue(stopped)
+        XCTAssertTrue(registry.accountState(account.id).checkFailed)
+        XCTAssertFalse(registry.accountState(account.id).isWaitingForSignIn)
+        var first = ""
+        var replacement = ""
+        registry.watchSignIn(account, interval: .milliseconds(20)) { first = $0; return true }
+        let old = try XCTUnwrap(registry.accountSignInWatches[account.id])
+        registry.watchSignIn(account, interval: .milliseconds(20)) { replacement = $0; return true }
+        XCTAssertNotEqual(first, replacement)
+        await old.value
+        try await runFixtureLogin(first, account: account)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(registry.accountState(account.id).isWaitingForSignIn)
+        try await runFixtureLogin(replacement, account: account)
+        let done = await fixture.eventually { registry.accountSignInWatches[account.id] == nil }
+        XCTAssertTrue(done)
+        XCTAssertFalse(registry.accountState(account.id).checkFailed)
+    }
+
+    func testGrokTokenOnlyLoginDropsOldIdentityAndDuplicateExclusion() async throws {
+        let fixture = try Fixture(accountSpecs: [("one", 0), ("two", 0)], provider: .grok)
+        defer { fixture.cleanUp() }
+        let registry = fixture.app.providers
+        let account = fixture.accounts[1]
+        let email = "old@example.test"
+        for entry in fixture.accounts {
+            registry.accounts.noteIdentity(entry.id, email: email, plan: "Old plan")
+            registry.recordAccountAuth(.signedIn(email), from: try XCTUnwrap(registry.beginAccountRead(entry, kind: .auth)))
+        }
+        XCTAssertTrue(registry.sharesIdentity(account, with: fixture.accounts[0].id))
+        registry.recordAccountAuth(.unknown, from: try XCTUnwrap(registry.beginAccountRead(account, kind: .auth)))
+        XCTAssertEqual(registry.accounts.account(account.id)?.email, email)
+        let file = URL(fileURLWithPath: try XCTUnwrap(account.home)).appending(path: "auth.json")
+        try Data(#"{"default":{"access_token":"redacted"}}"#.utf8).write(to: file)
+        await registry.refreshAccount(account)
+        XCTAssertEqual(registry.accountState(account.id).auth, .signedIn(nil))
+        let current = try XCTUnwrap(registry.accounts.account(account.id))
+        XCTAssertNil(current.email)
+        XCTAssertNil(current.plan)
+        XCTAssertFalse(registry.sharesIdentity(current, with: fixture.accounts[0].id))
+        XCTAssertEqual(registry.healthyAlternateAccount(for: .grok, excluding: fixture.accounts[0].id)?.id, current.id)
+    }
+
+    private func runFixtureLogin(_ command: String, account: ProviderAccount, exitCode: Int = 0) async throws {
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let cli = try workspace.writeCLI("""
+            #!/bin/sh
+            [ "$1" = login ] || exit 2
+            [ "$CODEX_HOME$GROK_HOME" = "$EXPECTED" ] || exit 3
+            exit \(exitCode)
+            """)
+        try FileManager.default.moveItem(at: cli, to: workspace.directory.appending(path: account.provider.rawValue))
+        var env = workspace.environment
+        env["PATH"] = workspace.directory.path
+        env["EXPECTED"] = account.home
+        _ = try await Shell.run(URL(fileURLWithPath: "/bin/sh"), ["-c", command], environment: env)
+    }
+
     func testSignInIgnoresAnInFlightUsageReadAndWaitsForVerifiedUsage() async throws {
         let fixture = try Fixture(accountSpecs: [("default", 11), ("login", 5)])
         defer { fixture.cleanUp() }
@@ -396,8 +503,10 @@ final class AccountRecoveryTests: XCTestCase {
         }
         XCTAssertTrue(started)
         try mark(account, "usage", "null")
-        registry.watchSignIn(account)
+        var command = ""
+        registry.watchSignIn(account, interval: .milliseconds(500)) { command = $0; return true }
         defer { registry.accountSignInWatches[account.id]?.cancel() }
+        try await runFixtureLogin(command, account: account)
         try FileManager.default.removeItem(at: gate)
         await old.value
         XCTAssertFalse(registry.accountState(account.id).history.contains { !$0.windows.isEmpty })

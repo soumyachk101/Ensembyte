@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses account and workspace limit events, persisted thread checkpoints, live provider account status, active Hydra state, and a clock.
  * [OUTPUT]: Spreads same-sweep switches across healthy accounts on their originating threads, creates separate threads for manual handoffs, holds incomplete queued work, and schedules waits after all blocking windows reset.
- * [POS]: Owns continuation timers, automatic failover selection, manual continuation and recovery checks for login, quota and missing attachments.
+ * [POS]: Owns continuation timers, automatic failover selection, manual composer submission and recovery checks for draft edits, login, quota and missing attachments.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -568,6 +568,19 @@ final class AutoContinue {
             await runtime.sendHandoffTurnIfReady(expected: handoff, mergedFollowUps: note.queued)
         }
         return true
+    }
+
+    // বোতাম চাপার সময়ের খসড়াটিই পাঠাই। অপেক্ষার মধ্যে নতুন লেখা বা ফাইল এলে তা রাখি।
+    func continueStoppedThread(_ threadID: UUID, on accountID: UUID, submitting submitted: ComposerDraft) async -> UUID? {
+        let prompt = submitted.outgoingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let destination = await continueStoppedThread(threadID, on: accountID, userPrompt: prompt.isEmpty ? nil : prompt,
+                                                      attachments: submitted.attachments)
+        if let destination, !submitted.isEmpty,
+           app?.existingRuntime(for: destination)?.hasSentPrompts == true,
+           let source = app?.existingRuntime(for: threadID), source.draft == submitted {
+            source.draft = ComposerDraft()
+        }
+        return destination
     }
 
     /// Hands off an idle limit-stopped thread directly to `destinationAccountID` and starts continuing it.

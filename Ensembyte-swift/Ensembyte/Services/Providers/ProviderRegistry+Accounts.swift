@@ -1,6 +1,6 @@
 /**
  * [INPUT]: CLI-এর নিজস্ব হোম, লগইনের পরিচয় আর প্রোভাইডারের ব্যবহার।
- * [OUTPUT]: প্রতি অ্যাকাউন্টে একই সময়ের চেক একত্র করে। অসম্পূর্ণ উত্তরে আগের workspace-এর নিষেধের কারণ রাখে। নিশ্চিত লগআউট আর ব্যর্থ চেক আলাদা রাখে।
+ * [OUTPUT]: টার্মিনালে লগইন সফল হলে নতুন পরিচয় আর কোটা পড়ে। অসম্পূর্ণ উত্তরে workspace-এর নিষেধ ধরে রাখে।
  * [POS]: চ্যাটের অ্যাকাউন্টের পর্যবেক্ষণ আর নতুন চ্যাটের ডিফল্ট নির্বাচন আলাদা রাখে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -265,7 +265,8 @@ extension ProviderRegistry {
         }
         let previous = AutoSwitchPolicy.normalizedEmail(accounts.account(account.id)?.email)
         let current = AutoSwitchPolicy.normalizedEmail(email)
-        if auth == .signedOut || (previous != nil && current != nil && previous != current) {
+        let changedOwner = previous != nil && previous != current && (current != nil || account.provider == .grok)
+        if auth == .signedOut || changedOwner {
             accountReads[account.id]?[.usage] = nil
             var cleared = ProviderAccountState()
             cleared.isChecking = state.isChecking
@@ -472,8 +473,7 @@ extension ProviderRegistry {
         }
     }
 
-    /// Makes a fresh home for a new account; the caller opens its sign-in
-    /// (`loginCommand(for:)`) and hands it to `watchSignIn`.
+    /// নতুন হোম তৈরি হলে watchSignIn সেই হোমেই টার্মিনালের লগইন চালায়।
     func addAccount(_ provider: ProviderKind) async -> ProviderAccount? {
         await LoginEnvironment.load()
         guard let account = accounts.addAccount(provider, environment: LoginEnvironment.current) else { return nil }
@@ -481,39 +481,91 @@ extension ProviderRegistry {
         return account
     }
 
-    /// Watches an account whose sign-in was just opened until the login lands (five
-    /// minutes at most; Refresh picks up a later one).
-    func watchSignIn(_ account: ProviderAccount) {
+    private func cancelAccountChecks(_ id: UUID) {
+        accountReads[id] = nil
+        accountRefreshes[id]?.cancel()
+        authRefreshes[id]?.cancel()
+    }
+
+    /// একই হোমে আগের লগইন বৈধ থাকতে পারে। টার্মিনাল সফল হওয়ার পরের চেকই নতুন লগইন নিশ্চিত করে।
+    func watchSignIn(
+        _ account: ProviderAccount,
+        timeout: Duration = .seconds(300),
+        interval: Duration = .seconds(3),
+        openTerminal: (String) -> Bool
+    ) {
         guard isLiveAccount(account) else { return }
-        accountSignInWatches[account.id]?.cancel()
-        // সাইন-ইন শুরুর আগের চেক শেষ না হওয়া পর্যন্ত একই হোমে নতুন CLI চালাই না।
-        let oldRefresh = accountRefreshes[account.id]
-        let oldAuth = authRefreshes[account.id]
-        accountReads[account.id] = nil
-        oldRefresh?.cancel()
-        oldAuth?.cancel()
-        accountStates[account.id, default: ProviderAccountState()].isWaitingForSignIn = true
-        accountSignInWatches[account.id] = Task { [weak self] in
+        let id = account.id
+        accountSignInWatches.removeValue(forKey: id)?.cancel()
+        cancelAccountChecks(id)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("login-\(UUID().uuidString)", isDirectory: true)
+        let success = directory.appendingPathComponent("success")
+        let failure = directory.appendingPathComponent("failure")
+        let path = Self.quoteLoginPath(directory.path)
+        let command = """
+        if [ -d \(path) ]; then
+            if \(Self.loginCommand(for: account)); then
+                /bin/mkdir \(path)/success
+            else
+                /bin/mkdir \(path)/failure
+                exit 1
+            fi
+        fi
+        """
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                   attributes: [.posixPermissions: 0o700])
+        } catch {
+            accountStates[id, default: ProviderAccountState()].lastAuthReadFailed = true
+            accountStates[id]?.isWaitingForSignIn = false
+            return
+        }
+        guard openTerminal(command) else {
+            try? FileManager.default.removeItem(at: directory)
+            accountStates[id, default: ProviderAccountState()].lastAuthReadFailed = true
+            accountStates[id]?.isWaitingForSignIn = false
+            return
+        }
+
+        accountStates[id, default: ProviderAccountState()].isWaitingForSignIn = true
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        accountSignInWatches[id] = Task { [weak self] in
+            var terminalCompleted = false
+            var verified = false
             defer {
-                if !Task.isCancelled {
-                    self?.accountStates[account.id]?.isWaitingForSignIn = false
-                    self?.accountSignInWatches[account.id] = nil
+                try? FileManager.default.removeItem(at: directory)
+                if !Task.isCancelled, let self, self.isLiveAccount(account) {
+                    self.accountStates[id]?.isWaitingForSignIn = false
+                    if !verified { self.accountStates[id]?.lastAuthReadFailed = true }
+                    self.accountSignInWatches[id] = nil
                 }
             }
-            let deadline = Date.now.addingTimeInterval(300)
-            await oldRefresh?.value
-            _ = await oldAuth?.value
-            while !Task.isCancelled, Date.now < deadline {
-                try? await Task.sleep(for: .seconds(3))
-                guard let self, !Task.isCancelled, self.isLiveAccount(account),
-                      self.executable(for: account.provider) != nil else { return }
+            while !Task.isCancelled, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: min(interval, ContinuousClock.now.duration(to: deadline)))
+                guard let self, !Task.isCancelled, self.isLiveAccount(account), ContinuousClock.now < deadline else { return }
+                if !terminalCompleted {
+                    if FileManager.default.fileExists(atPath: failure.path) { return }
+                    guard FileManager.default.fileExists(atPath: success.path) else { continue }
+                    terminalCompleted = true
+                    // লগইন চলাকালে শুরু হওয়া চেক শেষ হওয়ার আগে একই হোমে আরেকটি CLI চালাই না।
+                    let refresh = self.accountRefreshes[id]
+                    let auth = self.authRefreshes[id]
+                    self.cancelAccountChecks(id)
+                    await refresh?.value
+                    _ = await auth?.value
+                    guard !Task.isCancelled, self.isLiveAccount(account), ContinuousClock.now < deadline else { return }
+                    self.accountStates[id]?.lastAuthReadFailed = true
+                    self.accountStates[id]?.lastUsageReadFailed = PlanLimitsReader.exposesLimits(account.provider)
+                }
+                guard self.executable(for: account.provider) != nil else { return }
                 await self.refreshAccount(account)
-                guard !Task.isCancelled, self.isLiveAccount(account) else { return }
-                guard self.accountState(account.id).canFinishSignIn(for: account.provider) else { continue }
-                self.accountStates[account.id]?.isWaitingForSignIn = false
-                if self.accounts.activeAccount(for: account.provider)?.id == account.id {
+                guard !Task.isCancelled, self.isLiveAccount(account), ContinuousClock.now < deadline else { return }
+                guard self.accountState(id).canFinishSignIn(for: account.provider) else { continue }
+                verified = true
+                self.accountStates[id]?.isWaitingForSignIn = false
+                if self.accounts.activeAccount(for: account.provider)?.id == id {
                     if !self.status(account.provider).isInstalled { await self.refresh(account.provider) }
-                    if !Task.isCancelled, self.accounts.activeAccount(for: account.provider)?.id == account.id {
+                    if !Task.isCancelled, self.accounts.activeAccount(for: account.provider)?.id == id {
                         await self.loadCatalog(account.provider, force: true)
                     }
                 }
@@ -528,9 +580,7 @@ extension ProviderRegistry {
         guard !account.isDefault, isLiveAccount(account) else { return }
         removingAccounts.insert(account.id)
         defer { removingAccounts.remove(account.id) }
-        accountRefreshes[account.id]?.cancel()
-        authRefreshes[account.id]?.cancel()
-        accountReads[account.id] = nil
+        cancelAccountChecks(account.id)
         accountStates[account.id] = nil
         accountSignInWatches[account.id]?.cancel()
         accountSignInWatches[account.id] = nil
@@ -550,8 +600,12 @@ extension ProviderRegistry {
         guard let home = account.home, let variable = account.provider.accountHomeVariable else {
             return account.provider.loginCommand
         }
-        let quoted = "'" + home.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let quoted = quoteLoginPath(home)
         let unset = ProviderAccountStore.isolatedAuthEnvironmentKeys(for: account.provider).map { "-u \($0)" }
         return (["/usr/bin/env"] + unset + ["\(variable)=\(quoted)", account.provider.loginCommand]).joined(separator: " ")
+    }
+
+    private static func quoteLoginPath(_ path: String) -> String {
+        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses DiskWriter, continuation checkpoints, and isolated thread storage.
- * [OUTPUT]: Checks competing transitions, transcript saves, and preservation of committed revisions.
+ * [OUTPUT]: Checks competing transitions, single-use destination drafts, transcript saves and committed revisions.
  * [POS]: Exercises the continuation write boundary with independent writer queues.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -10,6 +10,56 @@ import XCTest
 @testable import Ensembyte
 
 final class ContinuationDiskClaimTests: XCTestCase {
+    func testNewChatHandoffCommitsItsFirstTurnOnceAndPreservesDraftOnConflict() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let writer = DiskWriter(threadsDirectory: fixture.directory)
+        let intent = try XCTUnwrap(ContinuationHandoffIntent(
+            sourceThreadID: UUID(), sourceCheckpointID: UUID(), destinationThreadID: fixture.id,
+            destinationAccountID: UUID(), destinationProvider: .codex, draftText: "Finish this", autoStart: true))
+        let prepared = await writer.prepareHandoffDestination(intent)
+        XCTAssertTrue(prepared)
+        let draft = try fixture.readHead()
+        var proposed = ThreadSave(head: draft, dirtyTurns: [:])
+        XCTAssertFalse(writer.claimHandoffTurn(proposed, consuming: intent))
+        var turn = TurnRecord(index: 0)
+        let item = TimelineItem(turnID: turn.id, content: .user(UserMessage(text: intent.draftText)))
+        turn.userItemID = item.id
+        proposed.head.turns = [turn]
+        proposed.head.items = [item]
+        for i in 0..<5 {
+            var changed = draft
+            switch i {
+            case 0: changed.turns = [TurnRecord(index: 0)]
+            case 1: changed.turnIndex = [ThreadTurnReference(id: UUID(), revision: 1)]
+            case 2: changed.continuationCheckpoint = fixture.waiting
+            case 3: changed.followUps = [FollowUpPrompt(text: "Keep this", attachments: [])]
+            default: changed.handoffDraft = nil
+            }
+            let existing = try JSONEncoder.storage.encode(changed)
+            try existing.write(to: fixture.headURL)
+            XCTAssertFalse(writer.claimHandoffTurn(proposed, consuming: intent))
+            XCTAssertEqual(try Data(contentsOf: fixture.headURL), existing)
+        }
+        try JSONEncoder.storage.encode(draft).write(to: fixture.headURL)
+        let writers = (0..<4).map { _ in DiskWriter(threadsDirectory: fixture.directory) }
+        let candidate = proposed
+        let wins = await withTaskGroup(of: Bool.self) { group in
+            for i in 0..<2_000 {
+                group.addTask { writers[i % writers.count].claimHandoffTurn(candidate, consuming: intent) }
+            }
+            var count = 0
+            for await committed in group where committed { count += 1 }
+            return count
+        }
+        XCTAssertEqual(wins, 1)
+        XCTAssertFalse(writer.claimHandoffTurn(proposed, consuming: intent))
+        let committed = try fixture.readHead()
+        XCTAssertNil(committed.handoffDraft)
+        XCTAssertEqual(committed.turns.map(\.id), [turn.id])
+        XCTAssertEqual(committed.items.map(\.id), [item.id])
+    }
+
     func testOnlyOneWriterClaimsTheSameWait() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

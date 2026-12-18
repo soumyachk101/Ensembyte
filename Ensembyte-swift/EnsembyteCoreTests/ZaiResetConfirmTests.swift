@@ -1,7 +1,7 @@
 /**
  * [INPUT]: স্থানীয় URLSession দিয়ে Z.ai-এর কৃত্রিম মিটার, কার্ড আর চাবির অবস্থা।
  * [OUTPUT]: শুধু সঠিক সময়সীমা খালি হলেই reset নিশ্চিত হয়।
- * [POS]: খরচের আগে কার্ড আর চাবি মিলিয়ে দেখে। খরচের পরে একই মিটার যাচাই করে।
+ * [POS]: খালি মিটারে খরচ আটকায়। চাবি বদলালে বা বাতিল করলে পুরোনো ফল আর আসে না।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -90,7 +90,8 @@ final class ZaiResetConfirmTests: XCTestCase {
     func testResetChecksSelectedCardAndPeriodAgainBeforeSingleSpend() async throws {
         let session = ZaiResetFixture.session()
         defer { session.invalidateAndCancel() }
-        for (key, card) in [("valid", "FIVE_HOUR:7"), ("weekly", "WEEK:7")] {
+        for (key, card) in [("valid", "FIVE_HOUR:7"), ("weekly", "WEEK:7"),
+                            ("other-cleared", "FIVE_HOUR:7"), ("above-threshold", "FIVE_HOUR:7")] {
             ZaiResetFixture.clear(key)
             let result = try await ZaiAPI.consumeResetCredit(
                 apiKey: key, creditID: card, session: session, isCurrent: { true }
@@ -103,6 +104,64 @@ final class ZaiResetConfirmTests: XCTestCase {
             XCTAssertTrue(before.contains("cards"))
             XCTAssertTrue(calls.dropFirst(before.count + 1).contains("quota"))
         }
+    }
+
+    @MainActor
+    func testAlreadyClearedSelectedMeterDoesNotSpendEvenIfAnotherPeriodIsUsed() async throws {
+        let session = ZaiResetFixture.session()
+        defer { session.invalidateAndCancel() }
+        for key in ["cleared", "cleared-threshold"] {
+            ZaiResetFixture.clear(key)
+            let outcome = try await ZaiAPI.consumeResetCredit(
+                apiKey: key, creditID: "FIVE_HOUR:7", session: session, isCurrent: { true }
+            )
+            XCTAssertEqual(outcome, .nothingToReset)
+            let calls = ZaiResetFixture.calls(key)
+            XCTAssertTrue(calls.contains("quota"))
+            XCTAssertFalse(calls.contains("use"))
+        }
+    }
+
+    @MainActor
+    func testKeyChangesBeforeOrDuringConfirmationStopOldKeyPollingAndSuccess() async throws {
+        let session = ZaiResetFixture.session()
+        defer { session.invalidateAndCancel() }
+        for key in ["before-confirm", "during-confirm", "during-pending"] {
+            ZaiResetFixture.clear(key)
+            let outcome = try await ZaiAPI.consumeResetCredit(
+                apiKey: key, creditID: "FIVE_HOUR:7", session: session, isCurrent: {
+                    let calls = ZaiResetFixture.calls(key)
+                    if key == "before-confirm" { return !calls.contains("use") }
+                    return calls.filter { $0 == "quota" }.count < 2
+                }
+            )
+            XCTAssertEqual(outcome, .pending, key)
+            let calls = ZaiResetFixture.calls(key)
+            XCTAssertEqual(calls.filter { $0 == "use" }.count, 1, key)
+            XCTAssertEqual(calls.filter { $0 == "quota" }.count, key == "before-confirm" ? 1 : 2, key)
+        }
+    }
+
+    @MainActor
+    func testCancellationAfterRedemptionStopsFurtherRequestsAndStaleConfirmation() async throws {
+        let key = "cancel-confirm"
+        ZaiResetFixture.clear(key)
+        let session = ZaiResetFixture.session()
+        defer { session.invalidateAndCancel() }
+        let task = Task { @MainActor in
+            try await ZaiAPI.consumeResetCredit(
+                apiKey: key, creditID: "FIVE_HOUR:7", session: session, isCurrent: {
+                    if ZaiResetFixture.calls(key).filter({ $0 == "quota" }).count == 2 {
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }
+                    return true
+                }
+            )
+        }
+        let outcome = try await task.value
+        XCTAssertTrue(task.isCancelled)
+        XCTAssertEqual(outcome, .pending)
+        XCTAssertEqual(ZaiResetFixture.calls(key), ["quota", "cards", "use", "quota"])
     }
 
     @MainActor
@@ -175,11 +234,25 @@ private final class ZaiResetFixture: URLProtocol, @unchecked Sendable {
         switch url {
         case ZaiAPI.quotaURL:
             method = "quota"
-            let used = Self.calls(key).contains("use") ? 0 : 90
+            let calls = Self.calls(key)
+            let lagging = key == "during-pending" && calls.filter { $0 == "quota" }.count == 1
+            let used = (calls.contains("use") && !lagging) || key == "cleared" ? 0 : 90
             var meter: JSONValue = ["type": "CREDIT_LIMIT", "percentage": .int(used), "unit": 3, "number": 5]
             if key == "weekly" { meter = ["type": "TOKENS_LIMIT", "percentage": .int(used), "unit": 6, "number": 1] }
             if key == "missing-period" { meter = ["type": "CREDIT_LIMIT", "percentage": 90] }
-            payload = ["limits": [meter]]
+            if key == "above-threshold", !calls.contains("use") {
+                meter = ["type": "CREDIT_LIMIT", "percentage": 0.02, "unit": 3, "number": 5]
+            }
+            if key == "cleared-threshold" {
+                meter = ["type": "CREDIT_LIMIT", "percentage": 0.01, "unit": 3, "number": 5]
+            }
+            if ["cleared", "cleared-threshold", "other-cleared"].contains(key) {
+                let other: JSONValue = ["type": "CREDIT_LIMIT", "percentage": .int(key == "other-cleared" ? 0 : 45),
+                                        "unit": 6, "number": 1]
+                payload = ["limits": [other, meter]]
+            } else {
+                payload = ["limits": [meter]]
+            }
         case ZaiAPI.resetListURL:
             method = "cards"
             let card: JSONValue = switch key {

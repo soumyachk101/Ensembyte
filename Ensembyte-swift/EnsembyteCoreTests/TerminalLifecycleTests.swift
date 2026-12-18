@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses temporary workspaces, a recording launcher, and synthetic SwiftTerm output.
- * [OUTPUT]: Checks shell sharing, explicit script runs, reconnect ownership, and scrollback eviction.
- * [POS]: Exercises TerminalStore and its SwiftTerm view without spawning a shell.
+ * [OUTPUT]: Checks login script isolation, explicit runs, reconnect ownership, and scrollback eviction.
+ * [POS]: Exercises Workspace with an isolated shell fixture and TerminalStore with a recording launcher.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -10,6 +10,40 @@ import XCTest
 
 @MainActor
 final class TerminalLifecycleTests: XCTestCase {
+    func testConcurrentLoginsKeepPrivateScriptsAndRemoveEachAfterUse() async throws {
+        let fixture = try TemporaryTestWorkspace()
+        defer { fixture.cleanUp() }
+        var opened: [URL] = []
+        for id in ["first", "second"] {
+            XCTAssertTrue(Workspace.openTerminal(running: "/usr/bin/env LOGIN_ID=\(id) /usr/bin/printenv LOGIN_ID") {
+                opened.append($0)
+                return true
+            })
+        }
+        XCTAssertEqual(Set(opened).count, 2)
+        let manager = FileManager.default
+        for (script, id) in zip(opened.reversed(), ["second", "first"]) {
+            XCTAssertEqual(script.pathExtension, "command")
+            let permissions = try manager.attributesOfItem(atPath: script.path)[.posixPermissions] as? NSNumber
+            XCTAssertEqual(permissions?.intValue, 0o700)
+            let result = try await Shell.run(URL(fileURLWithPath: "/bin/zsh"), ["-f", script.path],
+                                             environment: fixture.environment, timeout: 5)
+            XCTAssertTrue(result.succeeded)
+            XCTAssertEqual(result.output.trimmed, id)
+            XCTAssertFalse(manager.fileExists(atPath: script.path))
+        }
+    }
+
+    func testTerminalFailureCleansOnlyItsOwnScriptAndRejectsEmptyCommands() throws {
+        var rejected: URL?
+        XCTAssertFalse(Workspace.openTerminal(running: "true") { rejected = $0; return false })
+        let script = try XCTUnwrap(rejected)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: script.path))
+        for command in [" ", "login\0wrong"] {
+            XCTAssertFalse(Workspace.openTerminal(running: command) { _ in XCTFail(); return true })
+        }
+    }
+
     func testExitedScriptSessionReconnectsAsFreshShellInTheSameTabPosition() throws {
         let fixture = try TemporaryTestWorkspace()
         defer { fixture.cleanUp() }
