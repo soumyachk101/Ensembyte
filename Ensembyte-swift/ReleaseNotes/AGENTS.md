@@ -36,5 +36,6 @@
 - 1.1.30.md — macOS 1.1.30 সংস্করণের নোট।
 - 1.1.31.md — macOS 1.1.31 সংস্করণের নোট।
 - 1.1.32.md — macOS 1.1.32 বিল্ড ১৬-এর অ্যাকাউন্ট আর installer পরিবর্তন।
+- 1.1.33.md — macOS 1.1.33 বিল্ড ১৭-এর অ্যাকাউন্ট বদল আর workspace ক্রেডিট।
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

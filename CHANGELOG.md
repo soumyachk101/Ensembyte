@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The umbrella version tracks cross-project work. Each subproject (Ensembyte-swift,
 Ensembyte-rust) keeps its own changelog for platform-specific changes.
 
+## [1.1.33] - 2026-12-19
+
+### macOS Updates (`Ensembyte-swift/`)
+- After a failed request, Send respects the account you selected while the request was running. You can reselect the default account when the open chat still uses a different one.
+- Codex checks the destination again before switching. A workspace credit refusal temporarily excludes other accounts known to share that workspace. An individual usage limit still allows an eligible teammate.
+- Usage meters now show the percentage used. A workspace credit error blocks spending a banked reset on an issue it cannot fix.
+- If the new account is unavailable, your draft stays in place. Queued messages keep their attachments, and editing a blocked request no longer erases its history.
+
 ## [1.1.32] - 2026-12-18
 
 ### macOS Updates (`Ensembyte-swift/`)
