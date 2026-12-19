@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses AutoSwitchPolicy, AccountCooldownTracker, AutoSwitchDraftBuilder, AutoContinue, AppModel, ThreadRuntime, and isolated multi-account Codex, Claude and Grok CLI fixtures.
  * [OUTPUT]: Verifies fallback selection, cooldowns, per-request hop limits, Continue targets, recovered login checks, composer edits during handoff, wake and restart after undo, replay and ping-pong prevention, secret sanitization, settings persistence, same-thread transcript and sidebar continuity, checkpoint controls, multi-window reset timing, and lossless queued work across account handoffs.
- * [POS]: Exercises provider limit recovery and verifies the account receiving each manual Send after a workspace refusal.
+ * [POS]: Exercises provider limit recovery and verifies manual Send independently of the automatic switch settings.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -1679,6 +1679,9 @@ final class AutoSwitchAccountTests: XCTestCase {
         let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 0), ("95", 0)])
         defer { fixture.cleanUp() }
 
+        fixture.app.settings.autoSwitchAccountOnLimit = false
+        fixture.app.settings.autoContinueAfterLimit = false
+
         // Accounts 0 and 1 share the same email; Account 2 has stale/missing usage in headroom check.
         fixture.app.providers.accounts.noteIdentity(fixture.accounts[0].id, email: "Soumya@Example.com", plan: "team")
         fixture.app.providers.accounts.noteIdentity(fixture.accounts[1].id, email: "  soumya@example.com ", plan: "team")
@@ -1722,7 +1725,7 @@ final class AutoSwitchAccountTests: XCTestCase {
         }
         runtime.rehearseTurn("Fail-closed probe test")
         session.onEvent?(.usageLimit(resetsAt: nil))
-        runtime.rehearse(.turnCompleted(status: .failed, error: "Usage limit", identity: nil))
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Usage limit reached", identity: nil))
         let idle = await fixture.eventually { !runtime.isRunning && runtime.lastTurnHitLimit }
         XCTAssertTrue(idle)
 
