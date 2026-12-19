@@ -1,6 +1,6 @@
 /**
  * [INPUT]: EffortScale, EffortSliderCard এবং SwiftUI ImageRenderer।
- * [OUTPUT]: মডেলের স্তর, প্যানেলের আকার অনুযায়ী ড্র্যাগ, কিবোর্ড, অ্যানিমেশন আর কার্ডের রেন্ডার যাচাই করে।
+ * [OUTPUT]: মডেলের স্তর, AppKit প্যানেলে ধাপে ধাপে ড্র্যাগ, কিবোর্ড, অ্যানিমেশন আর কার্ডের রেন্ডার যাচাই করে।
  * [POS]: প্রোভাইডার চালু না করে Composer ও Settings-এর একই নিয়ন্ত্রণ পরীক্ষা করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -184,33 +184,41 @@ final class EffortSliderTests: XCTestCase {
                     .environment(\.layoutDirection, rtl ? .rightToLeft : .leftToRight)
                 let window = panel()
                 defer { window.orderOut(nil) }
-                let host = NSHostingView(rootView: card)
+                let host = SliderHost(rootView: card)
                 window.contentView = host
                 // ট্র্যাকের স্থান প্যানেলের চূড়ান্ত মাপ থেকে নিই। SwiftUI-কে আগে জেসচার বসাতে দিই।
                 window.setContentSize(host.fittingSize)
                 window.center()
-                window.alphaValue = 0.02
+                window.alphaValue = 0.05
                 window.orderBack(nil)
                 try await Task.sleep(for: .milliseconds(100))
+                window.displayIfNeeded()
                 window.layoutIfNeeded()
                 host.layoutSubtreeIfNeeded()
                 XCTAssertLessThanOrEqual(host.fittingSize.height, 150)
                 let railY = 10 + 23 + EffortSliderGeometry.height / 2
+                let x0 = host.bounds.midX
                 func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ number: Int) async throws {
                     let event = try XCTUnwrap(NSEvent.mouseEvent(
                         with: type, location: CGPoint(x: x, y: railY), modifierFlags: [],
                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                         context: nil, eventNumber: number, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1
                     ))
-                    NSApp.sendEvent(event)
+                    window.sendEvent(event)
                     try await Task.sleep(for: .milliseconds(25))
                 }
-                let end: CGFloat = rtl ? 34 : 296
-                try await mouse(.leftMouseDown, 165, 1)
-                try await mouse(.leftMouseDragged, end, 2)
-                XCTAssertEqual(selection.writes, 0)
-                try await mouse(.leftMouseUp, end, 3)
-                try await Task.sleep(for: .milliseconds(100))
+                let end: CGFloat = rtl ? 34 : host.bounds.width - 34
+                // AppKit-এর tracking loop-এ ধারাবাহিক ইভেন্ট দিন। প্রথম drag-এই শেষ বিন্দুতে যাবেন না।
+                try await mouse(.leftMouseDown, x0, 1)
+                for step in 1...5 {
+                    try await mouse(.leftMouseDragged, x0 + (end - x0) * CGFloat(step) / 5, step + 1)
+                    XCTAssertEqual(selection.writes, 0)
+                }
+                try await mouse(.leftMouseUp, end, 7)
+                let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+                while selection.writes == 0 && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
                 XCTAssertEqual(selection.writes, 1)
                 if guided { XCTAssertEqual(selection.guidance, .thorough) }
                 else { XCTAssertEqual(selection.effort, "high") }
@@ -237,6 +245,11 @@ final class EffortSliderTests: XCTestCase {
         var writes = 0
         var effort: String? = "medium" { didSet { writes += 1 } }
         var guidance: EffortGuidance? { didSet { writes += 1 } }
+    }
+
+    @MainActor
+    private final class SliderHost<Content: View>: NSHostingView<Content> {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     }
 
     @MainActor
