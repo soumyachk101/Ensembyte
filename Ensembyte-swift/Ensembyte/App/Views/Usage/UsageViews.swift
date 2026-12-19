@@ -1,6 +1,6 @@
 /**
  * [INPUT]: চ্যাটের মালিক, প্রোভাইডার আর অ্যাকাউন্টের সর্বশেষ চেক।
- * [OUTPUT]: ব্যবহারের সীমা, লগইন, আবার চেক করা আর পরিচয় আর workspace যাচাই করা reset।
+ * [OUTPUT]: ব্যবহৃত শতাংশ, workspace ক্রেডিটের বাধা, লগইন, আবার চেক করা আর পরিচয় আর workspace যাচাই করা reset।
  * [POS]: চ্যাট আর সেটিংসে একই অ্যাকাউন্টের ফল আর কাজ একসঙ্গে রাখে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -10,6 +10,11 @@ struct PlanLimitsView: View {
     @Environment(AppModel.self) private var model
     let provider: ProviderKind
     var boundAccountID: UUID? = nil
+
+    static func usageText(_ percent: Double) -> String {
+        guard percent.isFinite, percent >= 0 else { return "Unknown" }
+        return percent.formatted(.number.precision(.fractionLength(0))) + "% used"
+    }
 
     var body: some View {
         let registry = model.providers
@@ -55,7 +60,7 @@ struct PlanLimitsView: View {
                 }
                 // The rule sits between the windows and the banked resets, so only where
                 // both are there: a plan with no resets to bank used to end on a line to nothing.
-                if let credits = limits.resetCredits {
+                if let credits = limits.resetCredits, !limits.workspaceCreditsDepleted {
                     if !limits.windows.isEmpty {
                         Divider()
                             .padding(.top, 14)
@@ -163,7 +168,7 @@ private struct LimitRow: View {
                         .foregroundStyle(Chrome.secondaryText)
                         .lineLimit(1)
                 }
-                Text(verbatim: "\(Int(window.percent.rounded()))%")
+                Text(verbatim: PlanLimitsView.usageText(window.percent))
                     .font(.system(size: 12))
                     .foregroundStyle(Chrome.secondaryText)
                     .monospacedDigit()

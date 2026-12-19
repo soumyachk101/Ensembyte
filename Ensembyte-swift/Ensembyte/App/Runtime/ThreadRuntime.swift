@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses provider sessions, account-scoped failures on dispatch, completion and exit, EffortScale, lifecycle gates, DiskWriter, and workspace services.
  * [OUTPUT]: Binds provider sessions, saves interruption evidence, versions timeline data, holds a streaming flush for the rest of a scroll interval, flushes buffered deltas on teardown or session retirement, retains checkpoint controls, scopes account visits to one request and commits only fully merged queued work on automatic failover, dispatches project-scoped manual handoffs with attachments, forwards auto-merge verification requirements into Hydra head report turns, and scopes Mission Control actions to the displayed goal.
- * [POS]: Protects queued work and persists the first handoff edit as a manual-send requirement. Only composer Send can consume a held draft. Checks credentials before reuse and dispatch. Binds native effort and delegates event admission to lifecycle gates.
+ * [POS]: Routes manual Send from the failed turn's account and scoped selection. Holds drafts and queued work on a workspace denial until a verified recovery or explicit handoff. Checks credentials before reuse and dispatch. Binds native effort and delegates event admission to lifecycle gates.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -240,7 +240,7 @@ final class ThreadRuntime {
     private var persistedHandoffDraft: ContinuationHandoffIntent?
     @ObservationIgnored private var stagedHandoffDraft: ComposerDraft?
     private(set) var handoffRequiresManualSend = false
-    private(set) var lastLimitSelectionGeneration: UInt64 = 0
+    @ObservationIgnored private var turnSelectionBaseline: (turnID: UUID, generation: UInt64)?
     private(set) var isContinuingStoppedThread = false
     @ObservationIgnored private var dispatchingHandoff: ContinuationHandoffIntent?
     @ObservationIgnored private var writingContinuation = false
@@ -607,7 +607,14 @@ final class ThreadRuntime {
     @ObservationIgnored private var historyLoad: Task<Void, Never>?
     private var historyWriteBlocked = false
     @ObservationIgnored private var persistenceEnabled = true
-    @ObservationIgnored private var currentTurnID: UUID?
+    @ObservationIgnored private var currentTurnID: UUID? {
+        didSet {
+            // টার্ন চলাকালে বাছা অ্যাকাউন্টটি ব্যর্থতার পরে পরের Send-এ কাজে লাগে।
+            if let currentTurnID, currentTurnID != oldValue {
+                turnSelectionBaseline = (currentTurnID, app?.providers.accountSelectionGeneration ?? 0)
+            }
+        }
+    }
     /// The turn being closed (see `finishTurn`): its id is taken out of `currentTurnID`
     /// first, and its diffs are then waited for. An event landing in that wait (a late
     /// tool result, a notice, a Hydra note) still belongs to the turn; filed under no turn
@@ -1084,30 +1091,45 @@ final class ThreadRuntime {
         guard !isDictating else { return }
         guard !isRecoveringProviderTurn, !isReverting, !isContinuingStoppedThread, !draft.isEmpty, phase == .idle else { return }
         let previousDraft = draft
+        if isLoadingHistory, let thread, thread.provider.supportsAccounts, thread.providerAccountID != nil {
+            // শেষ ব্যর্থতার বার্তা ডিস্কে থাকলে সেটি পড়েই অ্যাকাউন্ট বাছি।
+            Task { [weak self] in
+                guard let self else { return }
+                await ensureLoaded()
+                guard !isLoadingHistory, !historyWriteBlocked, persistenceEnabled, draft == previousDraft else { return }
+                send()
+            }
+            return
+        }
         let attachments = draft.attachments
         let outgoing = draft.outgoingText.trimmingCharacters(in: .whitespacesAndNewlines)
         if handleLocalCommand(outgoing) {
             draft = ComposerDraft()
             return
         }
-        draft = ComposerDraft()
-        // With every message going to a head, the lead stays idle for the reports.
-        if dispatchSentHead(text: outgoing, attachments: attachments) { return }
-        if let manualSwitchAccountID = manualSwitchTargetAfterLimit() {
+        switch limitSendRoute {
+        case .hold(let reason):
+            app?.showToast(reason)
+            return
+        case .handoff(let accountID):
             isContinuingStoppedThread = true
             Task { [weak self] in
                 guard let self else { return }
                 defer { self.isContinuingStoppedThread = false }
                 let handedOff = await self.app?.autoContinue.continueStoppedThread(
-                    self.threadID, on: manualSwitchAccountID, userPrompt: outgoing, attachments: attachments
+                    self.threadID, on: accountID, submitting: previousDraft
                 )
                 if handedOff == nil {
-                    if self.draft.isEmpty { self.draft = previousDraft }
                     self.app?.showToast("Could not switch this chat to the selected account. Check account status or start a new chat.")
                 }
             }
             return
+        case .direct:
+            break
         }
+        draft = ComposerDraft()
+        // With every message going to a head, the lead stays idle for the reports.
+        if dispatchSentHead(text: outgoing, attachments: attachments) { return }
         let completedTurn = !hasHandoffDraft && turns.last?.status == .completed ? turns.last?.id : nil
         let submittedHandoff = persistedHandoffDraft.flatMap { $0.autoStart ? $0 : nil }
         Task {
@@ -1120,13 +1142,23 @@ final class ThreadRuntime {
         session?.isRunning == true && turns.isEmpty && thread?.providerSessionID == nil
     }
 
-    private var lastTurnLimitNoticeMatch: (hasLimitNotice: Bool, latestActionableEntryID: String?, latestItemDate: Date?) {
-        guard phase == .idle, let lastTurn = turns.last, lastTurn.status == .failed else {
-            return (false, nil, nil)
-        }
+    private struct LimitNotices {
+        var hasLimitNotice = false
+        var workspaceDepleted = false
+        var latestActionableEntryID: String?
+        var latestItemDate: Date?
+    }
+
+    private var lastTurnLimitNoticeMatch: LimitNotices {
+        guard phase == .idle, let lastTurn = turns.last, lastTurn.status == .failed else { return LimitNotices() }
+        return limitNotices(for: lastTurn)
+    }
+
+    private func limitNotices(for lastTurn: TurnRecord) -> LimitNotices {
         var latestDate: Date?
         var latestActionableID: String?
         var hasCheckpointNotice = false
+        var workspaceDepleted = false
         var foundLimitNotice = (continuationCheckpoint?.state == .waiting)
         var seenLastTurn = false
         for entry in entries.reversed() {
@@ -1134,6 +1166,10 @@ final class ThreadRuntime {
                 seenLastTurn = true
                 if latestDate == nil { latestDate = entry.item.date }
                 if case .notice(let notice) = entry.item.content {
+                    if notice.level != .info, UsageLimitSignal.workspaceDepleted(notice.message) {
+                        workspaceDepleted = true
+                        foundLimitNotice = true
+                    }
                     if notice.limit?.checkpointID != nil {
                         hasCheckpointNotice = true
                         foundLimitNotice = true
@@ -1151,11 +1187,16 @@ final class ThreadRuntime {
                 break
             }
         }
-        return (foundLimitNotice, hasCheckpointNotice ? nil : latestActionableID, latestDate)
+        return LimitNotices(hasLimitNotice: foundLimitNotice, workspaceDepleted: workspaceDepleted,
+                            latestActionableEntryID: hasCheckpointNotice ? nil : latestActionableID, latestItemDate: latestDate)
     }
 
     var lastTurnHitLimit: Bool {
         lastTurnLimitNoticeMatch.hasLimitNotice
+    }
+
+    var lastTurnHitWorkspaceLimit: Bool {
+        lastTurnLimitNoticeMatch.workspaceDepleted
     }
 
     var hasPendingProposedPlanInLastTurn: Bool {
@@ -1189,42 +1230,57 @@ final class ThreadRuntime {
     }
 
     func manualSwitchTargetAfterLimit() -> UUID? {
-        guard !isContinuingStoppedThread,
-              lastTurnHitLimit,
-              continuationCheckpoint?.approvedHandoff == nil,
-              let app, let thread = app.thread(threadID),
-              !thread.isHydraHead, !thread.isArchived,
-              thread.provider.supportsAccounts,
-              let sourceAccountID = thread.providerAccountID,
-              !app.autoContinue.hasActiveHydraTeam(threadID),
-              !app.autoContinue.isHandoffInFlight(for: threadID),
-              let selection = app.providers.lastManualSelection[thread.provider],
-              selection.generation > lastLimitSelectionGeneration,
-              let active = app.providers.accounts.activeAccount(for: thread.provider),
-              selection.accountID == active.id,
-              active.id != sourceAccountID,
-              !app.providers.sharesIdentity(active, with: sourceAccountID) else {
-            return nil
-        }
-        if selection.scopedThreadID != nil || selection.scopedProjectID != nil {
-            guard selection.scopedThreadID == threadID || selection.scopedProjectID == thread.projectID else {
-                return nil
+        guard case .handoff(let id) = limitSendRoute else { return nil }
+        return id
+    }
+
+    private enum LimitSendRoute {
+        case direct, handoff(UUID), hold(String)
+    }
+
+    private var limitSendRoute: LimitSendRoute {
+        guard let app, let thread, !thread.isHydraHead, !thread.isArchived, !hasHandoffDraft,
+              thread.provider.supportsAccounts, let source = thread.providerAccountID, lastTurnHitLimit else { return .direct }
+        let workspaceDenied = thread.provider == .codex && lastTurnHitWorkspaceLimit
+        guard let selected = scopedSelection(in: app, thread: thread), selected != source else {
+            if workspaceDenied && !canRetryWorkspace(app.providers.accountState(source)) {
+                return .hold("This workspace is out of credits. Choose another account or refresh usage after a refill.")
             }
+            return .direct
+        }
+        // ভুল বা অচল গন্তব্য মানে পুরোনো অ্যাকাউন্টে আবার পাঠানোর অনুমতি নেই।
+        let state = app.providers.accountState(selected)
+        guard !isContinuingStoppedThread, continuationCheckpoint?.approvedHandoff == nil,
+              !app.autoContinue.hasActiveHydraTeam(threadID), !app.autoContinue.isHandoffInFlight(for: threadID),
+              let active = app.providers.accounts.activeAccount(for: thread.provider), active.id == selected,
+              !app.providers.sharesIdentity(active, with: source), !state.needsSignIn, !state.isWaitingForSignIn,
+              !state.isExhausted, !state.checkFailed || workspaceDenied,
+              !app.autoContinue.isAccountLimited(selected),
+              !app.autoContinue.sharesDepletedWorkspace(selected, with: threadID),
+              !handoffVisitedAccountIDs.contains(selected), handoffVisitedAccountIDs.count < AutoSwitchPolicy.maxHopCount else {
+            return .hold("The selected account cannot continue this chat. Check usage or choose a different account.")
+        }
+        return .handoff(selected)
+    }
+
+    private func scopedSelection(in app: AppModel, thread: ChatThread) -> UUID? {
+        guard let selection = app.providers.lastManualSelection[thread.provider], let turn = turns.last else { return nil }
+        if let baseline = turnSelectionBaseline, baseline.turnID == turn.id {
+            guard selection.generation > baseline.generation else { return nil }
         } else {
-            guard app.selectedThreadID == threadID || app.selectedThread?.projectID == thread.projectID else {
-                return nil
-            }
+            guard let changed = app.providers.accountSelectionChangedAt[thread.provider], changed >= turn.startedAt else { return nil }
         }
-        let state = app.providers.accountState(active.id)
-        guard state.auth != .signedOut,
-              !state.isLimitReached,
-              !state.isExhausted,
-              !state.checkFailed,
-              !app.autoContinue.isAccountLimited(active.id),
-              !handoffVisitedAccountIDs.contains(active.id) else {
-            return nil
-        }
-        return active.id
+        if let id = selection.scopedThreadID, id != threadID { return nil }
+        if let id = selection.scopedProjectID, id != thread.projectID { return nil }
+        if selection.scopedThreadID == nil, selection.scopedProjectID == nil, app.selectedThreadID != threadID { return nil }
+        return selection.accountID
+    }
+
+    private func canRetryWorkspace(_ state: ProviderAccountState) -> Bool {
+        guard case .signedIn = state.auth, !state.checkFailed, !state.needsSignIn, !state.isExhausted,
+              state.limits?.ordinaryUsageAllowed == true, state.limits?.workspaceCreditsDepleted != true,
+              let observed = state.usageObservedAt, let failed = lastLimitFailureDate, observed >= failed else { return false }
+        return Date.now.timeIntervalSince(observed) <= AutoSwitchPolicy.maxUsageAge
     }
 
     var hasHandoffDraft: Bool { persistedHandoffDraft != nil }
@@ -1301,18 +1357,12 @@ final class ThreadRuntime {
         draft = ComposerDraft()
     }
 
-    /// Draft captured by Return while a turn runs: stop the turn, then send this
-    /// right away instead of queueing it behind the queue.
-    @ObservationIgnored private var pendingSend: PendingSend?
+    /// সরাসরি পাঠানোর অনুরোধ আটকে গেলে একই আইডি আর ফাইলসহ কিউতে ফেরাই।
+    @ObservationIgnored private var pendingSend: FollowUpPrompt?
     /// A queued follow-up's turn is on its way to an idle lead (see
     /// `flushFollowUpsIfIdle`): a second prompt queued in the meantime waits its
     /// turn rather than starting one of its own, so two never double-send.
     @ObservationIgnored private var followUpFlushScheduled = false
-
-    private struct PendingSend {
-        var text: String
-        var attachments: [Attachment]
-    }
 
     /// While the lead's turn runs, Return queues the draft as a follow-up instead of
     /// stopping the turn: the lead keeps working and the prompt waits for it. With heads
@@ -1458,6 +1508,10 @@ final class ThreadRuntime {
             app?.showToast("Review or discard the recovered draft before sending a queued message.")
             return
         }
+        guard case .direct = limitSendRoute else {
+            app?.showToast("Continue the chat on an available account before sending queued work.")
+            return
+        }
         var start = index
         if let bundle = followUps[index].bundleID {
             while start > 0, followUps[start - 1].bundleID == bundle { start -= 1 }
@@ -1470,7 +1524,7 @@ final class ThreadRuntime {
             if handleLocalCommand(prompt.text.trimmingCharacters(in: .whitespacesAndNewlines)) { return }
             Task { await startTurn(text: prompt.text, attachments: prompt.attachments, explicitGraphFollowUp: true) }
         } else if pendingSend == nil {
-            pendingSend = PendingSend(text: prompt.text, attachments: prompt.attachments)
+            pendingSend = prompt
             interrupt()
         } else {
             // Return already has a message going out the moment the turn stops; this one
@@ -2043,7 +2097,7 @@ final class ThreadRuntime {
                         }
                     }
                     if let pendingSend {
-                        followUps.insert(.init(text: pendingSend.text, attachments: pendingSend.attachments), at: 0)
+                        followUps.insert(pendingSend, at: 0)
                         self.pendingSend = nil
                     }
                     appendNotice(.error, "Ensembyte could not save recovery evidence before sending this message.")
@@ -3131,6 +3185,10 @@ final class ThreadRuntime {
     /// leaves the conversation as it was. Rewound but with the files not restored, the edit
     /// waits in the composer beside the notice instead of going out against the wrong tree.
     func resend(_ turnID: UUID, text: String, attachments: [Attachment], restoreFiles: Bool) async throws {
+        await ensureLoaded()
+        guard case .direct = limitSendRoute, !hasHandoffDraft else {
+            throw ProviderError.failed("Continue on an available account before editing and resending this message.")
+        }
         let restored = try await revert(to: turnID, restoreFiles: restoreFiles)
         let edited = ComposerDraft(text: text, attachments: attachments)
         guard restored else {
@@ -3984,6 +4042,16 @@ final class ThreadRuntime {
                 group.cancelAll()
             }
         }
+        // কখনও ক্রেডিটের কারণটি শুধু নোটিশে থাকে, শেষে আসে সাধারণ ত্রুটি।
+        let workspaceDenied = status == .failed && limitNotices(for: turn).workspaceDepleted
+        if workspaceDenied && hydraAllowsAutomaticContinuation {
+            app?.autoContinue.noteLimit(threadID, resetsAt: nil, workspaceDepleted: true)
+        }
+        if workspaceDenied, let pendingSend {
+            followUps.insert(pendingSend, at: 0)
+            self.pendingSend = nil
+            saveRevision += 1
+        }
         currentTurnID = nil
         flushDeltas()
         requests.clear()
@@ -4009,9 +4077,6 @@ final class ThreadRuntime {
             $0.completedAt = .now
             if let providerDiff { $0.providerDiff = providerDiff }
             if let providerAnchor { $0.providerAnchor = providerAnchor }
-        }
-        if status == .failed {
-            lastLimitSelectionGeneration = app?.providers.accountSelectionGeneration ?? 0
         }
         if let saved = providerInterruption(for: turnID), !saved.approvals.isEmpty {
             setProviderInterruption(ProviderInterruption(approvals: saved.approvals), for: turnID)
@@ -4112,7 +4177,7 @@ final class ThreadRuntime {
             // the reply and a note says no heads went out, rather than the raw block
             // sitting there as if something were coming.
             if status != .completed { dropDelegationBlock(for: turnID, status: status) }
-            if status == .failed, let app, app.autoContinue.shouldInterceptFailedTurnForLimit(threadID) {
+            if workspaceDenied || (status == .failed && app?.autoContinue.shouldInterceptFailedTurnForLimit(threadID) == true) {
                 continues = false
             } else {
                 continues = drainFollowUps(after: status)
@@ -5897,9 +5962,9 @@ final class ThreadRuntime {
             if let accountID = thread?.providerAccountID, let account = app?.providers.accounts.account(accountID) {
                 app?.providers.refreshUsageIfNeeded(account, force: true)
             }
-        } else if hydraAllowsAutomaticContinuation, UsageLimitSignal.explicitRefusal(message) {
+        } else if hydraAllowsAutomaticContinuation, !UsageLimitSignal.workspaceDepleted(message), UsageLimitSignal.explicitRefusal(message) {
             app?.autoContinue.noteLimit(threadID, resetsAt: UsageLimitSignal.resetTime(in: message),
-                                        workspaceDepleted: UsageLimitSignal.workspaceDepleted(message))
+                                        workspaceDepleted: false)
         }
     }
 

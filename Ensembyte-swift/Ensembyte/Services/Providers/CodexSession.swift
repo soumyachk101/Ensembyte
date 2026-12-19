@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses the Codex app-server protocol, stdio transport, and account identity.
- * [OUTPUT]: টার্ন, অনুমোদন, পুনরুদ্ধার, কোটা আর যাচাই করা মালিকের reset।
+ * [OUTPUT]: টার্ন, অনুমোদন, পুনরুদ্ধার, সদস্য ও workspace-এর পৃথক ক্রেডিট ত্রুটি আর যাচাই করা মালিকের reset।
  * [POS]: Codex-এর টার্ন চালায়। একই সংযোগে মালিক, workspace ও কার্ড মিলিয়ে reset খরচ করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -750,7 +750,8 @@ final class CodexSession: ProviderSession {
         defer { connection.close() }
         let current = try await readResetLimits(connection)
         try Task.checkCancellation()
-        guard let current, current.resetOwner == expectedOwner, current.workspace == expectedWorkspace,
+        guard let current, !current.workspaceCreditsDepleted,
+              current.resetOwner == expectedOwner, current.workspace == expectedWorkspace,
               current.resetCredits?.canUse(creditID, at: .now) == true else {
             throw ResetCreditError.rejected("Could not verify the Codex account and reset. Refresh usage and try again.")
         }
@@ -1300,17 +1301,27 @@ final class CodexSession: ProviderSession {
     static func errorMessage(_ error: JSONValue?) -> String {
         guard let error else { return "Codex reported an error." }
         let raw = error["message"]?.string ?? error.displayText
+        let nested = JSONValue.parse(raw)
+        let detail = nested?["error"] ?? nested ?? error["error"]
+        let message = detail?["message"]?.string ?? raw
+        if UsageLimitSignal.requiresSignIn(message) { return message }
+        // শুধু নির্দিষ্ট কোডে workspace শেষ ধরি। সদস্যের সীমা অন্য অ্যাকাউন্টে প্রযোজ্য নয়।
+        for data in [error, detail].compactMap({ $0 }) {
+            let codes = ["rateLimitReachedType", "code", "codexErrorInfo"].compactMap { data[$0]?.string }
+            if codes.contains("workspace_owner_credits_depleted"), !UsageLimitSignal.workspaceDepleted(message) {
+                return "This workspace is out of credits."
+            }
+            if codes.contains("workspace_member_credits_depleted"), !UsageLimitSignal.matches(message) {
+                return "This workspace member is out of credits."
+            }
+        }
         let info = error["codexErrorInfo"]?.string ?? error["code"]?.string
         if let info, ["usageLimitExceeded", "apiKeySpendLimitExceeded", "projectSpendLimitExceeded",
                       "organizationSpendLimitExceeded", "gatewaySpendLimitExceeded"].contains(info),
-           !UsageLimitSignal.matches(raw) {
-            return "Usage limit reached. \(raw)"
+           !UsageLimitSignal.matches(message) {
+            return "Usage limit reached. \(message)"
         }
-        if let nested = JSONValue.parse(raw),
-           let message = nested["error"]?["message"]?.string ?? nested["message"]?.string {
-            return message
-        }
-        return raw
+        return message
     }
 
     // MARK: - Requests

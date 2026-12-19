@@ -16,7 +16,7 @@
 - HydraPanel.swift লিডের টিম আর কাজের তালিকা দেখায়।
 - HydraProgressBar.swift এজেন্টের কাজের অগ্রগতি আঁকে।
 - HydraReportsPopover.swift একসঙ্গে আসা রিপোর্ট আলাদা করে দেখায়।
-- LimitHandoffActions.swift Continue চাপলে তখনকার খসড়া পাঠায়। চলতি checkpoint-এর অপেক্ষা বাতিল করে। একই অনুরোধে আগের অ্যাকাউন্ট আর সুইচের সীমা দেখে পরের অ্যাকাউন্ট দেখায়।
+- LimitHandoffActions.swift কম্পোজার, সেটিংস আর ব্যবহারের তালিকায় একই চ্যাটের জন্য সক্রিয় workspace, সময় আর কোটা মেলায়। Continue চাপলে তখনকার খসড়া পাঠায়। চলতি checkpoint-এর অপেক্ষা বাতিল করে। একই অনুরোধে আগের অ্যাকাউন্ট আর সুইচের সীমা দেখে পরের অ্যাকাউন্ট দেখায়।
 - MessageEditor.swift আগের বার্তার লেখা আর ফাইল সম্পাদনা করে।
 - MessagePopoverMenu.swift বার্তার মেনু দেয়।
 - NewThreadPrompt.swift প্রথম বার্তার আগে ফাঁকা চ্যাট দেখায়।

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: অস্থায়ী CLI, আলাদা হোম আর AutoSwitchAccountTests-এর একাধিক অ্যাকাউন্ট।
- * [OUTPUT]: টার্মিনালের সাইন-ইন, মালিক বদল, ক্রেডিট, প্রথম অনুরোধ আর CLI বন্ধ হলে অ্যাকাউন্ট বদল যাচাই করে।
+ * [OUTPUT]: টার্মিনালের সাইন-ইন, মালিক বদল, workspace-এর নিষেধের পরে কোটার পাঠ আর CLI বন্ধ হলে অ্যাকাউন্ট বদল যাচাই করে।
  * [POS]: আসল লগইন ছাড়াই ProviderRegistry থেকে ThreadRuntime পর্যন্ত পরীক্ষা করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -12,6 +12,39 @@ import XCTest
 @MainActor
 final class AccountRecoveryTests: XCTestCase {
     typealias Fixture = AutoSwitchAccountTests.MultiAccountFixture
+
+    func testWorkspaceTurnDenialBlocksSharedAccountsEvenAfterEmptyUsageRefresh() async throws {
+        let fixture = try Fixture(accountSpecs: [("source", 0), ("same", 0), ("other", 15)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        let registry = app.providers
+        app.settings.autoSwitchAccountOnLimit = false
+        app.settings.autoContinueAfterLimit = false
+        let source = fixture.accounts[0], sibling = fixture.accounts[1], other = fixture.accounts[2]
+        for account in [source, sibling] { try mark(account, "workspace-id", "shared") }
+        let runtime = try await fixture.makeRuntime(account: source)
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        await registry.refreshAccounts(.codex)
+        XCTAssertEqual(registry.healthyAlternateAccount(for: .codex, excluding: source.id)?.id, sibling.id)
+        runtime.rehearseTurn("continue")
+        runtime.rehearse(.turnCompleted(status: .failed, error:
+            "Your workspace is out of credits. Ask your workspace owner to refill in order to continue."))
+        let stopped = await fixture.eventually { !runtime.isRunning && runtime.lastTurnHitLimit }
+        XCTAssertTrue(stopped)
+        await registry.refreshAccounts(.codex)
+        for account in [source, sibling] {
+            let state = registry.accountState(account.id)
+            XCTAssertTrue(state.isLimitReached)
+            XCTAssertTrue(state.limits?.workspaceCreditsDepleted == true)
+            XCTAssertTrue(state.limits?.problem?.contains("out of credits") == true)
+            XCTAssertFalse(state.needsSignIn)
+            XCTAssertEqual(state.peakPercent, 0)
+        }
+        XCTAssertFalse(registry.accountState(other.id).isLimitReached)
+        XCTAssertEqual(registry.healthyAlternateAccount(for: .codex, excluding: source.id)?.id, other.id)
+        XCTAssertEqual(registry.planLimits[.codex]?.workspaceCreditsDepleted, true)
+    }
 
     func testCLIStatusRequiresExplicitEvidence() async throws {
         let workspace = try TemporaryTestWorkspace()
@@ -657,6 +690,30 @@ final class AccountRecoveryTests: XCTestCase {
                 XCTFail("Unexpected reset dispatch")
             }
         }
+    }
+
+    func testWorkspaceRefusalStopsResetBeforeCodexCanSpendIt() async throws {
+        let fixture = try Fixture(accountSpecs: [("a", 0)])
+        defer { fixture.cleanUp() }
+        let registry = fixture.app.providers
+        let account = fixture.accounts[0]
+        let auth = try XCTUnwrap(registry.beginAccountRead(account, kind: .auth))
+        registry.recordAccountAuth(.signedIn("owner@example.test"), from: auth)
+        var limits = try XCTUnwrap(CodexSession.parsePlanLimits([
+            "accountId": "shared", "ordinaryUsageAllowed": true,
+            "rateLimits": ["primary": ["usedPercent": 0]],
+            "rateLimitResetCredits": ["availableCount": 1]
+        ]))
+        limits.resetOwner = try XCTUnwrap(ProviderAccountPrincipal(provider: .codex, subject: "owner"))
+        registry.recordAccountUsage(limits, from: try XCTUnwrap(registry.beginAccountRead(account, kind: .usage)))
+        registry.noteWorkspaceCreditDenial(for: account.id)
+        do {
+            _ = try await registry.consumeResetCredit(.codex, nil, accountID: account.id, displayed: limits.resetBinding)
+            XCTFail("Workspace credits cannot be replenished with a rate-limit reset.")
+        } catch ResetCreditError.rejected(let reason) {
+            XCTAssertTrue(reason.contains("workspace"))
+        }
+        XCTAssertNil(registry.redeemingReset)
     }
 
     func testAnonymousPermissionCannotEndACodexCooldown() async throws {

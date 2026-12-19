@@ -1,6 +1,6 @@
 /**
  * [INPUT]: অস্থায়ী CLI থেকে Codex-এর কৃত্রিম কোটা, পরিচয় আর খরচের অনুরোধ।
- * [OUTPUT]: মালিক, workspace বা কার্ড বদলালে reset আটকে যায় কি না যাচাই করে।
+ * [OUTPUT]: মালিক, workspace বা কার্ড বদলালে আর workspace ক্রেডিট ফুরোলে reset থামে কি না যাচাই করে।
  * [POS]: নেটওয়ার্ক বা ব্যক্তিগত লগইন ছাড়াই CodexSession-এর JSON-RPC ক্রম পরীক্ষা করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -65,6 +65,23 @@ final class ProviderResetTests: XCTestCase {
         )
         XCTAssertEqual(unnamed, .reset)
         XCTAssertEqual(try trace(workspace), "connect limits owner card-a connect limits owner default ")
+    }
+
+    func testCodexWorkspaceBlockAtLastReadCannotSpendBankedReset() async throws {
+        let workspace = try TemporaryTestWorkspace()
+        defer { workspace.cleanUp() }
+        let cli = try workspace.writeCLI(Self.server)
+        var env = environment(workspace, credits: bank, identity: account)
+        env["LIMITS"] = #"{"accountId":"team-a","rateLimitReachedType":"workspace_owner_credits_depleted","rateLimits":{"primary":{"usedPercent":0}},"rateLimitResetCredits":\#(bank)}"#
+        do {
+            _ = try await CodexSession.consumeResetCredit(
+                executable: cli, environment: env, creditID: "card-a", expectedOwner: owner, expectedWorkspace: team
+            )
+            XCTFail("Workspace credit exhaustion must not spend a usage reset.")
+        } catch ResetCreditError.rejected { }
+        let calls = try trace(workspace).split(separator: " ")
+        XCTAssertTrue(calls.contains("limits"))
+        XCTAssertTrue(calls.allSatisfy { ["connect", "limits", "owner"].contains(String($0)) })
     }
 
     func testOlderCodexWithoutWorkspaceRequiresSameNamedCardAndOwner() async throws {

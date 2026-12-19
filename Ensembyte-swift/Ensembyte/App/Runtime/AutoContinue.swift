@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses account and workspace limit events, persisted thread checkpoints, live provider account status, active Hydra state, and a clock.
  * [OUTPUT]: Spreads same-sweep switches across healthy accounts on their originating threads, creates separate threads for manual handoffs, holds incomplete queued work, and schedules waits after all blocking windows reset.
- * [POS]: Owns continuation timers, automatic failover selection, manual composer submission and recovery checks for draft edits, login, quota and missing attachments.
+ * [POS]: Rechecks Codex workspace eligibility across automatic switches, manual submissions and recovery. Keeps workspace credit refusals separate from timed usage resets.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import AppKit
@@ -72,6 +72,19 @@ final class AutoContinue {
         accountCooldowns.isLimited(accountID, at: now())
     }
 
+    // একই চ্যাটে অ্যাকাউন্ট বদলে গেলে checkpoint-এই আগের মালিক থাকে।
+    func sharesDepletedWorkspace(_ candidateID: UUID, with sourceThreadID: UUID) -> Bool {
+        guard let app, let runtime = app.existingRuntime(for: sourceThreadID),
+              runtime.thread?.provider == .codex,
+              let sourceID = runtime.continuationCheckpoint?.accountID ?? runtime.thread?.providerAccountID,
+              let workspace = app.providers.accountState(sourceID).codexWorkspace,
+              app.providers.accountState(candidateID).codexWorkspace == workspace else { return false }
+        if app.providers.accountState(sourceID).limits?.workspaceCreditsDepleted == true { return true }
+        guard runtime.lastTurnHitWorkspaceLimit, let failureDate = runtime.lastLimitFailureDate else { return false }
+        let age = app.providers.accountObservationNow().timeIntervalSince(failureDate)
+        return age >= -AutoSwitchPolicy.maxClockSkewTolerance && age < AccountCooldownTracker.defaultCooldown
+    }
+
     func shouldInterceptFailedTurnForLimit(_ threadID: UUID) -> Bool {
         guard let note = noted[threadID], let app,
               app.settings.autoContinueAfterLimit || app.settings.autoSwitchAccountOnLimit,
@@ -98,6 +111,9 @@ final class AutoContinue {
     func noteLimit(_ threadID: UUID, resetsAt: Date?, workspaceDepleted: Bool = false) {
         guard let runtime = app?.existingRuntime(for: threadID), let owner = runtime.limitOwner,
               let turnID = runtime.continuationSourceTurnID else { return }
+        if workspaceDepleted, owner.provider == .codex, let accountID = owner.accountID {
+            app?.providers.noteWorkspaceCreditDenial(for: accountID)
+        }
         let reset = resetsAt.flatMap { $0 > now() ? $0 : nil }
         let previous = noted[threadID].flatMap { $0.owner == owner && $0.sourceTurnID == turnID ? $0 : nil }
         let depleted = workspaceDepleted || previous?.workspaceDepleted == true
@@ -245,6 +261,12 @@ final class AutoContinue {
         if let refreshAccounts {
             await refreshAccounts(provider)
         } else if let app {
+            // আগের চেকের সঙ্গে নতুন চেক মিশলে পুরোনো ওয়ার্কস্পেস বেছে নেওয়া যায়।
+            if provider == .codex {
+                let pending = app.providers.accounts.accounts(for: provider).compactMap { app.providers.accountRefreshes[$0.id] }
+                for task in pending { await task.value }
+                guard !Task.isCancelled else { return }
+            }
             await app.providers.refreshAccounts(provider, force: true)
         }
     }
@@ -255,6 +277,29 @@ final class AutoContinue {
         } else if let app {
             await app.providers.refreshAccount(account)
         }
+    }
+
+    // ক্লিকের আগে শুরু হওয়া চেকের উত্তর দিয়ে নতুন হ্যান্ডঅফ মঞ্জুর করি না।
+    private func refreshWorkspaceTarget(_ target: ProviderAccount, sourceID: UUID, app: AppModel) async {
+        if app.providers.accountState(sourceID).codexWorkspace == nil,
+           let source = app.providers.accounts.account(sourceID), source.provider == .codex {
+            await performSingleAccountRefresh(source)
+        }
+        await app.providers.accountRefreshes[target.id]?.value
+        guard !Task.isCancelled else { return }
+        await performSingleAccountRefresh(target)
+    }
+
+    private func canContinue(on target: ProviderAccount, from threadID: UUID, requireUsage: Bool) -> Bool {
+        guard let app, app.providers.isLiveAccount(target),
+              !sharesDepletedWorkspace(target.id, with: threadID), !isAccountLimited(target.id) else { return false }
+        let state = app.providers.accountState(target.id)
+        guard state.auth != .signedOut, !state.isExhausted, !state.checkFailed else { return false }
+        guard requireUsage else { return true }
+        guard case .signedIn = state.auth, let observed = state.usageObservedAt,
+              let peak = state.peakPercent, peak.isFinite, peak >= 0 else { return false }
+        let age = app.providers.accountObservationNow().timeIntervalSince(observed)
+        return age >= -AutoSwitchPolicy.maxClockSkewTolerance && age <= AutoSwitchPolicy.maxUsageAge
     }
 
     private func reserveSwitchAccount(_ accountID: UUID, sourceThreadID: UUID) {
@@ -408,10 +453,10 @@ final class AutoContinue {
         }
 
         var rejectedIDs = Set(priorVisited).union([sourceAccountID])
-        let sourceLimits = app.providers.accountState(sourceAccountID).limits
-        if note.workspaceDepleted || sourceLimits?.workspaceCreditsDepleted == true,
-           let workspace = sourceLimits?.workspace {
-            for account in providerAccounts where app.providers.accountState(account.id).limits?.workspace == workspace {
+        let sourceState = app.providers.accountState(sourceAccountID)
+        if note.workspaceDepleted || sourceState.limits?.workspaceCreditsDepleted == true,
+           let workspace = sourceState.codexWorkspace {
+            for account in providerAccounts where app.providers.accountState(account.id).codexWorkspace == workspace {
                 rejectedIDs.insert(account.id)
             }
         }
@@ -478,7 +523,7 @@ final class AutoContinue {
                       !runtime.isRunning else {
                     return false
                 }
-                guard resolution.allowed else {
+                guard resolution.allowed, canContinue(on: candidate, from: threadID, requireUsage: true) else {
                     rejectedIDs.insert(candidate.id)
                     continue
                 }
@@ -610,18 +655,19 @@ final class AutoContinue {
         let priorVisited = runtime.handoffVisitedAccountIDs
         guard priorVisited.count < AutoSwitchPolicy.maxHopCount,
               !priorVisited.contains(destinationAccountID) else { return nil }
-        let destState = app.providers.accountState(destination.id)
-        guard destState.auth != .signedOut,
-              !destState.isLimitReached,
-              !destState.isExhausted,
-              !destState.checkFailed,
-              !isAccountLimited(destination.id) else { return nil }
+        let verifyWorkspace = thread.provider == .codex && (runtime.lastTurnHitWorkspaceLimit
+            || app.providers.accountState(sourceAccountID).limits?.workspaceCreditsDepleted == true)
+        if !verifyWorkspace, !canContinue(on: destination, from: threadID, requireUsage: false) { return nil }
 
         activeHandoffThreadIDs.insert(threadID)
         defer { activeHandoffThreadIDs.remove(threadID) }
 
         let gitState = await gitStateSummary(for: thread, project: project)
         return await withSerializedFailover(for: thread.provider) {
+            if verifyWorkspace {
+                guard !app.providers.accountState(destination.id).isWaitingForSignIn else { return nil }
+                await self.refreshWorkspaceTarget(destination, sourceID: sourceAccountID, app: app)
+            }
             guard let app = self.app, let currentThread = app.thread(threadID),
                   !currentThread.isHydraHead, !currentThread.isArchived, !self.hasActiveHydraTeam(threadID),
                   currentThread.projectID == project.id,
@@ -633,12 +679,7 @@ final class AutoContinue {
                   app.providers.isLiveAccount(liveDestination),
                   !app.providers.sharesIdentity(liveDestination, with: sourceAccountID) else { return nil }
 
-            let liveDestState = app.providers.accountState(liveDestination.id)
-            guard liveDestState.auth != .signedOut,
-                  !liveDestState.isLimitReached,
-                  !liveDestState.isExhausted,
-                  !liveDestState.checkFailed,
-                  !self.isAccountLimited(liveDestination.id) else { return nil }
+            guard self.canContinue(on: liveDestination, from: threadID, requireUsage: verifyWorkspace) else { return nil }
 
             var selectedPrincipal: ProviderAccountPrincipal?
             if currentThread.provider == .codex {
@@ -659,7 +700,9 @@ final class AutoContinue {
             }
             guard !runtime.isRunning, runtime.turns.last?.id == sourceTurnID,
                   runtime.continuationCheckpoint?.approvedHandoff == nil,
-                  app.providers.isLiveAccount(liveDestination) else { return nil }
+                  app.thread(threadID)?.providerAccountID == sourceAccountID,
+                  !app.providers.sharesIdentity(liveDestination, with: sourceAccountID),
+                  self.canContinue(on: liveDestination, from: threadID, requireUsage: verifyWorkspace) else { return nil }
 
             self.stop(threadID)
             self.reserveSwitchAccount(liveDestination.id, sourceThreadID: threadID)
@@ -832,6 +875,7 @@ final class AutoContinue {
               let destination = app.providers.accounts.account(accountID), destination.provider == handoff.provider,
               app.providers.isLiveAccount(destination),
               app.providers.accountState(accountID).auth != .signedOut,
+              !sharesDepletedWorkspace(accountID, with: handoff.sourceThreadID),
               let source = app.thread(handoff.sourceThreadID),
               let runtime = app.existingRuntime(for: source.id), !runtime.isRunning,
               let previous = runtime.continuationCheckpoint, previous.id == handoff.checkpointID else { return nil }
@@ -912,8 +956,24 @@ final class AutoContinue {
             holdDraft("This recovered draft was left unsent because the destination account is unavailable.")
             return
         }
-        await performSingleAccountRefresh(destAccount)
+        if destAccount.provider == .codex {
+            let source = app.runtime(for: intent.sourceThreadID)
+            await source.ensureLoaded()
+            guard let checkpoint = source.continuationCheckpoint, checkpoint.approvedHandoff == intent,
+                  let sourceID = checkpoint.accountID else { return }
+            if source.lastTurnHitWorkspaceLimit {
+                await refreshWorkspaceTarget(destAccount, sourceID: sourceID, app: app)
+            } else {
+                await performSingleAccountRefresh(destAccount)
+            }
+        } else {
+            await performSingleAccountRefresh(destAccount)
+        }
         guard destination.canSendHandoffTurn(intent) else { return }
+        guard !sharesDepletedWorkspace(destAccount.id, with: intent.sourceThreadID) else {
+            holdDraft("This draft was left unsent because the destination shares a workspace that is out of credits.")
+            return
+        }
         let currentNow = now()
         let state = app.providers.accountState(destAccount.id)
         guard app.providers.isLiveAccount(destAccount), case .signedIn = state.auth, !state.checkFailed else {
@@ -942,6 +1002,7 @@ final class AutoContinue {
                 return
             }
         }
+        guard canContinue(on: destAccount, from: intent.sourceThreadID, requireUsage: false) else { return }
         await destination.sendHandoffTurnIfReady(expected: intent)
     }
 
@@ -979,6 +1040,9 @@ final class AutoContinue {
             let runtime = app.runtime(for: id)
             await runtime.ensureLoaded()
             guard waitTokens[id] == nil, runtime.continuationCheckpoint == restored else { continue }
+            // সময়ভিত্তিক কোটা ফিরলেও ওয়ার্কস্পেসের ক্রেডিট ফেরার নিশ্চয়তা নেই।
+            if restored.state == .waiting, restored.provider == .codex,
+               runtime.turns.last?.id == restored.sourceTurnID, runtime.lastTurnHitWorkspaceLimit { continue }
             begin(id) { [weak self, weak runtime] token in
                 guard let self, let runtime else { return }
                 var checkpoint = restored

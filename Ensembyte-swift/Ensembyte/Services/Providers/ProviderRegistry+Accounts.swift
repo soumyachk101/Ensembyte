@@ -1,6 +1,6 @@
 /**
  * [INPUT]: CLI-এর নিজস্ব হোম, লগইনের পরিচয় আর প্রোভাইডারের ব্যবহার।
- * [OUTPUT]: টার্মিনালে লগইন সফল হলে নতুন পরিচয় আর কোটা পড়ে। অসম্পূর্ণ উত্তরে workspace-এর নিষেধ ধরে রাখে।
+ * [OUTPUT]: লগইনের পরিচয় আর কোটা পড়ে। একই workspace-এর অ্যাকাউন্টে টার্নের ক্রেডিট ত্রুটি ধরে রাখে। রিসেটের প্রমাণ আলাদা রাখে।
  * [POS]: চ্যাটের অ্যাকাউন্টের পর্যবেক্ষণ আর নতুন চ্যাটের ডিফল্ট নির্বাচন আলাদা রাখে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -83,6 +83,9 @@ struct ProviderAccountState: Equatable, Sendable {
     var lastUsageReadFailed = false
     var lastAuthReadFailed = false
     fileprivate var codexLimitProblem: String?
+    fileprivate(set) var codexWorkspace: ProviderAccountPrincipal?
+    fileprivate var codexHomeWorkspace: ProviderAccountPrincipal?
+    fileprivate var unscopedCreditDenialUntil: Date?
     var checkFailed: Bool { lastUsageReadFailed || lastAuthReadFailed || isWaitingForSignIn }
     var needsSignIn: Bool { auth == .signedOut || limits?.requiresSignIn == true }
 
@@ -212,8 +215,44 @@ extension ProviderRegistry {
     }
 
     func accountState(_ id: UUID) -> ProviderAccountState {
-        guard accounts.account(id) != nil, !removingAccounts.contains(id) else { return ProviderAccountState() }
-        return accountStates[id] ?? ProviderAccountState()
+        guard let account = accounts.account(id), !removingAccounts.contains(id) else { return ProviderAccountState() }
+        var state = accountStates[id] ?? ProviderAccountState()
+        guard account.provider == .codex, !state.needsSignIn else { return state }
+        let now = accountObservationNow()
+        let workspaceBlocked = state.codexWorkspace.map { workspace in
+            if let until = codexWorkspaceDenials[workspace], now < until { return true }
+            return accountStates.contains { otherID, other in
+                otherID != id && other.codexWorkspace == workspace &&
+                other.limits?.workspaceCreditsDepleted == true && !other.needsSignIn &&
+                !removingAccounts.contains(otherID) && accounts.account(otherID) != nil
+            }
+        } ?? false
+        guard workspaceBlocked || state.unscopedCreditDenialUntil.map({ now < $0 }) == true else { return state }
+        // মিটার যেমন আছে তেমনই থাকে। একই workspace-এর নিষেধ কেবল দেখানো ও অ্যাকাউন্ট নির্বাচনে প্রযোজ্য।
+        var limits = state.limits ?? PlanLimits(windows: [])
+        limits.limitReached = true
+        limits.workspaceCreditsDepleted = true
+        if !state.lastUsageReadFailed || limits.problem == nil { limits.problem = "This workspace is out of credits." }
+        state.limits = limits
+        return state
+    }
+
+    func noteWorkspaceCreditDenial(for accountID: UUID) {
+        guard let account = accounts.account(accountID), account.provider == .codex,
+              isLiveAccount(account), accountStates[accountID]?.auth != .signedOut else { return }
+        let now = accountObservationNow()
+        codexWorkspaceDenials = codexWorkspaceDenials.filter { now < $0.value }
+        var state = accountStates[accountID] ?? ProviderAccountState()
+        state.unscopedCreditDenialUntil = now.addingTimeInterval(AccountCooldownTracker.defaultCooldown)
+        bindWorkspaceDenial(&state, at: now)
+        accountStates[accountID] = state
+    }
+
+    // ত্রুটির পরে প্রথমবার পরিচয় পাওয়া গেলে একই সময়সীমা বাকি অ্যাকাউন্টেও প্রযোজ্য হয়।
+    private func bindWorkspaceDenial(_ state: inout ProviderAccountState, at now: Date) {
+        guard let until = state.unscopedCreditDenialUntil, let workspace = state.codexWorkspace else { return }
+        state.unscopedCreditDenialUntil = nil
+        if until > now { codexWorkspaceDenials[workspace] = max(until, codexWorkspaceDenials[workspace] ?? until) }
     }
 
     func isLiveAccount(_ account: ProviderAccount) -> Bool {
@@ -246,7 +285,7 @@ extension ProviderRegistry {
         discardAccountRead(read)
         let account = read.account
         let observedAt = accountObservationNow()
-        var state = accountState(account.id)
+        var state = accountStates[account.id] ?? ProviderAccountState()
         state.lastAuthReadFailed = auth == .unknown
         guard auth != .unknown else {
             accountStates[account.id] = state
@@ -254,6 +293,7 @@ extension ProviderRegistry {
         }
         var email: String?
         var plan: String?
+        var homeWorkspace: ProviderAccountPrincipal?
         if case .signedIn(let observedEmail) = auth {
             email = observedEmail
             if account.provider == .codex,
@@ -261,17 +301,24 @@ extension ProviderRegistry {
                 let identity = ProviderAccountStore.codexIdentity(home: home)
                 email = email ?? identity.email
                 plan = identity.plan
+                homeWorkspace = identity.workspace
             }
         }
         let previous = AutoSwitchPolicy.normalizedEmail(accounts.account(account.id)?.email)
         let current = AutoSwitchPolicy.normalizedEmail(email)
         let changedOwner = previous != nil && previous != current && (current != nil || account.provider == .grok)
-        if auth == .signedOut || changedOwner {
+        let changedWorkspace = state.codexHomeWorkspace != nil && homeWorkspace != nil && state.codexHomeWorkspace != homeWorkspace
+        if auth == .signedOut || changedOwner || changedWorkspace {
             accountReads[account.id]?[.usage] = nil
             var cleared = ProviderAccountState()
             cleared.isChecking = state.isChecking
             cleared.isWaitingForSignIn = state.isWaitingForSignIn
             state = cleared
+        }
+        if let homeWorkspace {
+            state.codexHomeWorkspace = homeWorkspace
+            if state.codexWorkspace == nil { state.codexWorkspace = homeWorkspace }
+            bindWorkspaceDenial(&state, at: observedAt)
         }
         state.auth = auth
         state.authObservedAt = observedAt
@@ -285,7 +332,7 @@ extension ProviderRegistry {
         guard read.kind == .usage, !Task.isCancelled, isCurrentAccountRead(read) else { return }
         discardAccountRead(read)
         let id = read.account.id
-        var state = accountState(id)
+        var state = accountStates[id] ?? ProviderAccountState()
         guard var limits else {
             state.lastUsageReadFailed = true
             accountStates[id] = state
@@ -296,7 +343,7 @@ extension ProviderRegistry {
         state.lastUsageReadFailed = limits.requiresSignIn || (!limits.limitReached && limits.windows.isEmpty)
         if read.account.provider == .codex {
             if limits.ordinaryUsageAllowed == nil, let prior = state.limits, prior.limitReached,
-               limits.workspace == nil || prior.workspace == nil || limits.workspace == prior.workspace {
+               limits.workspace == nil || state.codexWorkspace == nil || limits.workspace == state.codexWorkspace {
                 limits.limitReached = true
                 if limits.resetOwner == nil { limits.workspace = limits.workspace ?? prior.workspace }
                 limits.workspaceCreditsDepleted = limits.workspaceCreditsDepleted || prior.workspaceCreditsDepleted
@@ -307,6 +354,8 @@ extension ProviderRegistry {
             if !state.lastUsageReadFailed || !limits.limitReached {
                 state.codexLimitProblem = limits.limitReached ? limits.problem : nil
             }
+            if let workspace = limits.workspace { state.codexWorkspace = workspace }
+            bindWorkspaceDenial(&state, at: observedAt)
         }
         state.limits = limits
         state.usageObservedAt = limits.windows.contains { $0.percent.isFinite } ? observedAt : nil

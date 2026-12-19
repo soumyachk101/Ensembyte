@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Uses ProviderRegistry, account homes, a manual clock, and a synthetic Codex CLI.
- * [OUTPUT]: Tests separate observations, supersession, removal, selection, and bounded history.
+ * [OUTPUT]: Tests scoped manual selection, workspace exclusions, usage labels, supersession, removal and bounded history.
  * [POS]: Covers observation publication through the registry and the Codex account environment.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -10,6 +10,94 @@ import XCTest
 @testable import Ensembyte
 
 final class ProviderAccountUsageTests: XCTestCase {
+    @MainActor
+    func testCodexStructuredCreditRefusalSurvivesAnUninformativeMessage() {
+        for error: JSONValue in [
+            ["code": "workspace_owner_credits_depleted", "message": "Request failed"],
+            ["message": #"{"error":{"code":"workspace_owner_credits_depleted","message":"Unavailable"}}"#],
+            ["message": "Cannot continue", "rateLimitReachedType": "workspace_owner_credits_depleted"],
+            ["message": "Your workspace is out of credits. Ask your workspace owner to refill in order to continue."]
+        ] {
+            let message = CodexSession.errorMessage(error)
+            XCTAssertTrue(UsageLimitSignal.workspaceDepleted(message))
+            XCTAssertTrue(UsageLimitSignal.matches(message))
+        }
+        let member = CodexSession.errorMessage(["message": "Request failed", "code": "workspace_member_credits_depleted"])
+        XCTAssertTrue(UsageLimitSignal.matches(member))
+        XCTAssertFalse(UsageLimitSignal.workspaceDepleted(member))
+        XCTAssertFalse(UsageLimitSignal.workspaceDepleted(CodexSession.errorMessage(["code": "invalid_request", "message": "Unavailable"])))
+        XCTAssertFalse(UsageLimitSignal.matches(CodexSession.errorMessage(["message": "Refresh token expired", "code": "workspace_owner_credits_depleted"])))
+    }
+
+    @MainActor
+    func testPickerSeparatesWorkspaceCreditsFromUsedPercentAndChecksTheChatOwner() async throws {
+        let fixture = try AutoSwitchAccountTests.MultiAccountFixture(accountSpecs: [("a", 0), ("b", 0), ("c", 12)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = false
+        app.settings.autoContinueAfterLimit = false
+        let source = fixture.accounts[0], sibling = fixture.accounts[1], separate = fixture.accounts[2]
+        let home = URL(fileURLWithPath: try XCTUnwrap(sibling.home))
+        try Data("team-a\n".utf8).write(to: home.appending(path: ".fixture-workspace-id"))
+        let runtime = try await fixture.makeRuntime(account: source)
+        fixture.persistSession(try await runtime.codexSessionForVoice(), runtime: runtime)
+        app.selectedThreadID = runtime.threadID
+        await app.providers.refreshAccounts(.codex)
+        app.providers.accounts.select(sibling.id)
+        runtime.rehearseTurn("Test workspace")
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Your workspace is out of credits. Ask your workspace owner to refill in order to continue."))
+        let stopped = await fixture.eventually { !runtime.isRunning && runtime.lastTurnHitLimit }
+        XCTAssertTrue(stopped)
+        let eligible = LimitContinueTargetResolver.eligibleTargets(for: .codex, excluding: source.id, in: app)
+        XCTAssertEqual(eligible.map(\.id), [separate.id])
+        XCTAssertEqual(LimitContinueTargetResolver.preferredTarget(
+            for: .codex, excluding: source.id, in: app, threadID: runtime.threadID
+        )?.id, separate.id)
+        XCTAssertFalse(LimitContinueTargetResolver.canSelect(sibling, in: app))
+        app.providers.accounts.select(separate.id)
+        XCTAssertTrue(LimitContinueTargetResolver.canSelect(separate, in: app))
+        LimitContinueTargetResolver.selectAccount(separate, in: app)
+        XCTAssertEqual(app.providers.lastManualSelection[.codex]?.scopedThreadID, runtime.threadID)
+        XCTAssertEqual(runtime.manualSwitchTargetAfterLimit(), separate.id)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 2), 0)
+        let message = LimitContinueTargetResolver.bannerMessage(source: "A", selected: "B", workspaceBlocked: true, hasTarget: true)
+        XCTAssertTrue(message.contains("workspace"))
+        XCTAssertTrue(message.contains("B"))
+        XCTAssertFalse(message.contains("Switched"))
+    }
+
+    @MainActor
+    func testPickerDoesNotOfferMissingOrExpiredMeterAndKeepsOrdinaryDefaultSelection() throws {
+        let fixture = try AutoSwitchAccountTests.MultiAccountFixture(accountSpecs: [("31", 10), ("82", 0)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        let source = fixture.accounts[0], alternate = fixture.accounts[1]
+        app.providers.accounts.select(alternate.id)
+        let read = try XCTUnwrap(app.providers.beginAccountRead(alternate, kind: .auth))
+        app.providers.recordAccountAuth(.signedIn("person@example.test"), from: read)
+        XCTAssertFalse(LimitContinueTargetResolver.canSelect(alternate, in: app))
+        XCTAssertTrue(LimitContinueTargetResolver.eligibleTargets(for: .codex, excluding: source.id, in: app).isEmpty)
+        let now = Date.now
+        for age in [-120.0, 0.0, 360.0] {
+            var state = ProviderAccountState(auth: .signedIn(nil))
+            state.usageObservedAt = now.addingTimeInterval(-age)
+            state.limits = Fixture.limits(0)
+            XCTAssertEqual(LimitContinueTargetResolver.isFresh(state, provider: .codex, now: now), age == 0)
+        }
+        XCTAssertTrue(LimitContinueTargetResolver.isFresh(.init(auth: .signedIn(nil)), provider: .grok, now: now))
+        XCTAssertEqual(LimitContinueTargetResolver.bannerMessage(source: "A", selected: nil,
+                        workspaceBlocked: false, hasTarget: true), "Usage limit reached on A.")
+        let exhausted = LimitContinueTargetResolver.bannerMessage(source: "A", selected: nil,
+                        workspaceBlocked: true, hasTarget: false)
+        XCTAssertTrue(exhausted.contains("workspace"))
+        XCTAssertTrue(exhausted.contains("credits"))
+        XCTAssertEqual(PlanLimitsView.usageText(0), "0% used")
+        XCTAssertEqual(PlanLimitsView.usageText(100), "100% used")
+        XCTAssertEqual(PlanLimitsView.usageText(.nan), "Unknown")
+        XCTAssertEqual(PlanLimitsView.usageText(-5), "Unknown")
+    }
+
     @MainActor
     func testRefreshReadsEachAccountFromItsOwnCLIHome() async throws {
         let fixture = try Fixture()

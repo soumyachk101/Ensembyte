@@ -7,7 +7,7 @@
 - CLIUpdates.swift resolves the package owner and provider CLI update command.
 - ClaudeSession.swift launches Claude Code with stream JSON, effort and tool permissions.
 - CodexSession+Limits.swift Codex-এর অনুমতি, workspace-এর হ্যাশ, ব্যবহারের সময়সীমা আর reset ক্রেডিট আলাদা করে।
-- CodexSession.swift সেশনের টার্ন, অনুমোদন আর রিকভারি নির্দিষ্ট অ্যাকাউন্টে রাখে। খরচের সংযোগেই reset, মালিক আর workspace মিলিয়ে নেয়।
+- CodexSession.swift সদস্য আর workspace-এর আলাদা ক্রেডিট কোড পড়ে। সেশনের টার্ন, অনুমোদন আর রিকভারি নির্দিষ্ট অ্যাকাউন্টে রাখে। খরচের সংযোগেই reset, মালিক আর workspace মিলিয়ে নেয়।
 - CodexVoiceHost.swift exchanges audio and call events with the packaged voice helper.
 - CommandCodeAPI.swift CLI-এর লগইন আর সেটিংসের চাবি আলাদা করে। প্রাপ্ত সংখ্যা যাচাই করে ক্রেডিট, কোটা আর মডেল দেয়।
 - CommandCodeSession.swift launches each print-mode turn with only supported flags.
@@ -26,12 +26,12 @@
 - PiSession.swift drives the Pi RPC session and selects thinking levels.
 - PlanLimits.swift কোটার সময়সীমা আর ব্যবহারযোগ্য reset আলাদা করে। ResetBinding-এ মালিক, workspace আর চাবির সংস্করণ রাখে।
 - ProjectGuidance.swift reads project instructions for native API sessions.
-- ProviderAccountStore.swift CLI হোম আলাদা করে। Grok শুধু টোকেন দিলে পুরোনো ইমেল আর প্ল্যান সরায়। অ্যাকাউন্টের পরিচয় মিললে নিজের হোম থেকে পুরোনো লক আর IPC লিংক সরায়।
+- ProviderAccountStore.swift সুইচের জন্য Codex workspace-এর হ্যাশ নেয়। এটি রিসেটের অনুমতি দেয় না। CLI হোম আলাদা করে। Grok শুধু টোকেন দিলে পুরোনো ইমেল আর প্ল্যান সরায়। অ্যাকাউন্টের পরিচয় মিললে নিজের হোম থেকে পুরোনো লক আর IPC লিংক সরায়।
 - ProviderCredits.swift DeepSeek আর Command Code-এর ব্যালান্স পড়ে। অবৈধ সংখ্যা থেকে শূন্য ব্যালান্স বানায় না।
-- ProviderRegistry+Accounts.swift একই অ্যাকাউন্টের চেক একত্র করে। প্রতি লগইনের টার্মিনাল ফল আলাদা রাখে। সফল হলে আবার পরিচয় আর মিটার পড়ে। আংশিক উত্তরে workspace-এর নিষেধ রাখে।
+- ProviderRegistry+Accounts.swift একই workspace-এর সাময়িক ক্রেডিট বাধা ব্যবহার মিটার থেকে আলাদা রাখে। একই অ্যাকাউন্টের চেক একত্র করে। প্রতি লগইনের টার্মিনাল ফল আলাদা রাখে। সফল হলে আবার পরিচয় আর মিটার পড়ে। আংশিক উত্তরে workspace-এর নিষেধ রাখে।
 - ProviderRegistry+Auth.swift প্রতিটি CLI-তে লগইনের প্রমাণ চায়। Grok-এর পরিচয় বা টোকেন আর Devin-এর সরাসরি স্ট্যাটাস পড়ে। ProviderMeterReads থেকে API-এর পরিচয়, কোটা আর ব্যালান্স পড়ে।
 - ProviderRegistry+CLIUpdates.swift coordinates provider CLI update discovery and installation.
-- ProviderRegistry.swift খরচের আগে নির্বাচিত কার্ড আর খরচের পর চাবির পরিচয় যাচাই করে। চাবি বদলালে আগের সেশন, মডেল আর মিটারের ফল বাতিল করে। Codex তালিকায় অনুপস্থিত Astra যোগ করে।
+- ProviderRegistry.swift workspace-এ ক্রেডিট না থাকলে রিসেট থামায়। খরচের আগে নির্বাচিত কার্ড আর খরচের পর চাবির পরিচয় যাচাই করে। চাবি বদলালে আগের সেশন, মডেল আর মিটারের ফল বাতিল করে। Codex তালিকায় অনুপস্থিত Astra যোগ করে।
 - ProviderSession.swift defines session configuration, turn input and provider events.
 - SessionSupport.swift tracks streamed message identifiers and pre-edit file contents.
 - TextGeneration.swift requests titles and commit messages without tools.

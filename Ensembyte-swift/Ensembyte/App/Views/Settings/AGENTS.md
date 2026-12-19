@@ -11,7 +11,7 @@
 - MCPSettingsPage.swift lists connected and available MCP servers.
 - MCPSetupPanel.swift opens setup instructions when an MCP server requires external steps.
 - ModelsSettingsPage.swift pins and reorders models. EffortSliderCard edits native effort or guided preferences and Fast Mode for future chats.
-- ProviderAccountsSection.swift opens the scoped login shared by account settings, the checklist and usage views. It reports Terminal launch failure to the registry and distinguishes exhausted credits from failed checks.
+- ProviderAccountsSection.swift uses the stopped chat’s account selector and labels the default separately from session ownership. It opens the scoped login shared by account settings, the checklist and usage views. It reports Terminal launch failure to the registry and distinguishes exhausted credits from failed checks.
 - ProviderUpdateViews.swift presents provider CLI versions and update actions.
 - SettingsScrollTracker.swift reports scrolling to pause decorative work.
 - SettingsView.swift routes preference pages and shared accessibility actions. It invalidates prior credentials immediately when a key changes.

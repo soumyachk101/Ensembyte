@@ -1,7 +1,7 @@
 /**
  * [INPUT]: প্রোভাইডারের সেটিংস, CLI, API আর অ্যাকাউন্টের নিজস্ব পরিবেশ।
  * [OUTPUT]: ইনস্টলেশনের অবস্থা, মডেল ও ব্যবহার। Z.ai-এর reset-এর ফল শুধু একই চাবিতে ফেরায়।
- * [POS]: অ্যাকাউন্টের তথ্য ProviderRegistry+Accounts থেকে নেয়। চাবি বদলালে আগের API-এর তথ্য আর চলতি চেক বাতিল করে।
+ * [POS]: অ্যাকাউন্টের কাঁচা পাঠ ও workspace-এর সাময়িক নিষেধ আলাদা রাখে। চাবি বদলালে আগের API-এর তথ্য আর চলতি চেক বাতিল করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import CryptoKit
@@ -108,6 +108,7 @@ final class ProviderRegistry {
 
     /// Observations and history live in memory for the lifetime of this registry.
     var accountStates: [UUID: ProviderAccountState] = [:]
+    var codexWorkspaceDenials: [ProviderAccountPrincipal: Date] = [:]
     var accountSelectionChangedAt: [ProviderKind: Date] = [:]
     var accountSelectionGeneration: UInt64 = 0
     var lastManualSelection: [ProviderKind: ManualAccountSelection] = [:]
@@ -1009,6 +1010,9 @@ final class ProviderRegistry {
                 throw ResetCreditError.rejected("The account for this reset is unavailable.")
             }
             let state = accountState(account.id)
+            guard state.limits?.workspaceCreditsDepleted != true else {
+                throw ResetCreditError.rejected("A usage reset cannot refill workspace credits.")
+            }
             guard case .signedIn = state.auth, !state.checkFailed, !state.isWaitingForSignIn,
                   state.limits?.resetBinding == displayed,
                   state.limits?.resetCredits?.canUse(creditID, at: .now) == true else {

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: অ্যাকাউন্টের তালিকা, CLI-এর হোম আর লগইন পরিবেশ।
- * [OUTPUT]: সেশনের মালিক বাছে। Grok শুধু টোকেন দিলে পুরোনো পরিচয় সরায়। নিজের হোমের লক, IPC লিংক আর লগআউটের সীমানা যাচাই করে।
+ * [OUTPUT]: সেশনের মালিক বাছে। Codex হোম থেকে workspace-এর হ্যাশ নেয়। Grok শুধু টোকেন দিলে পুরোনো পরিচয় সরায়। নিজের হোমের লক আর লগআউটের সীমানা যাচাই করে।
  * [POS]: সেশন আর টার্মিনালের জন্য অ্যাকাউন্টের নিজস্ব লগইন আলাদা রাখে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -290,18 +290,24 @@ final class ProviderAccountStore {
 
     /// Who a Codex home is signed in as, from the ChatGPT login's ID token in `auth.json`.
     /// A login kept in the Keychain instead reads as unknown and the row falls back to its name.
-    nonisolated static func codexIdentity(home: String) -> (email: String?, plan: String?) {
+    nonisolated static func codexIdentity(home: String) -> (email: String?, plan: String?, workspace: ProviderAccountPrincipal?) {
         let file = URL(fileURLWithPath: home).appendingPathComponent("auth.json")
         guard let data = try? Data(contentsOf: file),
-              let root = JSONValue.parse(data) else { return (nil, nil) }
-        if let token = root["tokens"]?["id_token"]?.string, let claims = jwtClaims(token) {
+              let root = JSONValue.parse(data) else { return (nil, nil, nil) }
+        let tokens = root["tokens"]
+        let accountID = tokens?["account_id"]?.string
+        // এটি কেবল একই workspace চেনার জন্য। Reset-এর মালিকানা CLI থেকেই যাচাই হয়।
+        if let token = tokens?["id_token"]?.string, let claims = jwtClaims(token) {
             let auth = claims["https://api.openai.com/auth"]
-            return (claims["email"]?.string, PlanLimitsReader.codexPlanName(auth?["chatgpt_plan_type"]?.string))
+            let workspace = (accountID ?? auth?["chatgpt_account_id"]?.string).flatMap {
+                ProviderAccountPrincipal(provider: .codex, subject: $0)
+            }
+            return (claims["email"]?.string, PlanLimitsReader.codexPlanName(auth?["chatgpt_plan_type"]?.string), workspace)
         }
         if let key = root["OPENAI_API_KEY"]?.string, !key.isEmpty {
-            return ("API key …\(key.suffix(4))", "API key")
+            return ("API key …\(key.suffix(4))", "API key", nil)
         }
-        return (nil, nil)
+        return (nil, nil, accountID.flatMap { ProviderAccountPrincipal(provider: .codex, subject: $0) })
     }
 
     private nonisolated static func jwtClaims(_ token: String) -> JSONValue? {

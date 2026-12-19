@@ -1,5 +1,5 @@
 /**
- * [INPUT]: ProviderRegistry-এর অ্যাকাউন্ট আর লগইনের অবস্থা।
+ * [INPUT]: ProviderRegistry-এর অ্যাকাউন্ট, লগইন আর LimitContinueTargetResolver-এর চ্যাট নির্বাচন।
  * [OUTPUT]: প্রতি অ্যাকাউন্টে সাইন-ইন, নির্বাচন, ক্রেডিট আর চেকের ফল।
  * [POS]: চ্যাট আর সেটিংস থেকে একই হোমে সাইন-ইন শুরু করে। টার্মিনাল খোলার ফল রেজিস্ট্রিকে জানায়।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -8,7 +8,7 @@ import SwiftUI
 
 /// A provider's logins inside its expanded row on the Providers page: one row per account
 /// with its initial, email, plan and state, and its session and week usage on the right.
-/// The account new sessions start on carries the accent ring and reads "In use"; a click on
+/// The account new sessions start on carries the accent ring and reads "Default"; a click on
 /// any other signed-in row moves new sessions to it.
 struct ProviderAccountsSection: View {
     @Environment(AppModel.self) private var model
@@ -93,7 +93,7 @@ private struct ProviderAccountRow: View {
         return false
     }
 
-    private var canSwitch: Bool { !isActive && isSignedIn && !state.needsSignIn && !state.isWaitingForSignIn }
+    private var canSwitch: Bool { isSignedIn && LimitContinueTargetResolver.canSelect(account, in: model) }
 
     var body: some View {
         HStack(spacing: 14) {
@@ -135,9 +135,9 @@ private struct ProviderAccountRow: View {
         .onHover { isHovered = $0 }
         .onTapGesture {
             guard canSwitch else { return }
-            model.providers.useAccount(account)
+            LimitContinueTargetResolver.selectAccount(account, in: model)
         }
-        .help(canSwitch ? "Use this account for new chats" : "")
+        .help(canSwitch ? "Select this account" : "")
         .alert("Rename account", isPresented: $isRenaming) {
             TextField("Name", text: $newName)
             Button("Save") { model.providers.accounts.rename(account.id, to: newName) }
@@ -189,9 +189,9 @@ private struct ProviderAccountRow: View {
         } else if state.checkFailed {
             parts.append(Text(verbatim: "Check failed").foregroundStyle(Chrome.warning))
         } else if state.isLimitReached {
-            parts.append(Text(verbatim: state.limits?.workspaceCreditsDepleted == true ? "Out of credits" : "Limit reached").foregroundStyle(Chrome.warning))
+            parts.append(Text(verbatim: state.limits?.workspaceCreditsDepleted == true ? "Workspace out of credits" : "Limit reached").foregroundStyle(Chrome.warning))
         } else if isActive {
-            parts.append(Text(verbatim: "In use").foregroundStyle(Chrome.accent))
+            parts.append(Text(verbatim: "Default").foregroundStyle(Chrome.accent))
         } else if state.isChecking, state.auth == .unknown {
             parts.append(Text(verbatim: "Checking…").foregroundStyle(Chrome.secondaryText))
         }
@@ -215,11 +215,12 @@ private struct ProviderAccountRow: View {
                         .frame(width: 52, alignment: .leading)
                         .lineLimit(1)
                     UsageBar(fraction: item.window.percent / 100, tint: Self.tint(for: item.window.percent), label: item.label)
-                        .frame(width: 88, height: 4)
-                    Text(verbatim: "\(Int(item.window.percent.rounded()))%")
+                        .frame(maxWidth: 88)
+                        .frame(height: 4)
+                    Text(verbatim: PlanLimitsView.usageText(item.window.percent))
                         .foregroundStyle(item.window.percent >= 75 ? Self.tint(for: item.window.percent) : Chrome.secondaryText)
                         .monospacedDigit()
-                        .frame(width: 34, alignment: .trailing)
+                        .frame(minWidth: 65, alignment: .trailing)
                 }
                 .frame(height: 16)
                 .help(item.window.resetsAt.map { "\(item.label) resets \(Self.resetText($0))" } ?? item.label)
@@ -271,7 +272,7 @@ private struct ProviderAccountRow: View {
         PopoverMenu {
             if canSwitch {
                 PopoverItem("Use this account", symbol: "checkmark.circle") {
-                    model.providers.useAccount(account)
+                    LimitContinueTargetResolver.selectAccount(account, in: model)
                 }
             }
             PopoverItem("Sign in again", symbol: "person.crop.circle.badge.checkmark") {

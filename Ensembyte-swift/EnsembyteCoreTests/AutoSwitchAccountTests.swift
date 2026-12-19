@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Uses AutoSwitchPolicy, AccountCooldownTracker, AutoSwitchDraftBuilder, AutoContinue, AppModel, ThreadRuntime, and isolated multi-account Codex, Claude and Grok CLI fixtures.
  * [OUTPUT]: Verifies fallback selection, cooldowns, per-request hop limits, Continue targets, recovered login checks, composer edits during handoff, wake and restart after undo, replay and ping-pong prevention, secret sanitization, settings persistence, same-thread transcript and sidebar continuity, checkpoint controls, multi-window reset timing, and lossless queued work across account handoffs.
- * [POS]: Covers unit and integration invariants for automatic account switching on provider usage limits.
+ * [POS]: Exercises provider limit recovery and verifies the account receiving each manual Send after a workspace refusal.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import Foundation
@@ -2300,6 +2300,282 @@ final class AutoSwitchAccountTests: XCTestCase {
         XCTAssertEqual(fixture.app.thread(thread.id)?.providerAccountID, fixture.accounts[1].id)
         XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
         XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+    }
+
+    @MainActor
+    func testColdSendAfterCreditFailureReadsTheFailureBeforeRouting() async throws {
+        for editWhileLoading in [false, true] {
+            let fixture = try MultiAccountFixture(accountSpecs: [("31", 0), ("82", 0)])
+            defer { fixture.cleanUp() }
+            let app = fixture.app
+            app.settings.autoSwitchAccountOnLimit = false
+            app.settings.autoContinueAfterLimit = false
+            let source = try await fixture.makeRuntime(account: fixture.accounts[0])
+            fixture.persistSession(try await source.codexSessionForVoice(), runtime: source)
+            source.rehearseTurn("Inspect failed migration")
+            source.rehearse(.turnCompleted(status: .failed, error: "Your workspace is out of credits."))
+            let idle = await fixture.eventually { !source.isRunning && source.lastTurnHitLimit }
+            XCTAssertTrue(idle)
+            source.stopSession()
+            app.selectedThreadID = nil
+            XCTAssertTrue(app.releaseIdleRuntime(source.threadID))
+            let alternate = fixture.accounts[1]
+            app.providers.accounts.select(alternate.id)
+            app.providers.recordManualSelection(alternate, scopedThreadID: source.threadID)
+            let reopened = app.runtime(for: source.threadID)
+            XCTAssertTrue(reopened.isLoadingHistory)
+            reopened.draft.text = "continue"
+            reopened.send()
+            if editWhileLoading { reopened.draft.text = "Wait for review" }
+            await reopened.ensureLoaded()
+            if editWhileLoading {
+                await Task.yield()
+                XCTAssertEqual(reopened.draft.text, "Wait for review")
+                XCTAssertFalse(reopened.isContinuingStoppedThread)
+            } else {
+                let done = await fixture.eventually {
+                    if case .handedOff(let id)? = app.autoContinue.outcomes[source.threadID] {
+                        let target = app.runtime(for: id)
+                        return !target.isRunning && target.turns.last?.status == .completed
+                    }
+                    return !reopened.isRunning && reopened.turns.count > 1
+                }
+                XCTAssertTrue(done)
+            }
+            XCTAssertEqual(reopened.turns.count, 1)
+            XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+            XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), editWhileLoading ? 0 : 1)
+        }
+    }
+
+    @MainActor
+    func testCreditRefusalFromNoticeTriggersSwitchOnGenericFailure() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 0), ("82", 0)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = true
+        app.settings.autoContinueAfterLimit = false
+        let source = try await fixture.makeRuntime(account: fixture.accounts[0])
+        fixture.persistSession(try await source.codexSessionForVoice(), runtime: source)
+        source.rehearseTurn("Inspect failed migration")
+        source.rehearse(.notice(Notice(level: .error, message: "Your workspace is out of credits.")))
+        source.rehearse(.turnCompleted(status: .failed, error: "Request failed"))
+        let idle = await fixture.eventually { !source.isRunning && !app.autoContinue.hasPendingWork(for: source.threadID) }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(source.thread?.providerAccountID, fixture.accounts[1].id)
+        XCTAssertEqual(source.turns.map(\.status), [.failed, .completed])
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+    }
+
+    @MainActor
+    func testCreditRefusalHoldsQueuedWorkUntilManualReview() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 0), ("82", 0)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = false
+        app.settings.autoContinueAfterLimit = false
+        let source = try await fixture.makeRuntime(account: fixture.accounts[0])
+        fixture.persistSession(try await source.codexSessionForVoice(), runtime: source)
+        source.rehearseTurn("Inspect failed migration")
+        source.enqueueFollowUp(text: "Keep the pending work", attachments: [])
+        let queued = source.followUps
+        source.rehearse(.turnCompleted(status: .failed, error: "Your workspace is out of credits."))
+        let idle = await fixture.eventually { !source.isRunning }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(source.followUps, queued)
+        source.sendFollowUpNow(try XCTUnwrap(queued.first?.id))
+        XCTAssertEqual(source.followUps, queued)
+        XCTAssertEqual(source.turns.count, 1)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+    }
+
+    @MainActor
+    func testCreditFailureKeepsSelectionMadeDuringRequestForNextSend() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 0)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = false
+        app.settings.autoContinueAfterLimit = false
+        let source = try await fixture.makeRuntime(account: fixture.accounts[0])
+        fixture.persistSession(try await source.codexSessionForVoice(), runtime: source)
+        source.rehearseTurn("Investigate the report")
+        app.providers.useAccount(fixture.accounts[1], scopedProjectID: fixture.project.id, scopedThreadID: source.threadID)
+        source.rehearse(.turnCompleted(status: .failed, error: "Your workspace is out of credits. Ask your workspace owner to refill in order to continue."))
+        let idle = await fixture.eventually { !source.isRunning && source.lastTurnHitLimit }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(source.manualSwitchTargetAfterLimit(), fixture.accounts[1].id)
+        source.draft.text = "continue"
+        source.send()
+        let done = await fixture.eventually {
+            if case .handedOff(let id)? = app.autoContinue.outcomes[source.threadID] {
+                let target = app.runtime(for: id)
+                return !target.isRunning && target.turns.last?.status == .completed
+            }
+            return !source.isRunning && source.turns.count > 1
+        }
+        XCTAssertTrue(done)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+        XCTAssertEqual(source.turns.count, 1)
+        XCTAssertEqual(app.selectedThread?.providerAccountID, fixture.accounts[1].id)
+    }
+
+    @MainActor
+    func testCreditFailureRejectsStaleAndSiblingSelectionsAndKeepsContinueDraft() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 0), ("82", 0)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = false
+        app.settings.autoContinueAfterLimit = false
+        let source = try await fixture.makeRuntime(account: fixture.accounts[0])
+        fixture.persistSession(try await source.codexSessionForVoice(), runtime: source)
+        let alternate = fixture.accounts[1]
+        app.providers.accounts.select(alternate.id)
+        app.providers.recordManualSelection(alternate, scopedThreadID: source.threadID)
+        source.rehearseTurn("Review this patch")
+        source.rehearse(.notice(Notice(level: .error, message: "Your workspace is out of credits.")))
+        source.rehearse(.turnCompleted(status: .failed, error: "Request failed"))
+        let idle = await fixture.eventually { !source.isRunning && source.lastTurnHitLimit }
+        XCTAssertTrue(idle)
+        XCTAssertNil(source.manualSwitchTargetAfterLimit())
+        app.providers.recordManualSelection(alternate, scopedProjectID: fixture.project.id, scopedThreadID: UUID())
+        XCTAssertNil(source.manualSwitchTargetAfterLimit())
+
+        let file = Attachment(name: "notes.txt", path: fixture.projectURL.appending(path: "notes.txt").path, mimeType: "text/plain")
+        let draft = ComposerDraft(text: "continue", attachments: [file])
+        source.draft = draft
+        app.providers.recordManualSelection(alternate, scopedProjectID: UUID())
+        source.send()
+        XCTAssertEqual(source.draft, draft)
+        source.send()
+        XCTAssertEqual(source.draft, draft)
+        await Task.yield()
+        XCTAssertEqual(source.turns.count, 1)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
+    }
+
+    @MainActor
+    func testUnusableSelectedAccountDoesNotResendToOriginalChat() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 0)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = false
+        app.settings.autoContinueAfterLimit = false
+        let source = try await fixture.makeRuntime(account: fixture.accounts[0])
+        source.rehearseTurn("Review the changes")
+        source.rehearse(.turnCompleted(status: .failed, error: "Your workspace is out of credits."))
+        let idle = await fixture.eventually { !source.isRunning && source.lastTurnHitLimit }
+        XCTAssertTrue(idle)
+        let alternate = fixture.accounts[1]
+        app.providers.accounts.select(alternate.id)
+        app.providers.recordManualSelection(alternate, scopedThreadID: source.threadID)
+        let auth = try XCTUnwrap(app.providers.beginAccountRead(alternate, kind: .auth))
+        app.providers.recordAccountAuth(.signedOut, from: auth)
+        let draft = ComposerDraft(text: "continue")
+        source.draft = draft
+        source.send()
+        XCTAssertEqual(source.draft, draft)
+        await Task.yield()
+        XCTAssertEqual(source.turns.count, 1)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
+    }
+
+    @MainActor
+    func testWorkspaceRetryNeedsAnAffirmativeUsageReadingAfterTheFailure() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 0), ("82", 0)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = false
+        app.settings.autoContinueAfterLimit = false
+        let source = try await fixture.makeRuntime(account: fixture.accounts[0])
+        fixture.persistSession(try await source.codexSessionForVoice(), runtime: source)
+        source.rehearseTurn("Check the project")
+        source.rehearse(.turnCompleted(status: .failed, error: "Your workspace is out of credits."))
+        let idle = await fixture.eventually { !source.isRunning && source.lastTurnHitLimit }
+        XCTAssertTrue(idle)
+        let when = try XCTUnwrap(source.lastLimitFailureDate)
+        var state = ProviderAccountState(auth: .signedIn("source@example.test"))
+        let window = PlanLimits.Window(id: "5h", title: "Session", percent: 0, resetsAt: nil)
+        state.limits = PlanLimits(planName: "team", windows: [window], ordinaryUsageAllowed: true)
+        let submitted = ComposerDraft(text: "continue")
+        source.draft = submitted
+        let accountID = fixture.accounts[0].id
+        state.usageObservedAt = when.addingTimeInterval(-10)
+        app.providers.accountStates[accountID] = state
+        source.send()
+        XCTAssertEqual(source.draft, submitted)
+        state.usageObservedAt = .now
+        state.limits?.ordinaryUsageAllowed = nil
+        app.providers.accountStates[accountID] = state
+        source.send()
+        XCTAssertEqual(source.draft, submitted)
+        state.limits?.ordinaryUsageAllowed = true
+        app.providers.accountStates[accountID] = state
+        source.send()
+        let done = await fixture.eventually { !source.isRunning && source.turns.last?.status == .completed }
+        XCTAssertTrue(done)
+        XCTAssertFalse(source.lastTurnHitLimit)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 1)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
+    }
+
+    @MainActor
+    func testWorkspaceRefusalWhileSendingQueuedItemNowRestoresItToFront() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 0), ("82", 0)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = false
+        app.settings.autoContinueAfterLimit = false
+        let source = try await fixture.makeRuntime(account: fixture.accounts[0])
+        fixture.persistSession(try await source.codexSessionForVoice(), runtime: source)
+        let file = Attachment(name: "spec.txt", path: fixture.projectURL.appending(path: "spec.txt").path, mimeType: "text/plain")
+        source.rehearseTurn("Review the project")
+        source.enqueueFollowUp(text: "Keep waiting", attachments: [])
+        source.enqueueFollowUp(text: "Send now", attachments: [file])
+        let next = try XCTUnwrap(source.followUps.last?.id)
+        // ব্যর্থতার খবর এসেছে, তবে টার্ন বন্ধ করার কাজ MainActor-এ এখনও অপেক্ষা করছে।
+        source.rehearse(.turnCompleted(status: .failed, error: "Your workspace is out of credits."))
+        source.sendFollowUpNow(next)
+        let idle = await fixture.eventually { !source.isRunning }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(source.turns.count, 1)
+        XCTAssertEqual(source.followUps.map(\.text), ["Send now", "Keep waiting"])
+        XCTAssertEqual(source.followUps.first?.id, next)
+        XCTAssertEqual(source.followUps.first?.attachments, [file])
+        let saved = await Storage.readDocument(source.threadID)
+        XCTAssertEqual(saved?.document.followUps.map(\.text), ["Send now", "Keep waiting"])
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+    }
+
+    @MainActor
+    func testWorkspaceRefusalStopsEditedResendBeforeRewindingHistory() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 0), ("82", 0)])
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        app.settings.autoSwitchAccountOnLimit = false
+        app.settings.autoContinueAfterLimit = false
+        let source = try await fixture.makeRuntime(account: fixture.accounts[0])
+        source.rehearseTurn("Original request")
+        source.rehearse(.turnCompleted(status: .failed, error: "Your workspace is out of credits."))
+        let idle = await fixture.eventually { !source.isRunning && source.lastTurnHitWorkspaceLimit }
+        XCTAssertTrue(idle)
+        let id = try XCTUnwrap(source.turns.last?.id)
+        let original = ComposerDraft(text: "Unrelated local draft")
+        source.draft = original
+        do {
+            try await source.resend(id, text: "Edited request", attachments: [], restoreFiles: false)
+            XCTFail("A refused chat must not erase the failure before choosing the sending account")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("account"))
+        }
+        XCTAssertEqual(source.turns.map(\.id), [id])
+        XCTAssertTrue(source.lastTurnHitWorkspaceLimit)
+        XCTAssertEqual(source.draft, original)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
     }
 
     @MainActor

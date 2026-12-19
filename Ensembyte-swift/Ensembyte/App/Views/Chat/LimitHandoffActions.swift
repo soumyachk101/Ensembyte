@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Reads the active limit checkpoint, visited accounts for the displayed thread and confirmed account checks from AppModel.
- * [OUTPUT]: Renders one-click continuation onto healthy accounts, wait cancellation, pre-populated handoff approval, and the composer limit banner.
+ * [OUTPUT]: Filters fresh targets for the displayed chat, scopes selections to that chat and distinguishes workspace credits from usage limits.
  * [POS]: চলতি নোটিশ আর কম্পোজারে অ্যাকাউন্ট বদলের নিয়ন্ত্রণ দেখায়। বোতাম চাপার সময়ের ড্রাফট পাঠায়।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -12,15 +12,32 @@ enum LimitContinueTargetResolver {
     }
 
     @MainActor
-    static func eligibleTargets(for provider: ProviderKind, excluding sourceAccountID: UUID?, in model: AppModel) -> [ProviderAccount] {
-        model.providers.accounts.accounts(for: provider).filter { account in
-            let state = model.providers.accountState(account.id)
-            guard case .signedIn = state.auth else { return false }
-            return !model.providers.sharesIdentity(account, with: sourceAccountID)
-                && !state.isLimitReached
-                && !state.isExhausted
-                && !state.checkFailed
-                && !model.autoContinue.isAccountLimited(account.id)
+    static func isFresh(_ state: ProviderAccountState, provider: ProviderKind, now: Date) -> Bool {
+        guard case .signedIn = state.auth, !state.needsSignIn, !state.isExhausted, !state.checkFailed else { return false }
+        guard PlanLimitsReader.exposesLimits(provider) else { return true }
+        guard let observed = state.usageObservedAt, let peak = state.peakPercent,
+              peak.isFinite, peak >= 0, peak < AutoSwitchPolicy.maxEligiblePeakPercent else { return false }
+        let age = now.timeIntervalSince(observed)
+        return age >= -AutoSwitchPolicy.maxClockSkewTolerance && age <= AutoSwitchPolicy.maxUsageAge
+    }
+
+    @MainActor
+    static func eligibleTargets(
+        for provider: ProviderKind, excluding sourceAccountID: UUID?, in model: AppModel, threadID: UUID? = nil
+    ) -> [ProviderAccount] {
+        let runtime = (threadID ?? model.selectedThreadID).flatMap { model.existingRuntime(for: $0) }
+        let source = runtime.flatMap { $0.thread?.providerAccountID == sourceAccountID ? $0 : nil }
+        let visited = source?.handoffVisitedAccountIDs ?? []
+        guard visited.count < AutoSwitchPolicy.maxHopCount else { return [] }
+        let registry = model.providers
+        let now = registry.accountObservationNow()
+        return registry.accounts.accounts(for: provider).filter { account in
+            guard !visited.contains(account.id), registry.isLiveAccount(account),
+                  !registry.sharesIdentity(account, with: sourceAccountID),
+                  !model.autoContinue.isAccountLimited(account.id),
+                  isFresh(registry.accountState(account.id), provider: provider, now: now) else { return false }
+            if let source, model.autoContinue.sharesDepletedWorkspace(account.id, with: source.threadID) { return false }
+            return true
         }
     }
 
@@ -28,29 +45,52 @@ enum LimitContinueTargetResolver {
     static func preferredTarget(
         for provider: ProviderKind, excluding sourceAccountID: UUID?, in model: AppModel, threadID: UUID? = nil
     ) -> ProviderAccount? {
-        let runtime = (threadID ?? model.selectedThreadID).flatMap { model.existingRuntime(for: $0) }
-        let visited = runtime?.thread?.providerAccountID == sourceAccountID ? runtime?.handoffVisitedAccountIDs ?? [] : []
-        guard visited.count < AutoSwitchPolicy.maxHopCount else { return nil }
-        let targets = eligibleTargets(for: provider, excluding: sourceAccountID, in: model)
-        if let active = model.providers.accounts.activeAccount(for: provider),
-           !visited.contains(active.id), targets.contains(where: { $0.id == active.id }) {
-            let state = model.providers.accountState(active.id)
-            let exposesLimits = PlanLimitsReader.exposesLimits(provider)
-            if !exposesLimits {
-                return active
-            }
-            if let observedAt = state.usageObservedAt,
-               Date.now.timeIntervalSince(observedAt) <= AutoSwitchPolicy.maxUsageAge,
-               let peak = state.peakPercent, peak.isFinite, peak >= 0,
-               peak < AutoSwitchPolicy.maxEligiblePeakPercent {
-                return active
-            }
+        let targets = eligibleTargets(for: provider, excluding: sourceAccountID, in: model, threadID: threadID)
+        let registry = model.providers
+        if let active = registry.accounts.activeAccount(for: provider),
+           let matching = targets.first(where: { $0.id == active.id }) { return matching }
+        return targets.min {
+            (registry.accountState($0.id).peakPercent ?? 0) < (registry.accountState($1.id).peakPercent ?? 0)
         }
-        return model.providers.healthyAlternateAccount(
-            for: provider,
-            excluding: sourceAccountID,
-            coolingDown: { visited.contains($0) || model.autoContinue.isAccountLimited($0) }
-        )
+    }
+
+    @MainActor
+    static func blockedThread(for provider: ProviderKind, in model: AppModel) -> ChatThread? {
+        guard let thread = model.selectedThread, thread.provider == provider,
+              !thread.isHydraHead, !thread.isArchived, thread.providerAccountID != nil,
+              !model.autoContinue.hasActiveHydraTeam(thread.id),
+              let runtime = model.existingRuntime(for: thread.id), runtime.lastTurnHitLimit,
+              runtime.continuationCheckpoint?.approvedHandoff == nil else { return nil }
+        return thread
+    }
+
+    @MainActor
+    static func canSelect(_ account: ProviderAccount, in model: AppModel) -> Bool {
+        let registry = model.providers
+        let state = registry.accountState(account.id)
+        guard registry.isLiveAccount(account), !state.needsSignIn, !state.isWaitingForSignIn else { return false }
+        guard let blocked = blockedThread(for: account.provider, in: model) else {
+            return registry.accounts.activeAccount(for: account.provider)?.id != account.id
+        }
+        // ডিফল্ট আর আটকে থাকা চ্যাটের মালিক আলাদা হলে ডিফল্টটিও আবার বেছে নেওয়া যায়।
+        return eligibleTargets(for: account.provider, excluding: blocked.providerAccountID, in: model, threadID: blocked.id)
+            .contains { $0.id == account.id }
+    }
+
+    @MainActor
+    static func selectAccount(_ account: ProviderAccount, in model: AppModel) {
+        guard canSelect(account, in: model) else { return }
+        let thread = model.selectedThread
+        model.providers.useAccount(account, scopedProjectID: thread?.projectID,
+                                   scopedThreadID: thread?.provider == account.provider ? thread?.id : nil)
+    }
+
+    static func bannerMessage(source: String, selected: String?, workspaceBlocked: Bool, hasTarget: Bool) -> String {
+        let reason = workspaceBlocked ? "The workspace for \(source) is out of credits." : "Usage limit reached on \(source)."
+        if let selected { return "\(reason) Send will continue on \(selected)." }
+        if hasTarget { return reason }
+        return workspaceBlocked ? "\(reason) Choose an account in a different workspace or ask the owner to refill."
+                                : "\(reason) No eligible account is available."
     }
 }
 
@@ -86,7 +126,7 @@ struct LimitHandoffActions: View {
 
     private var targets: [ProviderAccount] {
         guard let activeProvider else { return [] }
-        return LimitContinueTargetResolver.eligibleTargets(for: activeProvider, excluding: sourceAccountID, in: model)
+        return LimitContinueTargetResolver.eligibleTargets(for: activeProvider, excluding: sourceAccountID, in: model, threadID: threadID)
     }
 
     private var preferredTarget: ProviderAccount? {
@@ -256,21 +296,21 @@ struct LimitContinueBanner: View {
 
     var body: some View {
         let preferred = preferredTarget
-        let activeMatches = preferred.map { $0.id == model.providers.accounts.activeAccount(for: thread.provider)?.id } ?? false
+        let selected = preferred.flatMap { runtime.manualSwitchTargetAfterLimit() == $0.id ? $0.title : nil }
+        let workspaceBlocked = runtime.lastTurnHitWorkspaceLimit
+            || model.providers.accountState(sourceAccountID).limits?.workspaceCreditsDepleted == true
         HStack(spacing: 10) {
             Image(systemName: "arrow.left.arrow.right")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Chrome.warning)
+            Text(verbatim: LimitContinueTargetResolver.bannerMessage(
+                source: sourceTitle, selected: selected, workspaceBlocked: workspaceBlocked, hasTarget: preferred != nil
+            ))
+            .font(.system(.caption))
+            .foregroundStyle(Chrome.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
             if let preferred {
-                Text(
-                    activeMatches && runtime.manualSwitchTargetAfterLimit() == preferred.id
-                        ? "Switched to \(preferred.title) — send or click to continue from \(sourceTitle)."
-                        : "Usage limit reached on \(sourceTitle)."
-                )
-                .font(.system(.caption))
-                .foregroundStyle(Chrome.secondaryText)
-                .lineLimit(2)
-                Spacer(minLength: 8)
                 Button("Continue on \(preferred.title)") {
                     let submitted = runtime.draft
                     working = true
@@ -288,11 +328,15 @@ struct LimitContinueBanner: View {
                 .controlSize(.small)
                 .disabled(working || model.autoContinue.isHandoffInFlight(for: thread.id))
             } else {
-                Text("Usage limit reached on \(sourceTitle). No eligible account is available for this continuation.")
-                    .font(.system(.caption))
-                    .foregroundStyle(Chrome.secondaryText)
-                    .lineLimit(2)
-                Spacer(minLength: 0)
+                Button("Refresh") {
+                    working = true
+                    Task {
+                        defer { working = false }
+                        await model.providers.refreshAccounts(thread.provider)
+                    }
+                }
+                .controlSize(.small)
+                .disabled(working)
             }
         }
         .padding(.horizontal, 12)

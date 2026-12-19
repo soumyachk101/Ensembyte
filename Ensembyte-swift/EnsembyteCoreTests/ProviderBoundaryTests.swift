@@ -1,6 +1,6 @@
 /**
  * [INPUT]: অস্থায়ী CLI, কৃত্রিম লগইন আর ব্যর্থ অনুরোধের বার্তা।
- * [OUTPUT]: CLI-এর অসম্পূর্ণ লগইন, প্রোভাইডারের সাইন-ইন, ব্যবহার, ক্রেডিট আর অ্যাকাউন্ট বদলের সীমা যাচাই করে।
+ * [OUTPUT]: CLI-এর অসম্পূর্ণ লগইন, প্রোভাইডারের সাইন-ইন, workspace ক্রেডিটের মেয়াদ আর অ্যাকাউন্ট বদলের সীমা যাচাই করে।
  * [POS]: ProviderRegistry থেকে ভুল অ্যাকাউন্টে তথ্য যাওয়া পরীক্ষা করে।
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -11,6 +11,41 @@ import XCTest
 
 @MainActor
 final class ProviderBoundaryTests: XCTestCase {
+    func testWorkspaceDenialKeepsSiblingBlockedWithoutGrantingResetScope() throws {
+        let fixture = try AutoSwitchAccountTests.MultiAccountFixture(accountSpecs: [("one", 0), ("two", 0), ("other", 0)])
+        defer { fixture.cleanUp() }
+        let registry = fixture.app.providers
+        let accounts = fixture.accounts
+        for (i, account) in accounts.enumerated() {
+            let file = URL(fileURLWithPath: try XCTUnwrap(account.home)).appending(path: "auth.json")
+            let workspace = i == 2 ? "independent" : "company"
+            try JSONSerialization.data(withJSONObject: ["tokens": ["account_id": workspace]]).write(to: file)
+            registry.recordAccountAuth(.signedIn("person-\(i)@example.test"),
+                                       from: try XCTUnwrap(registry.beginAccountRead(account, kind: .auth)))
+            let limits = try XCTUnwrap(CodexSession.parsePlanLimits([
+                "ordinaryUsageAllowed": true, "rateLimits": ["primary": ["usedPercent": 0]]
+            ]))
+            registry.recordAccountUsage(limits, from: try XCTUnwrap(registry.beginAccountRead(account, kind: .usage)))
+        }
+        let denied = try XCTUnwrap(CodexSession.parsePlanLimits([
+            "rateLimitReachedType": "workspace_owner_credits_depleted",
+            "rateLimits": ["primary": ["usedPercent": 0]]
+        ]))
+        registry.recordAccountUsage(denied, from: try XCTUnwrap(registry.beginAccountRead(accounts[0], kind: .usage)))
+        let sibling = registry.accountState(accounts[1].id)
+        XCTAssertTrue(sibling.isLimitReached)
+        XCTAssertEqual(sibling.limits?.workspaceCreditsDepleted, true)
+        XCTAssertNil(sibling.limits?.resetBinding.workspace)
+        XCTAssertEqual(sibling.peakPercent, 0)
+        XCTAssertFalse(registry.accountState(accounts[2].id).isLimitReached)
+        XCTAssertEqual(registry.healthyAlternateAccount(for: .codex, excluding: accounts[0].id)?.id, accounts[2].id)
+        let cleared = try XCTUnwrap(CodexSession.parsePlanLimits([
+            "ordinaryUsageAllowed": true, "rateLimits": ["primary": ["usedPercent": 0]]
+        ]))
+        registry.recordAccountUsage(cleared, from: try XCTUnwrap(registry.beginAccountRead(accounts[0], kind: .usage)))
+        XCTAssertFalse(registry.accountState(accounts[1].id).isLimitReached)
+    }
+
     func testEveryProviderUsesOnlyItsSupportedMetersAndHomes() {
         let kinds = ProviderKind.allCases
         XCTAssertEqual(Set(kinds.filter(\.supportsAccounts)), [.codex, .claude, .grok])
@@ -20,6 +55,91 @@ final class ProviderBoundaryTests: XCTestCase {
         XCTAssertEqual(Set(kinds.filter { CreditsReader.exposesCredits($0) }), [.deepseek, .commandcode])
         XCTAssertEqual(Set(kinds.filter { !PlanLimitsReader.exposesLimits($0) && !CreditsReader.exposesCredits($0) }),
                        [.cursor, .opencode, .opencodeGo, .devin, .grok, .meta])
+    }
+
+    func testDirectDenialResolvesLateWorkspaceAndExpiresWithoutPoisoningTheMeter() throws {
+        let fixture = try AutoSwitchAccountTests.MultiAccountFixture(accountSpecs: [("a", 0), ("b", 0)])
+        defer { fixture.cleanUp() }
+        let clock = TestClock()
+        let registry = ProviderRegistry(settings: Keys(), accountObservationNow: { clock.now })
+        let source = try XCTUnwrap(registry.accounts.account(fixture.accounts[0].id))
+        let other = try XCTUnwrap(registry.accounts.account(fixture.accounts[1].id))
+        func observe(_ account: ProviderAccount, _ workspace: JSONValue) throws {
+            let limits = try XCTUnwrap(CodexSession.parsePlanLimits([
+                "accountId": workspace, "ordinaryUsageAllowed": true,
+                "rateLimits": ["primary": ["usedPercent": 0]]
+            ]))
+            let read = try XCTUnwrap(registry.beginAccountRead(account, kind: .usage))
+            registry.recordAccountUsage(limits, from: read)
+        }
+        registry.noteWorkspaceCreditDenial(for: source.id)
+        XCTAssertTrue(registry.accountState(source.id).isLimitReached)
+        XCTAssertNil(registry.accountState(source.id).usageObservedAt)
+        XCTAssertFalse(registry.accountState(other.id).isLimitReached)
+        try observe(other, "team")
+        XCTAssertFalse(registry.accountState(other.id).isLimitReached)
+        try observe(source, "team")
+        XCTAssertTrue(registry.accountState(other.id).isLimitReached)
+        try observe(other, .null)
+        XCTAssertTrue(registry.accountState(other.id).isLimitReached)
+        XCTAssertNil(registry.accountState(other.id).limits?.resetBinding.workspace)
+        try observe(source, "elsewhere")
+        XCTAssertFalse(registry.accountState(source.id).isLimitReached)
+        XCTAssertTrue(registry.accountState(other.id).isLimitReached)
+        clock.advance(by: AccountCooldownTracker.defaultCooldown - 1)
+        try observe(other, "team")
+        XCTAssertTrue(registry.accountState(other.id).isLimitReached)
+        clock.advance(by: 1)
+        XCTAssertFalse(registry.accountState(other.id).isLimitReached)
+        XCTAssertEqual(registry.accountState(other.id).limits?.ordinaryUsageAllowed, true)
+        XCTAssertNil(registry.accountState(other.id).limits?.problem)
+    }
+
+    func testWorkspaceDenialDoesNotMoveToAnUnrelatedLoginOrAnotherProvider() throws {
+        let fixture = try AutoSwitchAccountTests.MultiAccountFixture(accountSpecs: [("a", 0)])
+        defer { fixture.cleanUp() }
+        let registry = fixture.app.providers
+        let account = fixture.accounts[0]
+        let auth = try XCTUnwrap(registry.beginAccountRead(account, kind: .auth))
+        registry.recordAccountAuth(.signedIn("initial@example.test"), from: auth)
+        registry.noteWorkspaceCreditDenial(for: account.id)
+        XCTAssertTrue(registry.accountState(account.id).isLimitReached)
+        let next = try XCTUnwrap(registry.beginAccountRead(account, kind: .auth))
+        registry.recordAccountAuth(.signedIn("other@example.test"), from: next)
+        XCTAssertFalse(registry.accountState(account.id).isLimitReached)
+        XCTAssertNil(registry.accountState(account.id).limits)
+        let claude = try XCTUnwrap(registry.accounts.activeAccount(for: .claude))
+        registry.noteWorkspaceCreditDenial(for: claude.id)
+        XCTAssertFalse(registry.accountState(claude.id).isLimitReached)
+    }
+
+    func testCodexLoginWorkspaceChangeRetiresOldUsageWithoutSpendingPermission() throws {
+        let fixture = try AutoSwitchAccountTests.MultiAccountFixture(accountSpecs: [("a", 0)])
+        defer { fixture.cleanUp() }
+        let registry = fixture.app.providers
+        let account = fixture.accounts[0]
+        let file = URL(fileURLWithPath: try XCTUnwrap(account.home)).appending(path: "auth.json")
+        let claims = try JSONSerialization.data(withJSONObject: [
+            "https://api.openai.com/auth": ["chatgpt_account_id": "first"]
+        ]).base64EncodedString()
+        func login(_ tokens: [String: String]) throws {
+            try JSONSerialization.data(withJSONObject: ["tokens": tokens]).write(to: file)
+            registry.recordAccountAuth(.signedIn("one@example.test"),
+                                       from: try XCTUnwrap(registry.beginAccountRead(account, kind: .auth)))
+        }
+        try login(["id_token": "fixture.\(claims).placeholder"])
+        XCTAssertEqual(registry.accountState(account.id).codexWorkspace,
+                       ProviderAccountPrincipal(provider: .codex, subject: "first"))
+        let stale = try XCTUnwrap(registry.beginAccountRead(account, kind: .usage))
+        registry.noteWorkspaceCreditDenial(for: account.id)
+        try login(["account_id": "second", "id_token": "fixture.\(claims).placeholder"])
+        registry.recordAccountUsage(PlanLimits(windows: [], limitReached: true), from: stale)
+        let changed = registry.accountState(account.id)
+        XCTAssertFalse(changed.isLimitReached)
+        XCTAssertNil(changed.limits)
+        XCTAssertEqual(changed.codexWorkspace, ProviderAccountPrincipal(provider: .codex, subject: "second"))
+        try login(["account_id": "first"])
+        XCTAssertTrue(registry.accountState(account.id).isLimitReached)
     }
 
     func testProviderFailureRequiresAccountScopedEvidence() {

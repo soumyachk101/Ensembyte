@@ -2,9 +2,9 @@
 > L2 | Parent: ../../AGENTS.md
 
 The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte app host. The synchronized EnsembyteCoreTests group registers Swift files with the test target.
-- AccountRecoveryTests.swift টার্মিনালে অপেক্ষা, ব্যর্থতা, পুনরায় লগইন, Grok-এর পরিচয়, আলাদা হোম, লগআউট, workspace আর প্রথম অনুরোধে অ্যাকাউন্ট বদল যাচাই করে।
+- AccountRecoveryTests.swift একই workspace-এর খালি মিটার আর অন্য workspace-এর অনুমতি আলাদা করে পরীক্ষা করে। টার্মিনালে অপেক্ষা, ব্যর্থতা, পুনরায় লগইন, Grok-এর পরিচয়, আলাদা হোম, লগআউট, workspace আর প্রথম অনুরোধে অ্যাকাউন্ট বদল যাচাই করে।
 - AccountSessionOwnershipTests.swift covers failed timed retries, retained follow-ups during handoff and account selection during session reuse and reset waits, new session ownership, retired startup completion, and account-bound Codex history recovery with local provider fixtures.
-- AutoSwitchAccountTests.swift checks manual-only delivery after undo, wake and disk reload for same-thread and separate handoffs, composer edits during manual switches, recovered account identity, attachment review, target eligibility, same-chat Claude, Grok and Codex switches, retained queued attachments, saved cancellation IDs, fresh composer turns after the hop limit, cooldowns, hop/ping-pong prevention, secret sanitization, duplicate-identity/stale-usage guards, follow-up preservation, same-thread reply delivery across foreground switches and user navigation, multi-account failover execution, crash recovery, Hydra/worktree preservation, and 2,500-user / concurrent-burst load simulations.
+- AutoSwitchAccountTests.swift tests selection during a turn, cold reload and queue protection after credit failures. It checks manual-only delivery after undo, wake and disk reload for same-thread and separate handoffs, composer edits during manual switches, recovered account identity, attachment review, target eligibility, same-chat Claude, Grok and Codex switches, retained queued attachments, saved cancellation IDs, fresh composer turns after the hop limit, cooldowns, hop/ping-pong prevention, secret sanitization, duplicate-identity/stale-usage guards, follow-up preservation, same-thread reply delivery across foreground switches and user navigation, multi-account failover execution, crash recovery, Hydra/worktree preservation, and 2,500-user / concurrent-burst load simulations.
 - ArtifactFilePreviewTests.swift verifies workspace boundaries, same-thread attachment evidence, file limits, keyboard/VoiceOver PDF page navigation and labels, popover focus restoration, and PDF page rendering from authorized data.
 - BoundProviderSessionTests.swift covers legacy account bindings, exact resume, and unavailable account behavior with synthetic providers.
 - CLIProviderStatusTests.swift একই আইডির আলাদা মিটার আর স্থানীয় CLI ও RPC দিয়ে Claude, Pi, omp, Antigravity আর Copilot-এর লগইন আর ব্যবহার যাচাই করে।
@@ -24,8 +24,8 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - GitSafetyTests.swift checks leased pushes, including remote launch authorization, exact checkout and landing identity, and forge request and merge identity with local fixtures.
 - HydraOwnershipVerificationTests.swift checks Hydra landing checkpoint metadata, multi-checkpoint group resolution, solo local checkout verification, symlinked/shared-checkout contention detection, pre-existing WIP rejection, fail-closed missing dirty evidence, post-landing tamper rejection, and 2,500-task concurrency load.
 - NativeProviderAccountTests.swift কৃত্রিম HTTP আর CLI-তে চাবি প্রত্যাখ্যান, ক্রেডিট, মুদ্রা, অসম্পূর্ণ মিটার আর ত্রুটির বার্তা পরীক্ষা করে।
-- ProviderBoundaryTests.swift ১৫টি প্রোভাইডারের সক্ষমতা, Grok আর Devin-এর অসম্পূর্ণ লগইন, ভুল কোটা সংকেত, চাবি বদল আর দেরিতে আসা মিটারের ফল যাচাই করে।
-- ProviderResetTests.swift একই RPC সংযোগে Codex reset-এর আগে কার্ড, মালিক আর workspace পরীক্ষা করে।
+- ProviderBoundaryTests.swift workspace-এর বাধার মেয়াদ ও পরিচয় পরিবর্তন পরীক্ষা করে। ১৫টি প্রোভাইডারের সক্ষমতা, Grok আর Devin-এর অসম্পূর্ণ লগইন, ভুল কোটা সংকেত, চাবি বদল আর দেরিতে আসা মিটারের ফল যাচাই করে।
+- ProviderResetTests.swift শেষবার কোটা পড়ার সময় workspace-এর বাধা এলে রিসেট বন্ধ থাকে। একই RPC সংযোগে Codex reset-এর আগে কার্ড, মালিক আর workspace পরীক্ষা করে।
 - TimelineBlockCacheTests.swift verifies warm grouping, outline reuse, minimap Canvas memory and geometry, hidden host admission, observable transcript release after eligible idle eviction, and nonnegative memory growth of a 10,000-row synthetic transcript without a SwiftUI host.
 - NativeNotificationPrivacyTests.swift verifies fixed banner copy, sound, UUID-only thread routing across notification events, and capture-safe update notification persistence.
 - IDECodeAnalysisTests.swift checks incremental lexer equivalence, outline extraction, exact UTF-16 ranges, and the large-file fallback.
@@ -67,7 +67,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - PausedTurnResumeTests.swift verifies pre-start prompt replay, exact mid-task resume prompt construction, secret redaction, state guards, double-tap prevention, and follow-up queue auto-continuation.
 - ProviderRecoveryDurabilityTests.swift checks turn transactions for provider dispatch, approval redaction, and restart and verifies one live approval response drains the saved evidence.
 - ProviderProcessLifecycleTests.swift exercises RPC deadlines, framing, shared stream backpressure, process fingerprint comparison, launch-bound descendant reaping, and bounded HTTP/SSE resource limits.
-- ProviderAccountUsageTests.swift checks scoped usage observations, stale reads, and bounded account history.
+- ProviderAccountUsageTests.swift tests the per-chat picker, structured owner refusals and used-percent labels. It checks scoped usage observations, stale reads, and bounded account history.
 - ProviderAccountPrincipalTests.swift verifies authenticated principal comparison and account-home scoping.
 - ReleaseManifestTests.swift tests Ed25519 trust, release binding, file verification, ordered sidecar fetches, download isolation, and redirect policy with synthetic data.
 - ReleaseRollbackTests.swift runs the installer against disposable bundles to check failure both before and after the original bundle moves.
@@ -97,5 +97,7 @@ The shared EnsembyteCoreTests scheme runs these XCTest cases in the Ensembyte ap
 - ZaiResetConfirmTests.swift খরচের আগে কার্ড, চাবি ও সময়সীমা বদলে দেখে। খালি মিটারে খরচ আর চাবি বদলে পুরোনো ফল গ্রহণ ঠেকায়।
 - CommandPaletteSelectionTests.swift checks keyboard paging, stable command selection, deletion, bounded movement, and rejection of changed project scope.
 - ConversationSearchKeyboardTests.swift checks bounded selection movement, Page Up/Down bounds, and visible Escape handling in ConversationSearchView.
+
+- WorkspaceSwitchTests.swift covers manual and restored Codex turns, credit denials across slots, stale reads and timer retries.
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

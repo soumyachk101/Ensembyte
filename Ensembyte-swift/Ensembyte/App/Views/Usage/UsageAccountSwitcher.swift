@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Uses account rows, headroom lookup, and open-thread limit state from AppModel and ProviderRegistry.
+ * [INPUT]: Uses LimitContinueTargetResolver and the open chat’s account state for switch and continue actions.
  * [OUTPUT]: Renders default account selection, verified usage and login recovery, one-click switch-and-continue actions for stopped chats, freshness, reset times, and recent history.
  * [POS]: Adds account controls to the native plan usage panel.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -15,109 +15,65 @@ struct UsageAccountSwitcher: View {
     let provider: ProviderKind
     @State private var continuing = false
 
-    private var blockedOpenThread: ChatThread? {
-        guard let thread = model.selectedThread,
-              thread.provider == provider,
-              !thread.isHydraHead, !thread.isArchived,
-              !model.autoContinue.hasActiveHydraTeam(thread.id),
-              let runtime = model.existingRuntime(for: thread.id),
-              runtime.lastTurnHitLimit else { return nil }
-        return thread
-    }
-
     var body: some View {
         let registry = model.providers
         let accounts = registry.accounts.accounts(for: provider)
         if accounts.count > 1 || accounts.contains(where: { registry.accountState($0.id).auth == .signedOut }) {
             let activeID = registry.accounts.activeAccount(for: provider)?.id
-            let blocked = blockedOpenThread
+            let blocked = LimitContinueTargetResolver.blockedThread(for: provider, in: model)
+            let target = blocked.flatMap {
+                LimitContinueTargetResolver.preferredTarget(
+                    for: provider, excluding: $0.providerAccountID, in: model, threadID: $0.id
+                )
+            }
             VStack(alignment: .leading, spacing: 0) {
                 Divider().padding(.vertical, 14)
                 Text(verbatim: "Accounts")
                     .font(.system(.body))
                     .foregroundStyle(Chrome.secondaryText)
                     .padding(.bottom, 6)
-                if let blocked,
-                   let activeID,
-                   blocked.providerAccountID != activeID,
-                   let activeAccount = accounts.first(where: { $0.id == activeID }),
-                   !registry.sharesIdentity(activeAccount, with: blocked.providerAccountID),
-                   registry.accountState(activeID).auth != .signedOut,
-                   !registry.accountState(activeID).isLimitReached,
-                   !registry.accountState(activeID).isExhausted,
-                   !registry.accountState(activeID).checkFailed,
-                   !model.autoContinue.isAccountLimited(activeID) {
+                if let blocked, let target {
                     Button {
                         continuing = true
                         Task {
-                            _ = await model.autoContinue.continueStoppedThread(blocked.id, on: activeAccount.id)
-                            continuing = false
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.uturn.right.circle")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(verbatim: "Continue open chat on \(activeAccount.title)")
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 0)
-                        }
-                        .font(.system(.callout, weight: .medium))
-                        .foregroundStyle(Chrome.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Chrome.accent.opacity(0.12))
-                        )
-                        .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(continuing || model.autoContinue.isHandoffInFlight(for: blocked.id))
-                    .help("Open a continuation thread on \(activeAccount.title) and send where this chat stopped")
-                    .padding(.bottom, 6)
-                }
-                if let better = registry.accountWithHeadroom(
-                    for: provider,
-                    excluding: blocked?.providerAccountID,
-                    coolingDown: { model.autoContinue.isAccountLimited($0) }
-                ) {
-                    let continuesBlocked = blocked.map { !registry.sharesIdentity(better, with: $0.providerAccountID) } ?? false
-                    Button {
-                        registry.useAccount(
-                            better,
-                            scopedProjectID: model.selectedThread?.projectID,
-                            scopedThreadID: nil
-                        )
-                        if let blocked, continuesBlocked {
-                            continuing = true
-                            Task {
-                                _ = await model.autoContinue.continueStoppedThread(blocked.id, on: better.id)
-                                continuing = false
+                            defer { continuing = false }
+                            if await model.autoContinue.continueStoppedThread(blocked.id, on: target.id) == nil {
+                                model.showToast("Could not verify this account for the stopped chat. Refresh usage and try again.")
                             }
                         }
                     } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.left.arrow.right")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(verbatim: continuesBlocked ? "Switch & continue on \(better.title)" : "Switch to \(better.title)")
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 0)
-                        }
-                        .font(.system(.callout, weight: .medium))
-                        .foregroundStyle(Chrome.warning)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Chrome.warning.opacity(0.12))
-                        )
-                        .contentShape(.rect)
+                        Label("Continue open chat on \(target.title)", systemImage: "arrow.uturn.right.circle")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .font(.system(.callout, weight: .medium))
+                            .foregroundStyle(Chrome.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Chrome.accent.opacity(0.12)))
+                            .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .disabled(continuing || (blocked.map { model.autoContinue.isHandoffInFlight(for: $0.id) } ?? false))
-                    .help(continuesBlocked ? "Switch to \(better.title) and continue the stopped chat right away" : "The account in use is close to its limit; this one has room")
+                    .disabled(continuing || model.autoContinue.isHandoffInFlight(for: blocked.id))
+                    .help("Open a continuation thread on \(target.title) and send where this chat stopped")
+                    .padding(.bottom, 6)
+                } else if blocked == nil, let better = registry.accountWithHeadroom(
+                    for: provider, coolingDown: { model.autoContinue.isAccountLimited($0) }
+                ) {
+                    Button {
+                        LimitContinueTargetResolver.selectAccount(better, in: model)
+                    } label: {
+                        Label("Switch to \(better.title)", systemImage: "arrow.left.arrow.right")
+                            .font(.system(.callout, weight: .medium))
+                            .foregroundStyle(Chrome.warning)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Chrome.warning.opacity(0.12)))
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Use this account for new chats")
                     .padding(.bottom, 6)
                 }
                 ForEach(accounts) { account in
@@ -141,7 +97,7 @@ private struct UsageAccountRow: View {
 
     var body: some View {
         let state = model.providers.accountState(account.id)
-        let canSwitch = !isActive && !state.needsSignIn && !state.isWaitingForSignIn
+        let canSwitch = LimitContinueTargetResolver.canSelect(account, in: model)
         HStack(spacing: 6) {
             switchButton(state, canSwitch: canSwitch)
             Button {
@@ -165,12 +121,7 @@ private struct UsageAccountRow: View {
 
     private func switchButton(_ state: ProviderAccountState, canSwitch: Bool) -> some View {
         Button {
-            guard canSwitch else { return }
-            model.providers.useAccount(
-                account,
-                scopedProjectID: model.selectedThread?.projectID,
-                scopedThreadID: nil
-            )
+            LimitContinueTargetResolver.selectAccount(account, in: model)
         } label: {
             HStack(spacing: 10) {
                 ZStack {
@@ -199,7 +150,7 @@ private struct UsageAccountRow: View {
                 } else if state.checkFailed {
                     Text("Unverified").foregroundStyle(Chrome.secondaryText)
                 } else if state.isLimitReached {
-                    Text(state.limits?.workspaceCreditsDepleted == true ? "Out of credits" : "Limit reached")
+                    Text(state.limits?.workspaceCreditsDepleted == true ? "Workspace out of credits" : "Limit reached")
                         .foregroundStyle(Chrome.warning)
                 } else if state.auth == .unknown, state.limits?.windows.isEmpty != false {
                     Text("Unknown")
@@ -218,6 +169,7 @@ private struct UsageAccountRow: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .disabled(!canSwitch)
         .onHover { isHovered = $0 }
         .help(canSwitch ? "Use \(account.title) for \(account.provider.displayName)" : "")
     }
@@ -244,7 +196,7 @@ private struct UsageAccountRow: View {
                 Text("Usage and reset unknown")
             } else {
                 ForEach(windows) { window in
-                    Text("\(window.title) · \(percentText(window.percent))% · Reset \(observationTime(window.resetsAt))")
+                    Text("\(window.title) · \(PlanLimitsView.usageText(window.percent)) · Reset \(observationTime(window.resetsAt))")
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -253,7 +205,7 @@ private struct UsageAccountRow: View {
                 Text("Recent history")
                     .font(.system(.caption, weight: .semibold))
                 ForEach(Array(state.history.suffix(4).reversed().enumerated()), id: \.offset) { _, snapshot in
-                    let values = snapshot.windows.prefix(2).map { "\($0.kind.rawValue) \(percentText($0.percent))%" }
+                    let values = snapshot.windows.prefix(2).map { "\($0.kind.rawValue) \(PlanLimitsView.usageText($0.percent))" }
                     let summary = ([snapshot.auth.rawValue] + values).joined(separator: " · ")
                     Text("\(observationTime(snapshot.observedAt)) · \(summary)")
                         .fixedSize(horizontal: false, vertical: true)
@@ -270,11 +222,7 @@ private struct UsageAccountRow: View {
         date?.formatted(.dateTime.month(.abbreviated).day().hour().minute()) ?? "unknown"
     }
 
-    private func percentText(_ percent: Double) -> String {
-        percent.formatted(.number.precision(.fractionLength(0)))
-    }
-
-    /// "S 42% · W 91%", a window near its limit in the warning colour.
+    /// "S 42% used · W 91% used", a window near its limit in the warning colour.
     private func usage(_ limits: PlanLimits?) -> Text {
         let windows = (limits?.windows ?? []).filter { !$0.id.contains("extra") && $0.percent.isFinite }
         let session = windows.first { $0.title.hasPrefix("5-hour") }
@@ -291,7 +239,7 @@ private struct UsageAccountRow: View {
             }
             let near = window.percent >= ProviderRegistry.nearLimitPercent
             let prefix = label.isEmpty ? "" : "\(label) "
-            let value = Text(verbatim: "\(prefix)\(percentText(window.percent))%")
+            let value = Text(verbatim: "\(prefix)\(PlanLimitsView.usageText(window.percent))")
                 .foregroundStyle(near ? Chrome.warning : Chrome.secondaryText)
             line = Text("\(line)\(value)")
         }
