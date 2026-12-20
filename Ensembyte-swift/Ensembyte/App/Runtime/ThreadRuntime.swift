@@ -1250,13 +1250,14 @@ final class ThreadRuntime {
         }
         // ভুল বা অচল গন্তব্য মানে পুরোনো অ্যাকাউন্টে আবার পাঠানোর অনুমতি নেই।
         let state = app.providers.accountState(selected)
+        // Workspace refusals recheck usage and workspace after a forced refresh.
         guard !isContinuingStoppedThread, continuationCheckpoint?.approvedHandoff == nil,
               !app.autoContinue.hasActiveHydraTeam(threadID), !app.autoContinue.isHandoffInFlight(for: threadID),
               let active = app.providers.accounts.activeAccount(for: thread.provider), active.id == selected,
-              !app.providers.sharesIdentity(active, with: source), !state.needsSignIn, !state.isWaitingForSignIn,
-              !state.isExhausted, !state.checkFailed || workspaceDenied,
-              !app.autoContinue.isAccountLimited(selected),
-              !app.autoContinue.sharesDepletedWorkspace(selected, with: threadID),
+            !app.providers.sharesIdentity(active, with: source), !state.needsSignIn, !state.isWaitingForSignIn,
+            (workspaceDenied || (!state.isExhausted && !state.checkFailed &&
+                !app.autoContinue.isAccountLimited(selected) &&
+                !app.autoContinue.sharesDepletedWorkspace(selected, with: threadID))),
               !handoffVisitedAccountIDs.contains(selected), handoffVisitedAccountIDs.count < AutoSwitchPolicy.maxHopCount else {
             return .hold("The selected account cannot continue this chat. Check usage or choose a different account.")
         }

@@ -32,6 +32,43 @@ final class WorkspaceSwitchTests: XCTestCase {
         try Data("team-a\n".utf8).write(to: home.appending(path: ".fixture-workspace-id"))
     }
 
+    func testManualSendRechecksCachedBlockedTarget() async throws {
+        let fixture = try Fixture(accountSpecs: [("a", 0), ("b", 0)])
+        defer { fixture.cleanUp() }
+        let source = try await stop(fixture)
+        try fixture.setLimitReached(accountIndex: 1, limitReached: true)
+        await fixture.app.providers.refreshAccount(fixture.accounts[1])
+        XCTAssertTrue(fixture.app.providers.accountState(fixture.accounts[1].id).isExhausted)
+        fixture.app.providers.useAccount(fixture.accounts[1], scopedThreadID: source.threadID)
+        let submitted = ComposerDraft(text: "continue")
+        source.draft = submitted
+        source.send()
+        XCTAssertTrue(source.isContinuingStoppedThread)
+        let finished = await fixture.eventually { !source.isContinuingStoppedThread }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(source.draft, submitted)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
+    }
+
+    func testManualSendRechecksSameDepletedWorkspace() async throws {
+        let fixture = try Fixture(accountSpecs: [("a", 0), ("b", 0)])
+        defer { fixture.cleanUp() }
+        try shareWorkspace(fixture)
+        await fixture.app.providers.refreshAccounts(.codex)
+        let source = try await stop(fixture)
+        fixture.app.providers.useAccount(fixture.accounts[1], scopedThreadID: source.threadID)
+        let submitted = ComposerDraft(text: "continue")
+        source.draft = submitted
+        source.send()
+        XCTAssertTrue(source.isContinuingStoppedThread)
+        let finished = await fixture.eventually { !source.isContinuingStoppedThread }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(source.draft, submitted)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 0)
+    }
+
     func testManualSwitchRechecksWorkspaceBeforeSendingAndOnlyUsesDistinctTarget() async throws {
         let fixture = try Fixture(accountSpecs: [("a", 0), ("b", 0), ("c", 0)])
         defer { fixture.cleanUp() }
