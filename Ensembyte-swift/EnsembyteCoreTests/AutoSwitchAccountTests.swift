@@ -2660,6 +2660,43 @@ final class AutoSwitchAccountTests: XCTestCase {
     }
 
     @MainActor
+    func testManualSendRefreshesStaleBlockedTargetAfterWorkspaceRefusal() async throws {
+        let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 0)])
+        defer { fixture.cleanUp() }
+        fixture.app.settings.autoSwitchAccountOnLimit = false
+        fixture.app.settings.autoContinueAfterLimit = false
+
+        try fixture.setLimitReached(accountIndex: 1, limitReached: true)
+        await fixture.app.providers.refreshAccount(fixture.accounts[1])
+        XCTAssertTrue(fixture.app.providers.accountState(fixture.accounts[1].id).isExhausted)
+        try fixture.setLimitReached(accountIndex: 1, limitReached: false)
+
+        let runtime = try await fixture.makeRuntime(account: fixture.accounts[0])
+        let session = try await runtime.codexSessionForVoice()
+        fixture.persistSession(session, runtime: runtime)
+        runtime.rehearseTurn("Stopped")
+        session.onEvent?(.usageLimit(resetsAt: nil))
+        runtime.rehearse(.turnCompleted(status: .failed, error: "Your workspace is out of credits.", identity: nil))
+        let stopped = await fixture.eventually { !runtime.isRunning && runtime.turns.last?.status == .failed }
+        XCTAssertTrue(stopped)
+        XCTAssertTrue(runtime.lastTurnHitWorkspaceLimit)
+        fixture.app.providers.useAccount(fixture.accounts[1])
+        runtime.draft.text = "continue"
+        runtime.send()
+
+        let rescued = await fixture.eventually {
+            if case .handedOff(let dest)? = fixture.app.autoContinue.outcomes[runtime.threadID] {
+                let result = fixture.app.runtime(for: dest)
+                return !result.isRunning && result.turns.last?.status == .completed
+            }
+            return false
+        }
+        XCTAssertTrue(rescued)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 0), 0)
+        XCTAssertEqual(try fixture.sentTurns(accountIndex: 1), 1)
+    }
+
+    @MainActor
     func testAutoSwitchSkipsWorkspaceCreditDepletedAccountEvenAtLowPercent() async throws {
         let fixture = try MultiAccountFixture(accountSpecs: [("31", 100), ("82", 5), ("95", 0)])
         defer { fixture.cleanUp() }

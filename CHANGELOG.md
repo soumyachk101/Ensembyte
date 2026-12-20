@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The umbrella version tracks cross-project work. Each subproject (Ensembyte-swift,
 Ensembyte-rust) keeps its own changelog for platform-specific changes.
 
+## [1.1.34] - 2026-12-20
+
+### macOS Updates (`Ensembyte-swift/`)
+- After a workspace credit refusal, a manual send refreshes the selected account before evaluating stale usage or workspace state. Accounts that remain unavailable are still blocked.
+
 ## [1.1.33] - 2026-12-19
 
 ### macOS Updates (`Ensembyte-swift/`)
